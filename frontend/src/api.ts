@@ -1,0 +1,345 @@
+import {
+  analyzeOfflinePreset,
+  BINARY_LOGGER_HINTS,
+  clearLastUploadedSession,
+  decodeTelemetryBytes,
+  getOfflineCatalog,
+  parseAndSolveUploadedFile,
+  SUPPORTED_TELEMETRY_EXT_RE,
+} from './offlineEngine';
+import type { AnalysisResponse, MetadataCatalogResponse, SolveParams } from './types';
+import { hasXrkMagic, looksLikeZlib } from './xrkParser';
+
+declare global {
+  interface Window {
+    __TRACKDYNO_STANDALONE__?: boolean;
+    __TRACKDYNO_ENABLE_BACKEND__?: boolean;
+  }
+}
+
+let backendReachable: boolean | null = null;
+
+async function isBackendAvailable(): Promise<boolean> {
+  if (
+    typeof window !== 'undefined' &&
+    (window.__TRACKDYNO_STANDALONE__ ||
+      new URLSearchParams(window.location.search).get('standalone') === '1')
+  ) {
+    return false;
+  }
+  if (
+    typeof window !== 'undefined' &&
+    window.location.protocol !== 'http:' &&
+    window.location.protocol !== 'https:'
+  ) {
+    return false;
+  }
+  if (backendReachable !== null) return backendReachable;
+  if (
+    typeof window !== 'undefined' &&
+    window.__TRACKDYNO_ENABLE_BACKEND__ !== true &&
+    window.location.port !== '8000' &&
+    window.location.port !== '5173'
+  ) {
+    backendReachable = false;
+    return false;
+  }
+  try {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 900);
+    const res = await fetch('./api/health', { signal: ctrl.signal });
+    clearTimeout(timer);
+    const ctype = res.headers.get('content-type') || '';
+    if (!res.ok || !ctype.includes('application/json')) {
+      backendReachable = false;
+      return false;
+    }
+    const data = (await res.json()) as { status?: string };
+    backendReachable = data?.status === 'ok';
+    return backendReachable;
+  } catch {
+    backendReachable = false;
+    return false;
+  }
+}
+
+export interface ValidatedTelemetryMeta {
+  valid: boolean;
+  formatLabel: string;
+  error?: string;
+}
+
+export async function validateTelemetryFile(file: File): Promise<ValidatedTelemetryMeta> {
+  const name = file.name.trim();
+  const lower = name.toLowerCase();
+  const dotIdx = lower.lastIndexOf('.');
+  const ext = dotIdx >= 0 ? lower.slice(dotIdx) : '';
+
+  if (file.size === 0) {
+    return {
+      valid: false,
+      formatLabel: 'Empty File',
+      error: `Selected file "${name}" is empty (0 bytes). Please upload a valid .zip, .xrk, .xrz, .csv, .vbo, .tsv, .msl, or .txt telemetry log.`,
+    };
+  }
+
+  if (ext && BINARY_LOGGER_HINTS[ext]) {
+    return {
+      valid: false,
+      formatLabel: `Binary ${ext.toUpperCase()} Log`,
+      error: `"${name}" is a binary ${ext.toUpperCase()} telemetry file. Please export it to CSV or VBO in ${BINARY_LOGGER_HINTS[ext]} and upload again.`,
+    };
+  }
+
+  if (!lower.endsWith('.zip') && !SUPPORTED_TELEMETRY_EXT_RE.test(lower)) {
+    return {
+      valid: false,
+      formatLabel: 'Unsupported Format',
+      error: `Unsupported file "${name}". Supported telemetry formats: .zip, .xrk, .xrz, .csv, .vbo, .tsv, .msl, or .txt (VBOX, AiM, MoTeC, Garmin, RaceBox, RaceChrono, TrackAddict, MegaSquirt).`,
+    };
+  }
+
+  try {
+    if (lower.endsWith('.zip')) {
+      const head = new Uint8Array(await file.slice(0, 4).arrayBuffer());
+      const isPkZip = head.length >= 2 && head[0] === 0x50 && head[1] === 0x4b;
+      if (!isPkZip) {
+        return {
+          valid: false,
+          formatLabel: 'Invalid ZIP',
+          error: `File "${name}" does not have a valid ZIP archive header.`,
+        };
+      }
+      return { valid: true, formatLabel: 'ZIP Telemetry Archive' };
+    }
+
+    if (lower.endsWith('.xrk') || lower.endsWith('.xrz')) {
+      const head = new Uint8Array(await file.slice(0, 64).arrayBuffer());
+      if (!hasXrkMagic(head) && !looksLikeZlib(head)) {
+        return {
+          valid: false,
+          formatLabel: 'Invalid XRK/XRZ',
+          error: `File "${name}" does not have a valid AiM RaceStudio .XRK or zlib-compressed .XRZ binary header.`,
+        };
+      }
+      return {
+        valid: true,
+        formatLabel:
+          lower.endsWith('.xrz') || looksLikeZlib(head)
+            ? 'AiM RaceStudio 3 (.XRZ)'
+            : 'AiM RaceStudio 3 (.XRK)',
+      };
+    }
+
+    const headBytes = new Uint8Array(await file.slice(0, 16384).arrayBuffer());
+    let sampleText = '';
+    try {
+      sampleText = decodeTelemetryBytes(headBytes, name, file.size > 16384);
+    } catch (decodeErr) {
+      return {
+        valid: false,
+        formatLabel: 'Binary File',
+        error: decodeErr instanceof Error ? decodeErr.message : `Unable to decode "${name}".`,
+      };
+    }
+
+    if (!sampleText.trim()) {
+      return {
+        valid: false,
+        formatLabel: 'Blank Telemetry File',
+        error: `File "${name}" contains no readable telemetry header or rows.`,
+      };
+    }
+
+    const lowSample = sampleText.toLowerCase();
+    if (lower.endsWith('.vbo') || (lowSample.includes('[column names]') && lowSample.includes('[data]'))) {
+      return { valid: true, formatLabel: 'Racelogic VBOX (.VBO)' };
+    }
+    if (lower.endsWith('.msl') || lowSample.includes('megasquirt') || lowSample.includes('tunerstudio')) {
+      return { valid: true, formatLabel: 'MegaSquirt / TunerStudio (.MSL)' };
+    }
+    if (lower.endsWith('.tsv')) {
+      return { valid: true, formatLabel: 'Tab-Delimited Telemetry (.TSV)' };
+    }
+    if (lowSample.includes('[column name]') || lowSample.includes('[header]')) {
+      return { valid: true, formatLabel: 'Racelogic VBOX (.CSV)' };
+    }
+    if (lowSample.includes('beacon markers') || lowSample.includes('racestudio')) {
+      return { valid: true, formatLabel: 'AiM RaceStudio (.CSV)' };
+    }
+    if (lowSample.includes('motec') || lowSample.includes('i2 pro')) {
+      return { valid: true, formatLabel: 'MoTeC i2 Pro (.CSV)' };
+    }
+    if (lowSample.includes('garmin') || lowSample.includes('catalyst')) {
+      return { valid: true, formatLabel: 'Garmin Catalyst (.CSV)' };
+    }
+    if (lowSample.includes('racechrono')) {
+      return { valid: true, formatLabel: 'RaceChrono Pro (.CSV)' };
+    }
+    if (lowSample.includes('trackaddict') || lowSample.includes('racerender')) {
+      return { valid: true, formatLabel: 'TrackAddict (.CSV)' };
+    }
+    if (lower.endsWith('.txt')) {
+      return { valid: true, formatLabel: 'Text Telemetry Log (.TXT)' };
+    }
+    return { valid: true, formatLabel: 'CSV Telemetry Log' };
+  } catch {
+    return {
+      valid: false,
+      formatLabel: 'Read Error',
+      error: `Unable to read "${name}". Please select a valid local telemetry file.`,
+    };
+  }
+}
+
+export async function resetUploadedSession(): Promise<void> {
+  clearLastUploadedSession();
+  if (await isBackendAvailable()) {
+    try {
+      await fetch('/api/reset', { method: 'POST' });
+    } catch {
+      // Ignore network errors when resetting offline
+    }
+  }
+}
+
+export async function fetchCatalog(): Promise<MetadataCatalogResponse> {
+  if (!(await isBackendAvailable())) {
+    return getOfflineCatalog();
+  }
+  try {
+    const res = await fetch('/api/catalog');
+    if (!res.ok) return getOfflineCatalog();
+    return res.json();
+  } catch {
+    backendReachable = false;
+    return getOfflineCatalog();
+  }
+}
+
+export async function analyzeSession(params: SolveParams): Promise<AnalysisResponse> {
+  if (!(await isBackendAvailable())) {
+    return analyzeOfflinePreset(params);
+  }
+  try {
+    const res = await fetch('/api/analyze/preset', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(params),
+    });
+    if (!res.ok) return analyzeOfflinePreset(params);
+    return res.json();
+  } catch {
+    backendReachable = false;
+    return analyzeOfflinePreset(params);
+  }
+}
+
+export async function uploadTelemetryFile(
+  file: File,
+  params: Omit<SolveParams, 'preset_id' | 'use_last_upload'>
+): Promise<AnalysisResponse> {
+  if (!(await isBackendAvailable())) {
+    return parseAndSolveUploadedFile(file, params);
+  }
+  let httpBadRequestError: Error | null = null;
+  try {
+    const form = new FormData();
+    form.append('file', file);
+    form.append('chassis_id', params.chassis_id);
+    form.append('target_class', params.target_class);
+    form.append('scale_weight_lbs', String(params.scale_weight_lbs));
+    form.append('mod_factor', String(params.mod_factor));
+    form.append('ambient_temp_f', String(params.ambient_temp_f));
+    form.append('baro_inhg', String(params.baro_inhg));
+    form.append('humidity_pct', String(params.humidity_pct));
+    form.append('filing_mode', params.filing_mode);
+    form.append('bound_cda_prior', String(params.bound_cda_prior));
+    form.append('use_dynamic_fuel_mass', String(params.use_dynamic_fuel_mass));
+    if (typeof params.cda_override_m2 === 'number' && params.cda_override_m2 > 0.2) {
+      form.append('cda_override_m2', String(params.cda_override_m2));
+    }
+    if (typeof params.cda_bound_pct === 'number') {
+      form.append('cda_bound_pct', String(params.cda_bound_pct));
+    }
+    if (params.vision_override_label) {
+      form.append('vision_override_label', params.vision_override_label);
+    }
+    if (typeof params.wind_speed_mph === 'number') {
+      form.append('wind_speed_mph', String(params.wind_speed_mph));
+    }
+    if (typeof params.wind_dir_deg === 'number') {
+      form.append('wind_dir_deg', String(params.wind_dir_deg));
+    }
+    if (params.lap_window_mode) {
+      form.append('lap_window_mode', params.lap_window_mode);
+    }
+    if (typeof params.lap_range_start === 'number') {
+      form.append('lap_range_start', String(params.lap_range_start));
+    }
+    if (typeof params.lap_range_end === 'number') {
+      form.append('lap_range_end', String(params.lap_range_end));
+    }
+    if (params.tire_compound) {
+      form.append('tire_compound', params.tire_compound);
+    }
+    if (params.channel_overrides && Object.keys(params.channel_overrides).length > 0) {
+      form.append('channel_overrides_json', JSON.stringify(params.channel_overrides));
+    }
+
+    const res = await fetch('/api/analyze/upload', {
+      method: 'POST',
+      body: form,
+    });
+    if (!res.ok) {
+      if (res.status === 400) {
+        try {
+          const errJson = (await res.json()) as { detail?: string };
+          if (errJson?.detail) {
+            httpBadRequestError = new Error(errJson.detail);
+          }
+        } catch {
+          // ignore json parse failure
+        }
+        if (httpBadRequestError) throw httpBadRequestError;
+      }
+      return parseAndSolveUploadedFile(file, params);
+    }
+    return res.json();
+  } catch (err) {
+    if (httpBadRequestError && err === httpBadRequestError) {
+      throw httpBadRequestError;
+    }
+    backendReachable = false;
+    return parseAndSolveUploadedFile(file, params);
+  }
+}
+
+export async function downloadPdfReport(params: SolveParams): Promise<'downloaded' | 'modal'> {
+  if (!(await isBackendAvailable())) {
+    return 'modal';
+  }
+  try {
+    const res = await fetch('/api/report/pdf', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(params),
+    });
+    if (!res.ok) return 'modal';
+    const blob = await res.blob();
+    const disp = res.headers.get('Content-Disposition') || '';
+    const match = disp.match(/filename="([^"]+)"/);
+    const filename = match ? match[1] : 'NASA_TrackDyno_Compliance_Report.pdf';
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    return 'downloaded';
+  } catch {
+    return 'modal';
+  }
+}

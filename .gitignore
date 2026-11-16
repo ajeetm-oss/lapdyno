@@ -1,0 +1,15 @@
+# Dependencies & virtualenvs
+node_modules/
+backend/.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Local build, secrets & OS artifacts
+.env
+.env.*
+frontend/.env*
+backend/.env*
+frontend/dist/
+.DS_Store
+*.log

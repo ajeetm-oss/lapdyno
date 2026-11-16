@@ -1,0 +1,154 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model
+// ===============================================================
+//
+// This security rules file enforces a strict write-only (create-only)
+// telemetry dropbox for unauthenticated TrackDyno web testers, with
+// read-only (get, list) access restricted exclusively to the dedicated
+// weekly digest reporter Firebase Auth account (uid: p4yEmY2JOLgvoNsXS2DFkOTgZyK2)
+// and administrative Google Cloud IAM / Admin SDK credentials.
+// Client-side updates and deletes are unconditionally denied.
+//
+// Note on CEL Function-Call Quota:
+// Cloud Firestore Security Rules enforce a hard maximum of 20 user-defined
+// function invocations per rule evaluation. All primitive type/bound checks
+// are intentionally inlined inside the validators below so `allow create`
+// executes at most 4 function calls total regardless of batch size (1..60)
+// or screens_seen count (1..10).
+//
+// Collection: usability_batches
+// Document ID: {batchId} (12..64 chars, alphanumeric/underscore/hyphen, e.g. b_<ms>_<hex>)
+// Fields (ALL 12 required, no extraneous fields permitted, immutable once created):
+//   - session_id:    string    (required, 8..64 chars, immutable) - Per-tab session identifier
+//   - visitor_id:    string    (required, 8..64 chars, immutable) - Anonymous localStorage visitor ID
+//   - app_version:   string    (required, 1..32 chars, immutable) - Frontend release version tag
+//   - host:          string    (required, 1..120 chars, immutable) - Window location hostname
+//   - viewport_w:    int       (required, 100..10000, immutable) - Rounded viewport width in px
+//   - viewport_h:    int       (required, 100..10000, immutable) - Rounded viewport height in px
+//   - device_type:   string    (required, enum: 'desktop' | 'tablet' | 'mobile', immutable)
+//   - created_at_ms: int       (required, 1700000000000..4102444800000, immutable) - Client epoch ms
+//   - created_at:    timestamp (required, == request.time via serverTimestamp(), immutable)
+//   - event_count:   int       (required, 1..60, must equal events.size(), immutable)
+//   - screens_seen:  list      (required, 1..10 items, each string 1..32 chars, immutable)
+//   - events:        list      (required, 1..60 maps, immutable) - Batched UI interaction events:
+//       First and last event maps require exact keys ['t', 'scr', 'x', 'y', 'sy', 'el', 'meta', 'ms']:
+//         - t:    string (1..32 chars) - Event type (e.g. 'click', 'rage_click', 'dead_click', 'screen_view', ...)
+//         - scr:  string (1..32 chars) - Screen ID (e.g. 'upload', 'setup', 'solving', 'results')
+//         - x:    number (0..100)      - Horizontal viewport click %
+//         - y:    number (0..100)      - Vertical viewport click %
+//         - sy:   number (0..100)      - Vertical document scroll/click %
+//         - el:   string (0..160 chars) - Sanitized element descriptor or funnel/action step
+//         - meta: string (0..300 chars) - Bounded non-PII event metadata
+//         - ms:   int    (0..4102444800000) - Event epoch ms or dwell duration ms
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper & Domain Validator Functions (Inlined for <= 4 calls/eval)
+    // ===============================================================
+
+    function isAuthorizedReporter() {
+      return request.auth != null && request.auth.uid == 'p4yEmY2JOLgvoNsXS2DFkOTgZyK2';
+    }
+
+    // Deep inspection of all 1..10 elements in screens_seen with zero nested calls
+    function isValidScreensSeen(screens) {
+      return screens is list &&
+        screens.size() >= 1 &&
+        screens.size() <= 10 &&
+        (screens[0] is string && screens[0].size() >= 1 && screens[0].size() <= 32) &&
+        (screens.size() <= 1 || (screens[1] is string && screens[1].size() >= 1 && screens[1].size() <= 32)) &&
+        (screens.size() <= 2 || (screens[2] is string && screens[2].size() >= 1 && screens[2].size() <= 32)) &&
+        (screens.size() <= 3 || (screens[3] is string && screens[3].size() >= 1 && screens[3].size() <= 32)) &&
+        (screens.size() <= 4 || (screens[4] is string && screens[4].size() >= 1 && screens[4].size() <= 32)) &&
+        (screens.size() <= 5 || (screens[5] is string && screens[5].size() >= 1 && screens[5].size() <= 32)) &&
+        (screens.size() <= 6 || (screens[6] is string && screens[6].size() >= 1 && screens[6].size() <= 32)) &&
+        (screens.size() <= 7 || (screens[7] is string && screens[7].size() >= 1 && screens[7].size() <= 32)) &&
+        (screens.size() <= 8 || (screens[8] is string && screens[8].size() >= 1 && screens[8].size() <= 32)) &&
+        (screens.size() <= 9 || (screens[9] is string && screens[9].size() >= 1 && screens[9].size() <= 32));
+    }
+
+    // Strict schema & bound check for telemetry event map with zero nested calls
+    function isValidTelemetryEvent(ev) {
+      let eventFields = ['t', 'scr', 'x', 'y', 'sy', 'el', 'meta', 'ms'];
+      return ev is map &&
+        ev.keys().hasAll(eventFields) &&
+        ev.keys().hasOnly(eventFields) &&
+        ev.t is string && ev.t.size() >= 1 && ev.t.size() <= 32 &&
+        ev.scr is string && ev.scr.size() >= 1 && ev.scr.size() <= 32 &&
+        ev.x is number && ev.x >= 0 && ev.x <= 100 &&
+        ev.y is number && ev.y >= 0 && ev.y <= 100 &&
+        ev.sy is number && ev.sy >= 0 && ev.sy <= 100 &&
+        ev.el is string && ev.el.size() <= 160 &&
+        ev.meta is string && ev.meta.size() <= 300 &&
+        ev.ms is int && ev.ms >= 0 && ev.ms <= 4102444800000;
+    }
+
+    // Domain validator: executes 3 total function calls when events.size() == 1,
+    // and 4 total function calls when events.size() >= 2 (well below 20-call limit)
+    function isValidUsabilityBatch(data, batchId) {
+      let allowedFields = [
+        'session_id',
+        'visitor_id',
+        'app_version',
+        'host',
+        'viewport_w',
+        'viewport_h',
+        'device_type',
+        'created_at_ms',
+        'created_at',
+        'event_count',
+        'screens_seen',
+        'events'
+      ];
+      return batchId is string &&
+        batchId.size() >= 12 &&
+        batchId.size() <= 64 &&
+        batchId.matches('^[A-Za-z0-9_-]+$') &&
+        data is map &&
+        data.keys().hasAll(allowedFields) &&
+        data.keys().hasOnly(allowedFields) &&
+        data.session_id is string && data.session_id.size() >= 8 && data.session_id.size() <= 64 &&
+        data.visitor_id is string && data.visitor_id.size() >= 8 && data.visitor_id.size() <= 64 &&
+        data.app_version is string && data.app_version.size() >= 1 && data.app_version.size() <= 32 &&
+        data.host is string && data.host.size() >= 1 && data.host.size() <= 120 &&
+        data.viewport_w is int && data.viewport_w >= 100 && data.viewport_w <= 10000 &&
+        data.viewport_h is int && data.viewport_h >= 100 && data.viewport_h <= 10000 &&
+        data.device_type is string && data.device_type in ['desktop', 'tablet', 'mobile'] &&
+        data.created_at_ms is int && data.created_at_ms >= 1700000000000 && data.created_at_ms <= 4102444800000 &&
+        data.created_at is timestamp && data.created_at == request.time &&
+        data.event_count is int && data.event_count >= 1 && data.event_count <= 60 &&
+        data.events is list && data.events.size() >= 1 && data.events.size() <= 60 &&
+        data.event_count == data.events.size() &&
+        isValidScreensSeen(data.screens_seen) &&
+        isValidTelemetryEvent(data.events[0]) &&
+        (data.events.size() == 1 || isValidTelemetryEvent(data.events[data.events.size() - 1]));
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    match /usability_batches/{batchId} {
+      // Allow read (get & list) ONLY to the dedicated read-only digest reporter UID
+      allow read: if isAuthorizedReporter();
+
+      // Deny all updates and deletes unconditionally
+      allow update: if false;
+      allow delete: if false;
+
+      // Allow unauthenticated write-once batch creation only when strictly valid
+      allow create: if isValidUsabilityBatch(request.resource.data, batchId);
+    }
+
+    // Explicit default deny for all other collections and subcollections
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

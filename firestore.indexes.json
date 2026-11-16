@@ -1,0 +1,10 @@
+{
+  "indexes": [],
+  "fieldOverrides": [
+    {
+      "collectionGroup": "usability_batches",
+      "fieldPath": "events",
+      "indexes": []
+    }
+  ]
+}
