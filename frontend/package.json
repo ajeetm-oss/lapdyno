@@ -5,7 +5,8 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc -b && vite build",
+    "build:offline": "vite build --config vite.offline.config.ts",
+    "build": "npm run build:offline && tsc -b && vite build",
     "build:hosting": "npm run build && rm -rf ../docs/assets && cp -R dist/* ../docs/ && cp dist/index.html ../docs/404.html",
     "deploy:firebase": "npm run build:hosting && cd .. && npx -y firebase-tools@latest deploy --only hosting",
     "lint": "oxlint",

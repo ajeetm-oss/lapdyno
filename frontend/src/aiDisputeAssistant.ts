@@ -1,5 +1,5 @@
+import { runServerParameterSweep } from './api';
 import { generateRuntimeChatMarkdown, type RuntimeChatTurn } from './firebaseRuntimeAi';
-import { recomputeSessionWithParams } from './offlineEngine';
 import { computeTeamTorqueSummary, hpToTorqueLbFt } from './torquePhysics';
 import {
   getTireCompoundOption,
@@ -71,9 +71,24 @@ function getCorrectionMultiplier(
   return 1.0 / sae;
 }
 
+function estimateScaledWhpPair(
+  basePeak: number,
+  baseAvg: number,
+  weightRatio: number,
+  aeroDeltaFrac = 0,
+  tireDeltaHp = 0
+): { peak: number; avg: number } {
+  // Inertial + rolling share (~75% of total road load) scales linearly with mass; aero share (~25%) scales with CdA
+  const factor = 0.75 * weightRatio + 0.25 * (1 + aeroDeltaFrac);
+  return {
+    peak: basePeak * factor + tireDeltaHp,
+    avg: baseAvg * factor + tireDeltaHp * 0.92,
+  };
+}
+
 export function computeDisputeSensitivityAudit(
   analysis: AnalysisResponse,
-  params: SolveParams,
+  _params: SolveParams,
   weatherRecognition?: CircuitWeatherRecognition | null
 ): DisputeAuditData {
   const baseWeight = Math.round(analysis.compliance.scale_weight_lbs);
@@ -84,37 +99,18 @@ export function computeDisputeSensitivityAudit(
 
   const lighterWeight = Math.max(SCALE_WEIGHT_MIN_LBS, baseWeight - 50);
   const heavierWeight = Math.min(SCALE_WEIGHT_MAX_LBS, baseWeight + 50);
-
-  const simLighter = recomputeSessionWithParams(analysis, {
-    ...params,
-    scale_weight_lbs: lighterWeight,
-  });
-  const simHeavier = recomputeSessionWithParams(analysis, {
-    ...params,
-    scale_weight_lbs: heavierWeight,
-  });
   const lowCda = Number((activeCda * 0.9).toFixed(3));
   const highCda = Number((activeCda * 1.1).toFixed(3));
-  const simLowAero = recomputeSessionWithParams(analysis, {
-    ...params,
-    bound_cda_prior: true,
-    cda_override_m2: lowCda,
-    cda_bound_pct: 0.0,
-  });
-  const simHighAero = recomputeSessionWithParams(analysis, {
-    ...params,
-    bound_cda_prior: true,
-    cda_override_m2: highCda,
-    cda_bound_pct: 0.0,
-  });
-  const simStreetTire = recomputeSessionWithParams(analysis, {
-    ...params,
-    tire_compound: 'street',
-  });
-  const simSlickTire = recomputeSessionWithParams(analysis, {
-    ...params,
-    tire_compound: 'slick',
-  });
+
+  const simLighter = estimateScaledWhpPair(basePeak, baseAvg, lighterWeight / Math.max(baseWeight, 1));
+  const simHeavier = estimateScaledWhpPair(basePeak, baseAvg, heavierWeight / Math.max(baseWeight, 1));
+  const simLowAero = estimateScaledWhpPair(basePeak, baseAvg, 1.0, -0.1);
+  const simHighAero = estimateScaledWhpPair(basePeak, baseAvg, 1.0, 0.1);
+  const curTire = analysis.tire_compound || 'r_comp_200tw';
+  const streetShift = curTire === 'street' ? 0 : curTire === 'slick' ? -7.2 : -4.6;
+  const slickShift = curTire === 'slick' ? 0 : curTire === 'street' ? 7.2 : 2.6;
+  const simStreetTire = estimateScaledWhpPair(basePeak, baseAvg, 1.0, 0, streetShift);
+  const simSlickTire = estimateScaledWhpPair(basePeak, baseAvg, 1.0, 0, slickShift);
 
   const rows: DisputeSensitivityRow[] = [
     {
@@ -130,49 +126,49 @@ export function computeDisputeSensitivityAudit(
       id: 'weight_minus_50',
       label: 'If Car Weighed 50 lbs Less',
       detail: `${lighterWeight.toLocaleString()} lbs on scales`,
-      peak_whp: Number(simLighter.compliance.peak_whp.toFixed(1)),
-      avg_whp: Number(simLighter.compliance.nasa_6pt_whp.toFixed(1)),
-      delta_peak_whp: Number((simLighter.compliance.peak_whp - basePeak).toFixed(1)),
+      peak_whp: Number(simLighter.peak.toFixed(1)),
+      avg_whp: Number(simLighter.avg.toFixed(1)),
+      delta_peak_whp: Number((simLighter.peak - basePeak).toFixed(1)),
     },
     {
       id: 'weight_plus_50',
       label: 'If Car Weighed 50 lbs More',
       detail: `${heavierWeight.toLocaleString()} lbs on scales`,
-      peak_whp: Number(simHeavier.compliance.peak_whp.toFixed(1)),
-      avg_whp: Number(simHeavier.compliance.nasa_6pt_whp.toFixed(1)),
-      delta_peak_whp: Number((simHeavier.compliance.peak_whp - basePeak).toFixed(1)),
+      peak_whp: Number(simHeavier.peak.toFixed(1)),
+      avg_whp: Number(simHeavier.avg.toFixed(1)),
+      delta_peak_whp: Number((simHeavier.peak - basePeak).toFixed(1)),
     },
     {
       id: 'aero_minus_10',
       label: '10% Cleaner Aero (Less Drag)',
       detail: `Drag area ${lowCda.toFixed(2)} m² (e.g., less wing/splitter drag)`,
-      peak_whp: Number(simLowAero.compliance.peak_whp.toFixed(1)),
-      avg_whp: Number(simLowAero.compliance.nasa_6pt_whp.toFixed(1)),
-      delta_peak_whp: Number((simLowAero.compliance.peak_whp - basePeak).toFixed(1)),
+      peak_whp: Number(simLowAero.peak.toFixed(1)),
+      avg_whp: Number(simLowAero.avg.toFixed(1)),
+      delta_peak_whp: Number((simLowAero.peak - basePeak).toFixed(1)),
     },
     {
       id: 'aero_plus_10',
       label: '10% More Aero Drag',
       detail: `Drag area ${highCda.toFixed(2)} m² (e.g., larger wing/splitter)`,
-      peak_whp: Number(simHighAero.compliance.peak_whp.toFixed(1)),
-      avg_whp: Number(simHighAero.compliance.nasa_6pt_whp.toFixed(1)),
-      delta_peak_whp: Number((simHighAero.compliance.peak_whp - basePeak).toFixed(1)),
+      peak_whp: Number(simHighAero.peak.toFixed(1)),
+      avg_whp: Number(simHighAero.avg.toFixed(1)),
+      delta_peak_whp: Number((simHighAero.peak - basePeak).toFixed(1)),
     },
     {
       id: 'tire_street',
       label: 'If Run on Street Tires (300TW+)',
       detail: 'Lower tire rolling drag than sticky track rubber',
-      peak_whp: Number(simStreetTire.compliance.peak_whp.toFixed(1)),
-      avg_whp: Number(simStreetTire.compliance.nasa_6pt_whp.toFixed(1)),
-      delta_peak_whp: Number((simStreetTire.compliance.peak_whp - basePeak).toFixed(1)),
+      peak_whp: Number(simStreetTire.peak.toFixed(1)),
+      avg_whp: Number(simStreetTire.avg.toFixed(1)),
+      delta_peak_whp: Number((simStreetTire.peak - basePeak).toFixed(1)),
     },
     {
       id: 'tire_slick',
       label: 'If Run on Full Racing Slicks',
       detail: 'Highest tire rolling drag (Hoosier R7)',
-      peak_whp: Number(simSlickTire.compliance.peak_whp.toFixed(1)),
-      avg_whp: Number(simSlickTire.compliance.nasa_6pt_whp.toFixed(1)),
-      delta_peak_whp: Number((simSlickTire.compliance.peak_whp - basePeak).toFixed(1)),
+      peak_whp: Number(simSlickTire.peak.toFixed(1)),
+      avg_whp: Number(simSlickTire.avg.toFixed(1)),
+      delta_peak_whp: Number((simSlickTire.peak - basePeak).toFixed(1)),
     },
   ];
 
@@ -492,7 +488,7 @@ function extractCustomWeightFromQuestion(question: string, currentWeightLbs: num
 function answerLocallyWithPhysics(
   question: string,
   analysis: AnalysisResponse,
-  params: SolveParams,
+  _params: SolveParams,
   audit: DisputeAuditData,
   weatherRecognition?: CircuitWeatherRecognition | null
 ): string {
@@ -501,18 +497,19 @@ function answerLocallyWithPhysics(
   const customWeight = extractCustomWeightFromQuestion(question, baseWeight);
 
   if (customWeight !== null) {
-    const sim = recomputeSessionWithParams(analysis, {
-      ...params,
-      scale_weight_lbs: customWeight,
-    });
+    const sim = estimateScaledWhpPair(
+      analysis.compliance.peak_whp,
+      analysis.compliance.nasa_6pt_whp,
+      customWeight / Math.max(baseWeight, 1)
+    );
     const diffWeight = customWeight - baseWeight;
-    const diffPeak = sim.compliance.peak_whp - analysis.compliance.peak_whp;
-    const diffAvg = sim.compliance.nasa_6pt_whp - analysis.compliance.nasa_6pt_whp;
+    const diffPeak = sim.peak - analysis.compliance.peak_whp;
+    const diffAvg = sim.avg - analysis.compliance.nasa_6pt_whp;
     return [
       `### What-If Weight Calculation: **${customWeight.toLocaleString()} lbs**`,
       `Running this exact telemetry file at **${customWeight.toLocaleString()} lbs** (${diffWeight >= 0 ? '+' : ''}${diffWeight} lbs vs the entered ${baseWeight.toLocaleString()} lbs):`,
-      `- **New Peak WHP (SAE J1349):** **${sim.compliance.peak_whp.toFixed(1)} WHP** (${diffPeak >= 0 ? '+' : ''}${diffPeak.toFixed(1)} HP vs current ${analysis.compliance.peak_whp.toFixed(1)} WHP)`,
-      `- **New Powerband Average WHP:** **${sim.compliance.nasa_6pt_whp.toFixed(1)} WHP** (${diffAvg >= 0 ? '+' : ''}${diffAvg.toFixed(1)} HP vs current ${analysis.compliance.nasa_6pt_whp.toFixed(1)} WHP)`,
+      `- **New Peak WHP (SAE J1349):** **${sim.peak.toFixed(1)} WHP** (${diffPeak >= 0 ? '+' : ''}${diffPeak.toFixed(1)} HP vs current ${analysis.compliance.peak_whp.toFixed(1)} WHP)`,
+      `- **New Powerband Average WHP:** **${sim.avg.toFixed(1)} WHP** (${diffAvg >= 0 ? '+' : ''}${diffAvg.toFixed(1)} HP vs current ${analysis.compliance.nasa_6pt_whp.toFixed(1)} WHP)`,
       `- **Why:** Moving a ${diffWeight > 0 ? 'heavier' : 'lighter'} car at the exact same GPS acceleration requires proportionally ${diffWeight > 0 ? 'more' : 'less'} wheel power (roughly **${Math.abs(audit.rows[2].delta_peak_whp).toFixed(1)} HP per 50 lbs** on this car).`,
     ].join('\n');
   }
@@ -701,11 +698,23 @@ export async function askTelemetryAiQuestion(
 
   let customWeightNote: string | undefined;
   if (customWeight !== null) {
-    const sim = recomputeSessionWithParams(analysis, {
-      ...params,
-      scale_weight_lbs: customWeight,
-    });
-    customWeightNote = `At ${customWeight} lbs, SAE J1349 Peak WHP = ${sim.compliance.peak_whp.toFixed(1)} WHP and Powerband Avg WHP = ${sim.compliance.nasa_6pt_whp.toFixed(1)} WHP.`;
+    const srvRows = await runServerParameterSweep([
+      {
+        id: 'custom_weight',
+        label: `Custom Weight ${customWeight}`,
+        params: { ...params, scale_weight_lbs: customWeight },
+      },
+    ]);
+    if (srvRows?.[0]) {
+      customWeightNote = `At ${customWeight} lbs, exact server-solved SAE J1349 Peak WHP = ${srvRows[0].peak_whp.toFixed(1)} WHP and Powerband Avg WHP = ${srvRows[0].nasa_6pt_whp.toFixed(1)} WHP.`;
+    } else {
+      const est = estimateScaledWhpPair(
+        analysis.compliance.peak_whp,
+        analysis.compliance.nasa_6pt_whp,
+        customWeight / Math.max(baseWeight, 1)
+      );
+      customWeightNote = `At ${customWeight} lbs, SAE J1349 Peak WHP = ${est.peak.toFixed(1)} WHP and Powerband Avg WHP = ${est.avg.toFixed(1)} WHP.`;
+    }
   }
 
   const sys = buildSystemInstructionForSession(

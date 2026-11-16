@@ -1,67 +1,24 @@
 import {
-  analyzeOfflinePreset,
+  getAuthRequestHeaders,
+  getAuthorizedBusinessOfflineEngine,
+  isEffectivelyOffline,
+} from './entitlements';
+import {
   BINARY_LOGGER_HINTS,
   clearLastUploadedSession,
   decodeTelemetryBytes,
-  getOfflineCatalog,
-  parseAndSolveUploadedFile,
+  encodeGzippedChannelRequest,
+  getLastThinClientSession,
+  getThinClientCatalog,
+  parseUploadedFileToThinPayload,
   SUPPORTED_TELEMETRY_EXT_RE,
-} from './offlineEngine';
+} from './telemetryClientParser';
 import type { AnalysisResponse, MetadataCatalogResponse, SolveParams } from './types';
 import { hasXrkMagic, looksLikeZlib } from './xrkParser';
 
-declare global {
-  interface Window {
-    __TRACKDYNO_STANDALONE__?: boolean;
-    __TRACKDYNO_ENABLE_BACKEND__?: boolean;
-  }
-}
+export const OFFLINE_BUSINESS_ERROR_PREFIX = 'OFFLINE_BUSINESS_REQUIRED:';
 
-let backendReachable: boolean | null = null;
-
-async function isBackendAvailable(): Promise<boolean> {
-  if (
-    typeof window !== 'undefined' &&
-    (window.__TRACKDYNO_STANDALONE__ ||
-      new URLSearchParams(window.location.search).get('standalone') === '1')
-  ) {
-    return false;
-  }
-  if (
-    typeof window !== 'undefined' &&
-    window.location.protocol !== 'http:' &&
-    window.location.protocol !== 'https:'
-  ) {
-    return false;
-  }
-  if (backendReachable !== null) return backendReachable;
-  if (
-    typeof window !== 'undefined' &&
-    window.__TRACKDYNO_ENABLE_BACKEND__ !== true &&
-    window.location.port !== '8000' &&
-    window.location.port !== '5173'
-  ) {
-    backendReachable = false;
-    return false;
-  }
-  try {
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 900);
-    const res = await fetch('./api/health', { signal: ctrl.signal });
-    clearTimeout(timer);
-    const ctype = res.headers.get('content-type') || '';
-    if (!res.ok || !ctype.includes('application/json')) {
-      backendReachable = false;
-      return false;
-    }
-    const data = (await res.json()) as { status?: string };
-    backendReachable = data?.status === 'ok';
-    return backendReachable;
-  } catch {
-    backendReachable = false;
-    return false;
-  }
-}
+let lastUploadedRawFile: File | null = null;
 
 export interface ValidatedTelemetryMeta {
   valid: boolean;
@@ -194,142 +151,235 @@ export async function validateTelemetryFile(file: File): Promise<ValidatedTeleme
 
 export async function resetUploadedSession(): Promise<void> {
   clearLastUploadedSession();
-  if (await isBackendAvailable()) {
+  lastUploadedRawFile = null;
+  const offlineMod = await getAuthorizedBusinessOfflineEngine();
+  if (offlineMod) {
+    offlineMod.clearLastUploadedSession();
+  }
+  if (!isEffectivelyOffline()) {
     try {
-      await fetch('/api/reset', { method: 'POST' });
+      await fetch('/api/reset', { method: 'POST', headers: getAuthRequestHeaders() });
     } catch {
-      // Ignore network errors when resetting offline
+      // ignore network errors on reset
     }
   }
 }
 
 export async function fetchCatalog(): Promise<MetadataCatalogResponse> {
-  if (!(await isBackendAvailable())) {
-    return getOfflineCatalog();
+  if (isEffectivelyOffline()) {
+    return getThinClientCatalog();
   }
   try {
-    const res = await fetch('/api/catalog');
-    if (!res.ok) return getOfflineCatalog();
+    const res = await fetch('/api/catalog', { headers: getAuthRequestHeaders() });
+    if (!res.ok) return getThinClientCatalog();
     return res.json();
   } catch {
-    backendReachable = false;
-    return getOfflineCatalog();
+    return getThinClientCatalog();
   }
 }
 
-export async function analyzeSession(params: SolveParams): Promise<AnalysisResponse> {
-  if (!(await isBackendAvailable())) {
-    return analyzeOfflinePreset(params);
-  }
+async function throwHttpDetailError(res: Response, fallbackMsg: string): Promise<never> {
+  let detail = fallbackMsg;
   try {
-    const res = await fetch('/api/analyze/preset', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(params),
-    });
-    if (!res.ok) return analyzeOfflinePreset(params);
-    return res.json();
+    const j = (await res.json()) as { detail?: string };
+    if (j?.detail) detail = j.detail;
   } catch {
-    backendReachable = false;
-    return analyzeOfflinePreset(params);
+    // ignore json parse failure
   }
+  throw new Error(detail);
+}
+
+export async function analyzeSession(params: SolveParams): Promise<AnalysisResponse> {
+  if (isEffectivelyOffline()) {
+    const offlineMod = await getAuthorizedBusinessOfflineEngine();
+    if (offlineMod) {
+      if (params.use_last_upload && lastUploadedRawFile) {
+        return (await offlineMod.parseAndSolveUploadedFile(
+          lastUploadedRawFile,
+          params
+        )) as AnalysisResponse;
+      }
+      return offlineMod.analyzeOfflinePreset(params) as AnalysisResponse;
+    }
+    throw new Error(
+      `${OFFLINE_BUSINESS_ERROR_PREFIX} Offline solving requires an active Paid Business 72-Hour Offline Impound lease. Connect to the internet or upgrade to Paid Business.`
+    );
+  }
+
+  const cachedThin = params.use_last_upload ? getLastThinClientSession() : null;
+  const bodyPayload = cachedThin
+    ? { ...params, session_id: cachedThin.session_id }
+    : params;
+
+  let res: Response;
+  try {
+    res = await fetch('/api/analyze/preset', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...getAuthRequestHeaders(),
+      },
+      body: JSON.stringify(bodyPayload),
+    });
+  } catch {
+    const offlineMod = await getAuthorizedBusinessOfflineEngine();
+    if (offlineMod) {
+      return offlineMod.analyzeOfflinePreset(params) as AnalysisResponse;
+    }
+    throw new Error(
+      'Unable to reach the TrackDyno cloud physics engine. Check your connection (or enable Paid Business Offline Mode before going trackside).'
+    );
+  }
+
+  // Stateless Cloud Run cold-start recovery: re-send cached thin-client channels transparently
+  if (res.status === 410 && cachedThin) {
+    const gz = encodeGzippedChannelRequest(cachedThin, params);
+    const retry = await fetch('/api/analyze/channels', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Content-Encoding': 'gzip',
+        ...getAuthRequestHeaders(),
+      },
+      body: gz as unknown as BodyInit,
+    });
+    if (!retry.ok) {
+      await throwHttpDetailError(retry, 'Failed to re-solve telemetry session.');
+    }
+    return retry.json();
+  }
+
+  if (!res.ok) {
+    await throwHttpDetailError(res, 'Failed to analyze telemetry session.');
+  }
+  return res.json();
 }
 
 export async function uploadTelemetryFile(
   file: File,
   params: Omit<SolveParams, 'preset_id' | 'use_last_upload'>
 ): Promise<AnalysisResponse> {
-  if (!(await isBackendAvailable())) {
-    return parseAndSolveUploadedFile(file, params);
-  }
-  let httpBadRequestError: Error | null = null;
-  try {
-    const form = new FormData();
-    form.append('file', file);
-    form.append('chassis_id', params.chassis_id);
-    form.append('target_class', params.target_class);
-    form.append('scale_weight_lbs', String(params.scale_weight_lbs));
-    form.append('mod_factor', String(params.mod_factor));
-    form.append('ambient_temp_f', String(params.ambient_temp_f));
-    form.append('baro_inhg', String(params.baro_inhg));
-    form.append('humidity_pct', String(params.humidity_pct));
-    form.append('filing_mode', params.filing_mode);
-    form.append('bound_cda_prior', String(params.bound_cda_prior));
-    form.append('use_dynamic_fuel_mass', String(params.use_dynamic_fuel_mass));
-    if (typeof params.cda_override_m2 === 'number' && params.cda_override_m2 > 0.2) {
-      form.append('cda_override_m2', String(params.cda_override_m2));
-    }
-    if (typeof params.cda_bound_pct === 'number') {
-      form.append('cda_bound_pct', String(params.cda_bound_pct));
-    }
-    if (params.vision_override_label) {
-      form.append('vision_override_label', params.vision_override_label);
-    }
-    if (typeof params.wind_speed_mph === 'number') {
-      form.append('wind_speed_mph', String(params.wind_speed_mph));
-    }
-    if (typeof params.wind_dir_deg === 'number') {
-      form.append('wind_dir_deg', String(params.wind_dir_deg));
-    }
-    if (params.lap_window_mode) {
-      form.append('lap_window_mode', params.lap_window_mode);
-    }
-    if (typeof params.lap_range_start === 'number') {
-      form.append('lap_range_start', String(params.lap_range_start));
-    }
-    if (typeof params.lap_range_end === 'number') {
-      form.append('lap_range_end', String(params.lap_range_end));
-    }
-    if (params.tire_compound) {
-      form.append('tire_compound', params.tire_compound);
-    }
-    if (params.channel_overrides && Object.keys(params.channel_overrides).length > 0) {
-      form.append('channel_overrides_json', JSON.stringify(params.channel_overrides));
-    }
+  lastUploadedRawFile = file;
 
-    const res = await fetch('/api/analyze/upload', {
+  if (isEffectivelyOffline()) {
+    const offlineMod = await getAuthorizedBusinessOfflineEngine();
+    if (offlineMod) {
+      return (await offlineMod.parseAndSolveUploadedFile(file, params)) as AnalysisResponse;
+    }
+    throw new Error(
+      `${OFFLINE_BUSINESS_ERROR_PREFIX} Offline telemetry solving requires Paid Business with an active 72-Hour Offline Impound lease.`
+    );
+  }
+
+  // Thin-Client Architecture:
+  // 1. Parse raw binary/CSV log locally in the browser (never uploading 20–50 MB raw files)
+  // 2. Compress compact numeric channels with gzip (~80–350 KB)
+  // 3. Solve physics, aero OLS, and tier-scoped diagnostics on backend/app/physics.py
+  const thinSession = await parseUploadedFileToThinPayload(file, params.channel_overrides);
+  const fullParams: SolveParams = {
+    ...params,
+    use_last_upload: true,
+  };
+  const gzBytes = encodeGzippedChannelRequest(thinSession, fullParams);
+
+  let res: Response;
+  try {
+    res = await fetch('/api/analyze/channels', {
       method: 'POST',
-      body: form,
+      headers: {
+        'Content-Type': 'application/json',
+        'Content-Encoding': 'gzip',
+        ...getAuthRequestHeaders(),
+      },
+      body: gzBytes as unknown as BodyInit,
     });
-    if (!res.ok) {
-      if (res.status === 400) {
-        try {
-          const errJson = (await res.json()) as { detail?: string };
-          if (errJson?.detail) {
-            httpBadRequestError = new Error(errJson.detail);
-          }
-        } catch {
-          // ignore json parse failure
-        }
-        if (httpBadRequestError) throw httpBadRequestError;
-      }
-      return parseAndSolveUploadedFile(file, params);
+  } catch {
+    const offlineMod = await getAuthorizedBusinessOfflineEngine();
+    if (offlineMod) {
+      return (await offlineMod.parseAndSolveUploadedFile(file, params)) as AnalysisResponse;
     }
-    return res.json();
-  } catch (err) {
-    if (httpBadRequestError && err === httpBadRequestError) {
-      throw httpBadRequestError;
-    }
-    backendReachable = false;
-    return parseAndSolveUploadedFile(file, params);
+    throw new Error(
+      'Unable to reach the TrackDyno cloud physics server. Connect to Wi-Fi/cellular or provision Paid Business Offline Mode.'
+    );
+  }
+
+  if (!res.ok) {
+    await throwHttpDetailError(res, 'Telemetry solve failed on server.');
+  }
+  return res.json();
+}
+
+export interface SweepCaseInput {
+  id: string;
+  label: string;
+  params: SolveParams;
+}
+
+export interface SweepRowOutput {
+  id: string;
+  label: string;
+  peak_whp: number;
+  nasa_6pt_whp: number;
+  adjusted_wt_hp: number;
+  min_class_ratio: number;
+  verdict: 'PASS' | 'BORDERLINE' | 'FLAGGED';
+  fitted_cda_m2: number;
+  crr_used: number;
+}
+
+export async function runServerParameterSweep(
+  cases: SweepCaseInput[]
+): Promise<SweepRowOutput[] | null> {
+  if (isEffectivelyOffline() || cases.length === 0) return null;
+  const cachedThin = getLastThinClientSession();
+  const payloadCases = cases.map((c) => ({
+    id: c.id,
+    label: c.label,
+    params:
+      c.params.use_last_upload && cachedThin
+        ? { ...c.params, session_id: cachedThin.session_id }
+        : c.params,
+  }));
+
+  try {
+    const res = await fetch('/api/analyze/sweep', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...getAuthRequestHeaders(),
+      },
+      body: JSON.stringify({ cases: payloadCases }),
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as { rows?: SweepRowOutput[] };
+    return data.rows || null;
+  } catch {
+    return null;
   }
 }
 
 export async function downloadPdfReport(params: SolveParams): Promise<'downloaded' | 'modal'> {
-  if (!(await isBackendAvailable())) {
+  if (isEffectivelyOffline()) {
     return 'modal';
   }
+  const cachedThin = params.use_last_upload ? getLastThinClientSession() : null;
+  const bodyPayload = cachedThin
+    ? { ...params, session_id: cachedThin.session_id }
+    : params;
   try {
     const res = await fetch('/api/report/pdf', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(params),
+      headers: {
+        'Content-Type': 'application/json',
+        ...getAuthRequestHeaders(),
+      },
+      body: JSON.stringify(bodyPayload),
     });
     if (!res.ok) return 'modal';
     const blob = await res.blob();
     const disp = res.headers.get('Content-Disposition') || '';
     const match = disp.match(/filename="([^"]+)"/);
-    const filename = match ? match[1] : 'NASA_TrackDyno_Compliance_Report.pdf';
+    const filename = match ? match[1] : 'NASA_TrackDyno_Report.pdf';
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;

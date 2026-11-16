@@ -19,11 +19,13 @@ import {
   Download,
   FileSpreadsheet,
   GitCompareArrows,
+  Lock,
   Pin,
   Sliders,
   Target,
   X,
 } from 'lucide-react';
+import { useEntitlement } from '../entitlements';
 import {
   downloadDyno50RpmCsv,
   downloadDynojetWinpepCsv,
@@ -109,7 +111,11 @@ export const VirtualDynoPanel: React.FC<VirtualDynoPanelProps> = ({
   aiTargetCurve = null,
   showAiTargetOverlay = false,
 }) => {
-  const [showTorqueCurve, setShowTorqueCurve] = useState(true);
+  const { hasTier, openUpgradeModal } = useEntitlement();
+  const canViewTorque = hasTier('consumer');
+  const canExport = hasTier('consumer');
+  const [showTorqueCurvePref, setShowTorqueCurve] = useState(true);
+  const showTorqueCurve = canViewTorque && showTorqueCurvePref;
   const [showCrankBhp, setShowCrankBhp] = useState(false);
   const [showWotScatter, setShowWotScatter] = useState(false);
   const [showChartOptions, setShowChartOptions] = useState(false);
@@ -139,13 +145,13 @@ export const VirtualDynoPanel: React.FC<VirtualDynoPanelProps> = ({
       whp_ci_high: Number((pt.whp_ci_high * corrScale).toFixed(1)),
       bhp: Number((pt.bhp * corrScale).toFixed(1)),
       wtq_lbft:
-        pt.wtq_lbft !== undefined ? Number((pt.wtq_lbft * corrScale).toFixed(1)) : undefined,
+        pt.wtq_lbft != null ? Number((pt.wtq_lbft * corrScale).toFixed(1)) : undefined,
       wtq_ci_low:
-        pt.wtq_ci_low !== undefined ? Number((pt.wtq_ci_low * corrScale).toFixed(1)) : undefined,
+        pt.wtq_ci_low != null ? Number((pt.wtq_ci_low * corrScale).toFixed(1)) : undefined,
       wtq_ci_high:
-        pt.wtq_ci_high !== undefined ? Number((pt.wtq_ci_high * corrScale).toFixed(1)) : undefined,
+        pt.wtq_ci_high != null ? Number((pt.wtq_ci_high * corrScale).toFixed(1)) : undefined,
       ctq_lbft:
-        pt.ctq_lbft !== undefined ? Number((pt.ctq_lbft * corrScale).toFixed(1)) : undefined,
+        pt.ctq_lbft != null ? Number((pt.ctq_lbft * corrScale).toFixed(1)) : undefined,
     }));
 
     return enrichInterpolatedDynoPoints(scaledInput, acceptedWhpLimit).map((pt) => {
@@ -174,12 +180,12 @@ export const VirtualDynoPanel: React.FC<VirtualDynoPanelProps> = ({
       whp_ci_low: Number((b.whp_ci_low * corrScale).toFixed(1)),
       whp_ci_high: Number((b.whp_ci_high * corrScale).toFixed(1)),
       bhp: Number((b.bhp * corrScale).toFixed(1)),
-      wtq_lbft: b.wtq_lbft !== undefined ? Number((b.wtq_lbft * corrScale).toFixed(1)) : undefined,
+      wtq_lbft: b.wtq_lbft != null ? Number((b.wtq_lbft * corrScale).toFixed(1)) : undefined,
       wtq_ci_low:
-        b.wtq_ci_low !== undefined ? Number((b.wtq_ci_low * corrScale).toFixed(1)) : undefined,
+        b.wtq_ci_low != null ? Number((b.wtq_ci_low * corrScale).toFixed(1)) : undefined,
       wtq_ci_high:
-        b.wtq_ci_high !== undefined ? Number((b.wtq_ci_high * corrScale).toFixed(1)) : undefined,
-      ctq_lbft: b.ctq_lbft !== undefined ? Number((b.ctq_lbft * corrScale).toFixed(1)) : undefined,
+        b.wtq_ci_high != null ? Number((b.wtq_ci_high * corrScale).toFixed(1)) : undefined,
+      ctq_lbft: b.ctq_lbft != null ? Number((b.ctq_lbft * corrScale).toFixed(1)) : undefined,
     }));
     return enrichDynoBins(scaledBins, acceptedWhpLimit);
   }, [dyno_bins, acceptedWhpLimit, corrScale]);
@@ -443,37 +449,49 @@ export const VirtualDynoPanel: React.FC<VirtualDynoPanelProps> = ({
             </div>
           )}
 
-          {/* 1-Click Dynojet WinPEP Compatible CSV Download */}
+          {/* 1-Click Dynojet WinPEP Compatible CSV Download (Visible on Free -> Opens Upgrade Modal) */}
           <button
             id="btn-dynojet-winpep-csv"
             type="button"
-            onClick={() =>
+            onClick={() => {
+              if (!canExport) {
+                openUpgradeModal('consumer', 'export_download');
+                return;
+              }
               downloadDynojetWinpepCsv(data, {
                 correctionMode,
-              })
-            }
+              });
+            }}
             title={`Download clean Dynojet WinPEP-compatible CSV (Engine Speed, Power, Torque in ${modeMeta.shortLabel}) for Excel & series spreadsheets`}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm font-semibold bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-200 cursor-pointer transition-colors"
           >
-            <FileSpreadsheet className="w-4 h-4 text-amber-300" />
+            {!canExport ? (
+              <Lock className="w-3.5 h-3.5 text-amber-300" />
+            ) : (
+              <FileSpreadsheet className="w-4 h-4 text-amber-300" />
+            )}
             Dynojet CSV
           </button>
 
-          {/* 1-Click Full 50-RPM Engineering CSV Download */}
+          {/* 1-Click Full 50-RPM Engineering CSV Download (Visible on Free -> Opens Upgrade Modal) */}
           <button
             id="btn-full-50rpm-csv"
             type="button"
-            onClick={() =>
+            onClick={() => {
+              if (!canExport) {
+                openUpgradeModal('consumer', 'export_download');
+                return;
+              }
               downloadDyno50RpmCsv(data, {
                 teamTorqueMode,
                 acceptedWhpLimit,
                 correctionMode,
-              })
-            }
+              });
+            }}
             title="Download full 50-RPM WHP & Torque engineering table with SAE/STD/DIN/Uncorrected & 95% CI"
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm font-semibold bg-[#0C1017] hover:bg-[#182232] border border-[#2C3A4E] text-emerald-300 cursor-pointer transition-colors"
           >
-            <Download className="w-4 h-4" />
+            {!canExport ? <Lock className="w-3.5 h-3.5" /> : <Download className="w-4 h-4" />}
             Full CSV
           </button>
 
@@ -509,15 +527,26 @@ export const VirtualDynoPanel: React.FC<VirtualDynoPanelProps> = ({
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex flex-wrap items-center gap-3">
               {!teamTorqueMode && officialView === 'chart' && (
-                <label className="flex items-center gap-2 text-sm text-[#CBD5E1] cursor-pointer select-none px-3 py-1.5 rounded-lg bg-[#0C1017] border border-[#2C3A4E]">
-                  <input
-                    type="checkbox"
-                    checked={showTorqueCurve}
-                    onChange={(e) => setShowTorqueCurve(e.target.checked)}
-                    className="accent-sky-400 w-4 h-4"
-                  />
-                  Show Wheel Torque Curve (lb-ft)
-                </label>
+                canViewTorque ? (
+                  <label className="flex items-center gap-2 text-sm text-[#CBD5E1] cursor-pointer select-none px-3 py-1.5 rounded-lg bg-[#0C1017] border border-[#2C3A4E]">
+                    <input
+                      type="checkbox"
+                      checked={showTorqueCurve}
+                      onChange={(e) => setShowTorqueCurve(e.target.checked)}
+                      className="accent-sky-400 w-4 h-4"
+                    />
+                    Show Wheel Torque Curve (lb-ft)
+                  </label>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => openUpgradeModal('consumer', 'torque_curve')}
+                    className="inline-flex items-center gap-2 text-sm text-sky-300 hover:text-sky-200 cursor-pointer px-3 py-1.5 rounded-lg bg-[#0C1017] border border-sky-500/35"
+                  >
+                    <Lock className="w-3.5 h-3.5" />
+                    Unlock Wheel Torque Curve (lb-ft)
+                  </button>
+                )
               )}
 
               {isChartVisible && (data.wot_scatter_samples?.length ?? 0) > 0 && (
@@ -682,20 +711,31 @@ export const VirtualDynoPanel: React.FC<VirtualDynoPanelProps> = ({
               )}
             </span>
 
-            <span>
-              <span className="text-[#94A3B8]">Torque:</span>{' '}
-              <strong className="text-sky-300">{readoutPt.wtq_lbft.toFixed(1)} lb-ft</strong>
-              {readoutPt.deltaWtq !== null && (
-                <span
-                  className={`ml-1.5 font-semibold ${
-                    readoutPt.deltaWtq >= 0 ? 'text-emerald-400' : 'text-rose-400'
-                  }`}
-                >
-                  ({readoutPt.deltaWtq >= 0 ? '+' : ''}
-                  {readoutPt.deltaWtq.toFixed(1)})
-                </span>
-              )}
-            </span>
+            {canViewTorque ? (
+              <span>
+                <span className="text-[#94A3B8]">Torque:</span>{' '}
+                <strong className="text-sky-300">{readoutPt.wtq_lbft.toFixed(1)} lb-ft</strong>
+                {readoutPt.deltaWtq !== null && (
+                  <span
+                    className={`ml-1.5 font-semibold ${
+                      readoutPt.deltaWtq >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                    }`}
+                  >
+                    ({readoutPt.deltaWtq >= 0 ? '+' : ''}
+                    {readoutPt.deltaWtq.toFixed(1)})
+                  </span>
+                )}
+              </span>
+            ) : (
+              <button
+                type="button"
+                onClick={() => openUpgradeModal('consumer', 'torque_curve')}
+                className="inline-flex items-center gap-1 text-xs text-sky-300 hover:text-sky-200 cursor-pointer"
+              >
+                <Lock className="w-3 h-3" />
+                <span>Torque: Pro</span>
+              </button>
+            )}
 
             <span className="hidden lg:inline">
               <span className="text-[#94A3B8]">95% CI:</span>{' '}
@@ -1076,7 +1116,17 @@ export const VirtualDynoPanel: React.FC<VirtualDynoPanelProps> = ({
                         {row.whp.toFixed(1)} WHP
                       </td>
                       <td className="py-1.5 px-3 font-bold text-sky-300 whitespace-nowrap">
-                        {row.wtq_lbft.toFixed(1)} lb-ft
+                        {canViewTorque ? (
+                          `${row.wtq_lbft.toFixed(1)} lb-ft`
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => openUpgradeModal('consumer', 'torque_curve')}
+                            className="inline-flex items-center gap-1 text-xs text-sky-300/80 hover:text-sky-200 cursor-pointer"
+                          >
+                            <Lock className="w-3 h-3" /> Pro
+                          </button>
+                        )}
                       </td>
                       {pinnedBaseline && (
                         <td
@@ -1088,19 +1138,23 @@ export const VirtualDynoPanel: React.FC<VirtualDynoPanelProps> = ({
                                 : 'text-rose-400'
                           }`}
                         >
-                          {dWhp === null || dWtq === null
+                          {dWhp === null
                             ? '—'
-                            : `${dWhp >= 0 ? '+' : ''}${dWhp.toFixed(1)} HP / ${dWtq >= 0 ? '+' : ''}${dWtq.toFixed(1)} lb-ft`}
+                            : canViewTorque && dWtq !== null
+                              ? `${dWhp >= 0 ? '+' : ''}${dWhp.toFixed(1)} HP / ${dWtq >= 0 ? '+' : ''}${dWtq.toFixed(1)} lb-ft`
+                              : `${dWhp >= 0 ? '+' : ''}${dWhp.toFixed(1)} HP`}
                         </td>
                       )}
                       <td className="py-1.5 px-3 text-[#94A3B8] whitespace-nowrap">
                         [{row.whp_ci_low.toFixed(1)}, {row.whp_ci_high.toFixed(1)}]
                       </td>
                       <td className="py-1.5 px-3 text-[#94A3B8] whitespace-nowrap">
-                        [{row.wtq_ci_low.toFixed(1)}, {row.wtq_ci_high.toFixed(1)}]
+                        {canViewTorque ? `[${row.wtq_ci_low.toFixed(1)}, ${row.wtq_ci_high.toFixed(1)}]` : '—'}
                       </td>
                       <td className="py-1.5 px-3 text-[#E2E8F0] whitespace-nowrap">
-                        {row.bhp.toFixed(0)} BHP / {row.ctq_lbft.toFixed(0)} lb-ft
+                        {canViewTorque
+                          ? `${row.bhp.toFixed(0)} BHP / ${row.ctq_lbft.toFixed(0)} lb-ft`
+                          : `${row.bhp.toFixed(0)} BHP`}
                       </td>
                       <td className="py-1.5 px-3 text-[#94A3B8] whitespace-nowrap">
                         {estimate4thGearMph(row.rpm, data).toFixed(0)} mph

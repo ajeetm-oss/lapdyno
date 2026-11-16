@@ -26,7 +26,8 @@ import {
   recomputeAssessmentFromFeatures,
   runZeroShotChannelMapper,
 } from '../frontierAi';
-import { createObfuscatedCustomEcuDemoFile } from '../offlineEngine';
+import { useEntitlement } from '../entitlements';
+import { createObfuscatedCustomEcuDemoFile } from '../telemetryClientParser';
 import { SAMPLE_IMPOUND_PHOTOS, type SampleImpoundPhoto } from '../sampleImpoundPhotos';
 import type {
   ChannelOverrideSpec,
@@ -184,6 +185,7 @@ export const FrontierAiCopilotPanel: React.FC<FrontierAiCopilotPanelProps> = ({
   onApplyChannelOverrides,
   onClearChannelOverrides,
 }) => {
+  const { hasTier, openUpgradeModal } = useEntitlement();
   const photoInputRef = useRef<HTMLInputElement | null>(null);
   const lastAnalyzedChassisIdRef = useRef<string>(selectedChassis.id);
   const [photos, setPhotos] = useState<PhotoInputItem[]>([]);
@@ -198,6 +200,10 @@ export const FrontierAiCopilotPanel: React.FC<FrontierAiCopilotPanelProps> = ({
   ) => {
     if (nextPhotos.length === 0) {
       onChangeVisionAssessment(null);
+      return;
+    }
+    if (!hasTier('consumer')) {
+      openUpgradeModal('consumer', 'photo_aero');
       return;
     }
     if (!preserveNotice) {

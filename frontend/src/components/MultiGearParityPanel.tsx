@@ -9,6 +9,8 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
+import { Lock } from 'lucide-react';
+import { useEntitlement } from '../entitlements';
 import { getCorrectionModeMeta, getCorrectionScale } from '../exportDynoCsv';
 import { enrichDynoBins } from '../torquePhysics';
 import type { AnalysisResponse, CorrectionDisplayMode } from '../types';
@@ -25,8 +27,10 @@ export const MultiGearParityPanel: React.FC<MultiGearParityPanelProps> = ({
   acceptedWhpLimit = 255,
   correctionMode = 'sae_j1349',
 }) => {
+  const { hasTier, openUpgradeModal } = useEntitlement();
+  const canViewTorque = hasTier('consumer');
   const [metric, setMetric] = useState<'whp' | 'tq'>('whp');
-  const activeMetric = metric;
+  const activeMetric = canViewTorque ? metric : 'whp';
 
   const { dyno_bins, gear_clusters, compliance } = data;
   const corrScale = getCorrectionScale(compliance, correctionMode);
@@ -39,11 +43,11 @@ export const MultiGearParityPanel: React.FC<MultiGearParityPanelProps> = ({
       whp_ci_low: Number((b.whp_ci_low * corrScale).toFixed(1)),
       whp_ci_high: Number((b.whp_ci_high * corrScale).toFixed(1)),
       bhp: Number((b.bhp * corrScale).toFixed(1)),
-      wtq_lbft: b.wtq_lbft !== undefined ? Number((b.wtq_lbft * corrScale).toFixed(1)) : undefined,
+      wtq_lbft: b.wtq_lbft != null ? Number((b.wtq_lbft * corrScale).toFixed(1)) : undefined,
       wtq_ci_low:
-        b.wtq_ci_low !== undefined ? Number((b.wtq_ci_low * corrScale).toFixed(1)) : undefined,
+        b.wtq_ci_low != null ? Number((b.wtq_ci_low * corrScale).toFixed(1)) : undefined,
       wtq_ci_high:
-        b.wtq_ci_high !== undefined ? Number((b.wtq_ci_high * corrScale).toFixed(1)) : undefined,
+        b.wtq_ci_high != null ? Number((b.wtq_ci_high * corrScale).toFixed(1)) : undefined,
       gear3_whp: b.gear3_whp != null ? Number((b.gear3_whp * corrScale).toFixed(1)) : null,
       gear4_whp: b.gear4_whp != null ? Number((b.gear4_whp * corrScale).toFixed(1)) : null,
       gear5_whp: b.gear5_whp != null ? Number((b.gear5_whp * corrScale).toFixed(1)) : null,
@@ -92,11 +96,18 @@ export const MultiGearParityPanel: React.FC<MultiGearParityPanelProps> = ({
             </button>
             <button
               type="button"
-              onClick={() => setMetric('tq')}
-              className={`px-2 py-0.5 rounded cursor-pointer ${
+              onClick={() => {
+                if (!canViewTorque) {
+                  openUpgradeModal('consumer', 'torque_curve');
+                  return;
+                }
+                setMetric('tq');
+              }}
+              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded cursor-pointer ${
                 activeMetric === 'tq' ? 'bg-sky-500/20 text-sky-300' : 'text-[#94A3B8]'
               }`}
             >
+              {!canViewTorque && <Lock className="w-2.5 h-2.5" />}
               Torque
             </button>
           </div>

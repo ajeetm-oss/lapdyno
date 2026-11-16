@@ -10,6 +10,7 @@ __pycache__/
 .env.*
 frontend/.env*
 backend/.env*
+backend/.entitlements_local.json
 frontend/dist/
 .DS_Store
 *.log

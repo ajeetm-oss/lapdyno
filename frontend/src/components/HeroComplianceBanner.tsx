@@ -4,9 +4,11 @@ import {
   ChevronDown,
   ChevronUp,
   CloudSun,
+  Lock,
   ShieldAlert,
   ShieldCheck,
 } from 'lucide-react';
+import { useEntitlement } from '../entitlements';
 import {
   CORRECTION_MODES_ORDER,
   getCorrectionModeMeta,
@@ -41,6 +43,9 @@ export const HeroComplianceBanner: React.FC<HeroComplianceBannerProps> = ({
   pinnedBaseline = null,
   weatherRecognition = null,
 }) => {
+  const { hasTier, openUpgradeModal } = useEntitlement();
+  const canViewTorque = hasTier('consumer');
+  const canViewBusiness = hasTier('business');
   const [showTechSpecs, setShowTechSpecs] = useState(false);
   const { compliance: c } = data;
   const failedGates = data.anticheat_gates.filter((g) => g.status === 'FAIL');
@@ -110,8 +115,8 @@ export const HeroComplianceBanner: React.FC<HeroComplianceBannerProps> = ({
 
   return (
     <section aria-label="Virtual Dyno Summary Metrics" className="space-y-3">
-      {/* Surface a prominent Integrity / Tamper alert bar if any telemetry verification gate failed */}
-      {failedGates.length > 0 && (
+      {/* Surface a prominent Integrity / Tamper alert bar only on Paid Business */}
+      {canViewBusiness && failedGates.length > 0 && (
         <div
           role="alert"
           className="rounded-lg border border-red-500/50 bg-red-950/45 px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-sm text-red-200"
@@ -220,44 +225,70 @@ export const HeroComplianceBanner: React.FC<HeroComplianceBannerProps> = ({
               </div>
             </div>
 
-            {/* Card 2: Peak Wheel Torque (Equal Co-Star) */}
-            <div className="impound-panel p-5 flex flex-col justify-between border-sky-500/30">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-xs sm:text-sm font-semibold uppercase tracking-wide text-sky-200">
-                  Peak Wheel Torque
-                </span>
-                <span className="text-xs font-mono font-semibold px-2.5 py-0.5 rounded-full bg-sky-500/15 border border-sky-500/30 text-sky-300">
-                  @ {tqSummary.peakWtqRpm.toLocaleString()} RPM
-                </span>
-              </div>
-              <div className="mt-2.5 flex items-baseline gap-2 flex-wrap">
-                <span className="text-3xl sm:text-4xl font-mono font-bold text-sky-300 tracking-tight">
-                  {tqSummary.peakWtqLbFt.toFixed(1)}
-                </span>
-                <span className="text-base font-mono font-semibold text-sky-400">lb-ft</span>
-                <span className="text-xs font-mono text-[#94A3B8]">({modeMeta.shortLabel})</span>
-                {deltaPeakWtq !== null && (
-                  <span
-                    className={`text-xs font-mono font-semibold px-2 py-0.5 rounded ${
-                      deltaPeakWtq >= 0
-                        ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
-                        : 'bg-rose-500/15 text-rose-300 border border-rose-500/30'
-                    }`}
-                  >
-                    {deltaPeakWtq >= 0 ? '+' : ''}
-                    {deltaPeakWtq.toFixed(1)} vs Base
+            {/* Card 2: Peak Wheel Torque (Unlocked in Consumer & Business; Click-to-Upgrade on Free) */}
+            {canViewTorque ? (
+              <div className="impound-panel p-5 flex flex-col justify-between border-sky-500/30">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs sm:text-sm font-semibold uppercase tracking-wide text-sky-200">
+                    Peak Wheel Torque
                   </span>
-                )}
+                  <span className="text-xs font-mono font-semibold px-2.5 py-0.5 rounded-full bg-sky-500/15 border border-sky-500/30 text-sky-300">
+                    @ {tqSummary.peakWtqRpm.toLocaleString()} RPM
+                  </span>
+                </div>
+                <div className="mt-2.5 flex items-baseline gap-2 flex-wrap">
+                  <span className="text-3xl sm:text-4xl font-mono font-bold text-sky-300 tracking-tight">
+                    {tqSummary.peakWtqLbFt.toFixed(1)}
+                  </span>
+                  <span className="text-base font-mono font-semibold text-sky-400">lb-ft</span>
+                  <span className="text-xs font-mono text-[#94A3B8]">({modeMeta.shortLabel})</span>
+                  {deltaPeakWtq !== null && (
+                    <span
+                      className={`text-xs font-mono font-semibold px-2 py-0.5 rounded ${
+                        deltaPeakWtq >= 0
+                          ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                          : 'bg-rose-500/15 text-rose-300 border border-rose-500/30'
+                      }`}
+                    >
+                      {deltaPeakWtq >= 0 ? '+' : ''}
+                      {deltaPeakWtq.toFixed(1)} vs Base
+                    </span>
+                  )}
+                </div>
+                <div className="mt-3 pt-2.5 border-t border-[#1A2434] text-xs sm:text-sm font-mono text-[#94A3B8]">
+                  <strong className="text-[#E2E8F0]">
+                    {(c.scale_weight_lbs / Math.max(tqSummary.peakWtqLbFt, 1)).toFixed(2)} lbs/lb-ft
+                  </strong>{' '}
+                  &bull; &plusmn;{tqSummary.peakWtqCiHalf.toFixed(1)} lb-ft (95% CI)
+                </div>
               </div>
-              <div className="mt-3 pt-2.5 border-t border-[#1A2434] text-xs sm:text-sm font-mono text-[#94A3B8]">
-                <strong className="text-[#E2E8F0]">
-                  {(c.scale_weight_lbs / Math.max(tqSummary.peakWtqLbFt, 1)).toFixed(2)} lbs/lb-ft
-                </strong>{' '}
-                &bull; &plusmn;{tqSummary.peakWtqCiHalf.toFixed(1)} lb-ft (95% CI)
-              </div>
-            </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => openUpgradeModal('consumer', 'torque_kpi')}
+                className="impound-panel p-5 flex flex-col justify-between border-sky-500/30 hover:border-sky-400/70 text-left cursor-pointer transition-colors group"
+              >
+                <div className="flex items-center justify-between gap-2 w-full">
+                  <span className="text-xs sm:text-sm font-semibold uppercase tracking-wide text-sky-200">
+                    Peak Wheel Torque
+                  </span>
+                  <span className="inline-flex items-center gap-1 text-xs font-mono font-semibold px-2.5 py-0.5 rounded-full bg-sky-500/15 border border-sky-400/40 text-sky-300">
+                    <Lock className="w-3 h-3" /> Consumer Pro
+                  </span>
+                </div>
+                <div className="mt-2.5 flex items-baseline gap-2">
+                  <span className="text-3xl sm:text-4xl font-mono font-bold text-slate-600 select-none blur-[4px]">
+                    248.6
+                  </span>
+                  <span className="text-base font-mono font-semibold text-sky-400/75">lb-ft</span>
+                </div>
+                <div className="mt-3 pt-2.5 border-t border-[#1A2434] w-full flex items-center justify-between text-xs font-semibold text-sky-300 group-hover:text-sky-200">
+                  <span>Unlock Torque Curves &amp; Exports &rarr;</span>
+                </div>
+              </button>
+            )}
 
-            {/* Card 3: Powerband Average WHP & Torque */}
+            {/* Card 3: Powerband Average WHP (& Torque when Consumer+) */}
             <div className="impound-panel p-5 flex flex-col justify-between">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-xs sm:text-sm font-semibold uppercase tracking-wide text-[#CBD5E1]">
@@ -272,11 +303,15 @@ export const HeroComplianceBanner: React.FC<HeroComplianceBannerProps> = ({
                   {dispAvgWhp.toFixed(1)}
                 </span>
                 <span className="text-sm font-mono font-semibold text-amber-300">WHP</span>
-                <span className="text-[#64748B]">&bull;</span>
-                <span className="text-xl sm:text-2xl font-mono font-bold text-sky-300">
-                  {tqSummary.midrangeAvgWtqLbFt.toFixed(1)}
-                </span>
-                <span className="text-xs font-mono font-semibold text-sky-400">lb-ft</span>
+                {canViewTorque && (
+                  <>
+                    <span className="text-[#64748B]">&bull;</span>
+                    <span className="text-xl sm:text-2xl font-mono font-bold text-sky-300">
+                      {tqSummary.midrangeAvgWtqLbFt.toFixed(1)}
+                    </span>
+                    <span className="text-xs font-mono font-semibold text-sky-400">lb-ft</span>
+                  </>
+                )}
               </div>
               <div className="mt-3 pt-2.5 border-t border-[#1A2434] text-xs sm:text-sm font-mono text-[#94A3B8]">
                 {spanLowRpm.toLocaleString()}&ndash;{spanHighRpm.toLocaleString()} RPM &bull;{' '}
@@ -284,13 +319,22 @@ export const HeroComplianceBanner: React.FC<HeroComplianceBannerProps> = ({
               </div>
             </div>
 
-            {/* Card 4: Log Integrity & Run Conditions */}
+            {/* Card 4: Run Conditions (+ 6-Gate Integrity on Business) */}
             <div className="impound-panel p-5 flex flex-col justify-between">
               <div className="flex items-center justify-between gap-2 flex-wrap">
                 <span className="text-xs sm:text-sm font-semibold uppercase tracking-wide text-[#CBD5E1]">
-                  Log Integrity &amp; Conditions
+                  {canViewBusiness ? 'Log Integrity & Conditions' : 'Run Conditions'}
                 </span>
-                {failedGates.length > 0 ? (
+                {!canViewBusiness ? (
+                  <button
+                    type="button"
+                    onClick={() => openUpgradeModal('business', 'anticheat_gates')}
+                    className="inline-flex items-center gap-1 text-xs font-mono font-semibold px-2.5 py-0.5 rounded-full bg-amber-500/15 text-amber-300 border border-amber-500/35 hover:bg-amber-500/25 cursor-pointer"
+                  >
+                    <Lock className="w-3 h-3" />
+                    6-Gate Audit
+                  </button>
+                ) : failedGates.length > 0 ? (
                   <span className="inline-flex items-center gap-1 text-xs font-mono font-bold px-2.5 py-0.5 rounded-full bg-red-500/20 text-red-300 border border-red-500/45">
                     <ShieldAlert className="w-3.5 h-3.5" />
                     TAMPER FLAG ({failedGates.length})

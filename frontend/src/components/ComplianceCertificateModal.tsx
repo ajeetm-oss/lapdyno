@@ -25,6 +25,7 @@ import {
   enrichInterpolatedDynoPoints,
   hpToTorqueLbFt,
 } from '../torquePhysics';
+import { useEntitlement } from '../entitlements';
 import { TrackDynoLogo } from './TrackDynoLogo';
 import type {
   AnalysisResponse,
@@ -61,6 +62,8 @@ export const ComplianceCertificateModal: React.FC<ComplianceCertificateModalProp
   currentWeightLbs = null,
   onClose,
 }) => {
+  const { hasTier, openUpgradeModal } = useEntitlement();
+  const canViewBusiness = hasTier('business');
   const [scheduleGranularity, setScheduleGranularity] = useState<'250rpm' | '50rpm'>('250rpm');
   const dialogRef = useRef<HTMLDivElement>(null);
   const closeBtnRef = useRef<HTMLButtonElement>(null);
@@ -163,13 +166,13 @@ export const ComplianceCertificateModal: React.FC<ComplianceCertificateModalProp
         whp_ci_high: Number((pt.whp_ci_high * corrScale).toFixed(1)),
         bhp: Number((pt.bhp * corrScale).toFixed(1)),
         wtq_lbft:
-          pt.wtq_lbft !== undefined ? Number((pt.wtq_lbft * corrScale).toFixed(1)) : undefined,
+          pt.wtq_lbft != null ? Number((pt.wtq_lbft * corrScale).toFixed(1)) : undefined,
         wtq_ci_low:
-          pt.wtq_ci_low !== undefined ? Number((pt.wtq_ci_low * corrScale).toFixed(1)) : undefined,
+          pt.wtq_ci_low != null ? Number((pt.wtq_ci_low * corrScale).toFixed(1)) : undefined,
         wtq_ci_high:
-          pt.wtq_ci_high !== undefined ? Number((pt.wtq_ci_high * corrScale).toFixed(1)) : undefined,
+          pt.wtq_ci_high != null ? Number((pt.wtq_ci_high * corrScale).toFixed(1)) : undefined,
         ctq_lbft:
-          pt.ctq_lbft !== undefined ? Number((pt.ctq_lbft * corrScale).toFixed(1)) : undefined,
+          pt.ctq_lbft != null ? Number((pt.ctq_lbft * corrScale).toFixed(1)) : undefined,
       })),
     [dyno_smooth_50rpm, corrScale]
   );
@@ -186,12 +189,12 @@ export const ComplianceCertificateModal: React.FC<ComplianceCertificateModalProp
       whp_ci_low: Number((b.whp_ci_low * corrScale).toFixed(1)),
       whp_ci_high: Number((b.whp_ci_high * corrScale).toFixed(1)),
       bhp: Number((b.bhp * corrScale).toFixed(1)),
-      wtq_lbft: b.wtq_lbft !== undefined ? Number((b.wtq_lbft * corrScale).toFixed(1)) : undefined,
+      wtq_lbft: b.wtq_lbft != null ? Number((b.wtq_lbft * corrScale).toFixed(1)) : undefined,
       wtq_ci_low:
-        b.wtq_ci_low !== undefined ? Number((b.wtq_ci_low * corrScale).toFixed(1)) : undefined,
+        b.wtq_ci_low != null ? Number((b.wtq_ci_low * corrScale).toFixed(1)) : undefined,
       wtq_ci_high:
-        b.wtq_ci_high !== undefined ? Number((b.wtq_ci_high * corrScale).toFixed(1)) : undefined,
-      ctq_lbft: b.ctq_lbft !== undefined ? Number((b.ctq_lbft * corrScale).toFixed(1)) : undefined,
+        b.wtq_ci_high != null ? Number((b.wtq_ci_high * corrScale).toFixed(1)) : undefined,
+      ctq_lbft: b.ctq_lbft != null ? Number((b.ctq_lbft * corrScale).toFixed(1)) : undefined,
     }));
     return enrichDynoBins(scaledBins, acceptedWhpLimit);
   }, [dyno_bins, acceptedWhpLimit, corrScale]);
@@ -242,7 +245,7 @@ export const ComplianceCertificateModal: React.FC<ComplianceCertificateModalProp
         if (bp.rpm >= minRpm && bp.rpm <= maxRpm) {
           const bWhp = bp.whp * baseCorrScale;
           const bWtq =
-            bp.wtq_lbft !== undefined
+            bp.wtq_lbft != null
               ? bp.wtq_lbft * baseCorrScale
               : hpToTorqueLbFt(bWhp, bp.rpm);
           minVal = Math.min(minVal, bWhp, bWtq);
@@ -1309,52 +1312,70 @@ ${certEl.innerHTML}
               </div>
             </div>
 
-            {/* 6. Six-Gate Signal & Kinematic Integrity Verification */}
-            <div>
-              <h3 className="text-xs font-bold uppercase tracking-wider text-slate-700 mb-1.5">
-                Telemetry Signal &amp; Kinematic Integrity Audit
-              </h3>
-              <div className="overflow-x-auto rounded border border-slate-300">
-                <table className="w-full text-left border-collapse text-[11px]">
-                  <thead>
-                    <tr className="bg-slate-100 text-slate-700 border-b border-slate-300">
-                      <th className="py-1.5 px-2.5 border border-slate-300">Gate</th>
-                      <th className="py-1.5 px-2.5 border border-slate-300">Verification</th>
-                      <th className="py-1.5 px-2.5 border border-slate-300">Measured</th>
-                      <th className="py-1.5 px-2.5 border border-slate-300">Status</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {anticheat_gates.map((g) => (
-                      <tr key={g.gate_id} className="border-b border-slate-200">
-                        <td className="py-1 px-2.5 border border-slate-200 font-mono font-semibold text-slate-700">
-                          {g.gate_id}
-                        </td>
-                        <td className="py-1 px-2.5 border border-slate-200 text-slate-900">
-                          {g.name}
-                        </td>
-                        <td className="py-1 px-2.5 border border-slate-200 font-mono text-slate-700">
-                          {g.metric_value}
-                        </td>
-                        <td className="py-1 px-2.5 border border-slate-200 font-mono font-bold">
-                          <span
-                            className={
-                              g.status === 'PASS'
-                                ? 'text-emerald-700'
-                                : g.status === 'WARN'
-                                  ? 'text-amber-700'
-                                  : 'text-red-700'
-                            }
-                          >
-                            {g.status}
-                          </span>
-                        </td>
+            {/* 6. Six-Gate Signal & Kinematic Integrity Verification (Paid Business Only) */}
+            {canViewBusiness && anticheat_gates.length > 0 ? (
+              <div>
+                <h3 className="text-xs font-bold uppercase tracking-wider text-slate-700 mb-1.5">
+                  Telemetry Signal &amp; Kinematic Integrity Audit
+                </h3>
+                <div className="overflow-x-auto rounded border border-slate-300">
+                  <table className="w-full text-left border-collapse text-[11px]">
+                    <thead>
+                      <tr className="bg-slate-100 text-slate-700 border-b border-slate-300">
+                        <th className="py-1.5 px-2.5 border border-slate-300">Gate</th>
+                        <th className="py-1.5 px-2.5 border border-slate-300">Verification</th>
+                        <th className="py-1.5 px-2.5 border border-slate-300">Measured</th>
+                        <th className="py-1.5 px-2.5 border border-slate-300">Status</th>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
+                    </thead>
+                    <tbody>
+                      {anticheat_gates.map((g) => (
+                        <tr key={g.gate_id} className="border-b border-slate-200">
+                          <td className="py-1 px-2.5 border border-slate-200 font-mono font-semibold text-slate-700">
+                            {g.gate_id}
+                          </td>
+                          <td className="py-1 px-2.5 border border-slate-200 text-slate-900">
+                            {g.name}
+                          </td>
+                          <td className="py-1 px-2.5 border border-slate-200 font-mono text-slate-700">
+                            {g.metric_value}
+                          </td>
+                          <td className="py-1 px-2.5 border border-slate-200 font-mono font-bold">
+                            <span
+                              className={
+                                g.status === 'PASS'
+                                  ? 'text-emerald-700'
+                                  : g.status === 'WARN'
+                                    ? 'text-amber-700'
+                                    : 'text-red-700'
+                              }
+                            >
+                              {g.status}
+                            </span>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
               </div>
-            </div>
+            ) : (
+              <div className="print:hidden rounded-lg border border-amber-300 bg-amber-50 px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-800">
+                <span>
+                  <strong>Personal Virtual Dyno Sheet (Consumer Pro).</strong> Need the Official 6-Gate Anti-Cheat Stamp &amp; Steward Sign-Off Certificate?
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClose();
+                    openUpgradeModal('business', 'steward_dispute');
+                  }}
+                  className="px-3 py-1.5 rounded bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold cursor-pointer"
+                >
+                  Upgrade to Business &rarr;
+                </button>
+              </div>
+            )}
           </div>
         </div>
       </div>

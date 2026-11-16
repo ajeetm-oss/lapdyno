@@ -170,7 +170,15 @@ def test_api_endpoints_and_pdf():
     assert r_solve.json()["compliance"]["verdict"] == "PASS"
     assert r_solve.json()["compliance"]["tamper_flagged"] is False
 
-    r_pdf = client.post("/api/report/pdf", json={"preset_id": "sonoma_vbox_34laps"})
+    # Free tier cannot download PDF reports (403); Paid Consumer & Business succeed (200)
+    r_pdf_free = client.post("/api/report/pdf", json={"preset_id": "sonoma_vbox_34laps"})
+    assert r_pdf_free.status_code == 403
+
+    r_pdf = client.post(
+        "/api/report/pdf",
+        json={"preset_id": "sonoma_vbox_34laps"},
+        headers={"X-TrackDyno-Preview-Tier": "business"},
+    )
     assert r_pdf.status_code == 200
     assert r_pdf.headers["content-type"] == "application/pdf"
     assert r_pdf.content.startswith(b"%PDF")
@@ -1155,6 +1163,174 @@ def test_vbox_sentinel_steer_bridge_multipath_and_three_vbox_convergence():
             solved_peaks.append(res.compliance.peak_whp)
     if len(solved_peaks) == 3:
         assert max(solved_peaks) - min(solved_peaks) <= 5.0
+
+
+def test_thin_client_gzip_channels_zero_whp_parity():
+    """Verify gzipped thin-client channel arrays produce 0.00 WHP delta vs direct server solve."""
+    import gzip
+    import json
+
+    sess = load_directory_session(SONOMA_DIR)
+    direct = solve_session_telemetry(
+        sess,
+        chassis_id="bmw_e36_e46_m3",
+        target_class="ST3",
+        scale_weight_lbs=3095.0,
+        mod_factor=-0.4,
+        tire_compound="r_comp_200tw",
+    )
+
+    laps_payload = []
+    for ln in sorted(sess.laps.keys()):
+        df = sess.laps[ln]
+        has_fuel = bool(df["fuel_pct"].notna().any())
+        laps_payload.append(
+            {
+                "lap_number": int(ln),
+                "time_s": df["time_s"].round(4).tolist(),
+                "lat_deg": df["lat_deg"].round(8).tolist(),
+                "lon_deg": df["lon_deg"].round(8).tolist(),
+                "alt_m": df["alt_m"].round(3).tolist(),
+                "velocity_kmh": df["velocity_kmh"].round(4).tolist(),
+                "satellites": df["satellites"].round(1).tolist(),
+                "rpm": df["rpm"].round(1).tolist(),
+                "tps_pct": df["tps_pct"].round(2).tolist(),
+                "brake_bar": df["brake_bar"].round(3).tolist(),
+                "lat_g": df["lat_g"].round(4).tolist(),
+                "steer_deg": df["steer_deg"].round(2).tolist(),
+                "dist_m": df["dist_m"].round(2).tolist(),
+                "fuel_pct": (
+                    [None if v != v else round(float(v), 2) for v in df["fuel_pct"].tolist()]
+                    if has_fuel
+                    else None
+                ),
+            }
+        )
+
+    req_obj = {
+        "session_id": "ts_sonoma_parity_test",
+        "session_label": sess.session_label,
+        "detected_platform": sess.detected_platform,
+        "file_count": sess.file_count,
+        "channel_mappings": [m.model_dump() for m in sess.channel_mappings],
+        "laps": laps_payload,
+        "params": {
+            "session_id": "ts_sonoma_parity_test",
+            "use_last_upload": True,
+            "chassis_id": "bmw_e36_e46_m3",
+            "target_class": "ST3",
+            "scale_weight_lbs": 3095.0,
+            "mod_factor": -0.4,
+            "tire_compound": "r_comp_200tw",
+        },
+    }
+    gz_bytes = gzip.compress(json.dumps(req_obj, separators=(",", ":")).encode("utf-8"))
+    assert len(gz_bytes) < 1_200_000  # Compact gzipped wire payload (<1.2 MB vs 18.5 MB raw 34-lap race)
+
+    client = TestClient(app)
+    r_free = client.post(
+        "/api/analyze/channels",
+        content=gz_bytes,
+        headers={"Content-Type": "application/json", "Content-Encoding": "gzip"},
+    )
+    assert r_free.status_code == 200, r_free.text
+    free_json = r_free.json()
+
+    # Exact WHP parity within rounding (<= 0.05 WHP)
+    assert abs(free_json["compliance"]["peak_whp"] - direct.compliance.peak_whp) <= 0.05
+    assert abs(free_json["compliance"]["nasa_6pt_whp"] - direct.compliance.nasa_6pt_whp) <= 0.05
+
+    # Free tier strips Torque & 6-Gate Anti-Cheat
+    assert free_json["compliance"]["peak_wtq_lbft"] is None
+    assert free_json["dyno_bins"][0]["wtq_lbft"] is None
+    assert free_json["anticheat_gates"] == []
+
+    # Re-solving cached session_id as Paid Consumer unlocks Torque while keeping 6-Gate stripped
+    r_cons = client.post(
+        "/api/analyze/preset",
+        json={
+            "session_id": "ts_sonoma_parity_test",
+            "use_last_upload": True,
+            "chassis_id": "bmw_e36_e46_m3",
+            "target_class": "ST3",
+            "scale_weight_lbs": 3095.0,
+            "mod_factor": -0.4,
+            "tire_compound": "r_comp_200tw",
+        },
+        headers={"X-TrackDyno-Preview-Tier": "consumer"},
+    )
+    assert r_cons.status_code == 200
+    cons_json = r_cons.json()
+    assert cons_json["compliance"]["peak_wtq_lbft"] is not None
+    assert cons_json["compliance"]["peak_wtq_lbft"] > 200.0
+    assert cons_json["anticheat_gates"] == []
+
+
+def test_three_tier_paywall_redaction_and_offline_lease():
+    """Verify Free vs Consumer vs Business boundaries across tamper presets, AI proxy, PDF, and Offline Lease."""
+    client = TestClient(app)
+
+    # 1. Free & Consumer blocked from tamper_gate01 preset and Business Offline Lease
+    for tier_hdr in ({}, {"X-TrackDyno-Preview-Tier": "consumer"}):
+        r_tamp = client.post(
+            "/api/analyze/preset",
+            json={"preset_id": "tamper_gate01"},
+            headers=tier_hdr,
+        )
+        assert r_tamp.status_code == 403
+
+        r_lease = client.post("/api/business/offline-lease", headers=tier_hdr)
+        assert r_lease.status_code == 403
+
+    # 2. Free blocked from AI proxy; Consumer allowed on 'summary' but blocked on 'dispute'
+    r_ai_free = client.post(
+        "/api/ai/text",
+        json={"prompt": "hi", "system_instruction": "sys", "topic": "summary"},
+    )
+    assert r_ai_free.status_code == 403
+
+    r_ai_cons_ok = client.post(
+        "/api/ai/text",
+        json={"prompt": "hi", "system_instruction": "sys", "topic": "summary"},
+        headers={"X-TrackDyno-Preview-Tier": "consumer"},
+    )
+    assert r_ai_cons_ok.status_code == 200
+
+    r_ai_cons_dispute = client.post(
+        "/api/ai/text",
+        json={"prompt": "hi", "system_instruction": "sys", "topic": "dispute"},
+        headers={"X-TrackDyno-Preview-Tier": "consumer"},
+    )
+    assert r_ai_cons_dispute.status_code == 403
+
+    # 3. Business unlocks 6-Gate Anti-Cheat, Tamper Presets, Steward Code Redemption, and 72h Offline Lease
+    r_redeem = client.post(
+        "/api/billing/redeem-code",
+        json={"code": "NASA-OFFICIAL-2026"},
+        headers={"X-TrackDyno-Sandbox-Uid": "pytest_steward_01"},
+    )
+    assert r_redeem.status_code == 200
+    assert r_redeem.json()["tier"] == "business"
+
+    r_tamp_biz = client.post(
+        "/api/analyze/preset",
+        json={"preset_id": "tamper_gate01"},
+        headers={"X-TrackDyno-Sandbox-Uid": "pytest_steward_01"},
+    )
+    assert r_tamp_biz.status_code == 200
+    assert len(r_tamp_biz.json()["anticheat_gates"]) == 6
+    assert r_tamp_biz.json()["compliance"]["tamper_flagged"] is True
+
+    r_lease_biz = client.post(
+        "/api/business/offline-lease",
+        headers={"X-TrackDyno-Sandbox-Uid": "pytest_steward_01"},
+    )
+    assert r_lease_biz.status_code == 200
+    lease_json = r_lease_biz.json()
+    assert lease_json["tier"] == "business"
+    assert len(lease_json["solver_bundle_mjs"]) > 50_000
+    assert "|" in lease_json["lease_token"]
+
 
 
 

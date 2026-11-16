@@ -27,6 +27,7 @@ import {
 import {
   analyzeSession,
   fetchCatalog,
+  OFFLINE_BUSINESS_ERROR_PREFIX,
   resetUploadedSession,
   uploadTelemetryFile,
   validateTelemetryFile,
@@ -53,7 +54,9 @@ import { TopControlBar } from './components/TopControlBar';
 import { TrackDynoLogo } from './components/TrackDynoLogo';
 import { TrackGradeMapPanel } from './components/TrackGradeMapPanel';
 import { UsabilityHeatmapOverlay } from './components/UsabilityHeatmapOverlay';
+import { PlanStatusHeaderBar, UpgradePaywallModal } from './components/UpgradePaywallModal';
 import { VirtualDynoPanel } from './components/VirtualDynoPanel';
+import { useEntitlement } from './entitlements';
 import { computeAllCorrectionFactors, getCorrectionScale } from './exportDynoCsv';
 import { usabilityLogger, type UsabilityScreenId } from './usageTelemetry';
 import {
@@ -62,7 +65,7 @@ import {
   getPresetInspectionSummary,
   MIN_WOT_DURATION_S,
   type StagedTelemetryReadiness,
-} from './offlineEngine';
+} from './telemetryClientParser';
 import type {
   AnalysisResponse,
   ChannelOverrideSpec,
@@ -163,23 +166,6 @@ function stripMapperRouteHint(msg: string | null | undefined): string {
     .trim();
 }
 
-function detectInitialTeamTorqueMode(): boolean {
-  if (typeof window === 'undefined') return false;
-  try {
-    const sp = new URLSearchParams(window.location.search);
-    const hash = window.location.hash.toLowerCase();
-    return (
-      sp.get('team') === '1' ||
-      sp.get('torque') === '1' ||
-      sp.get('mode') === 'torque' ||
-      hash === '#torque' ||
-      hash === '#team'
-    );
-  } catch {
-    return false;
-  }
-}
-
 function createVariableSolveStages(fileSizeBytes: number | null): SolveStageItem[] {
   // Organic per-run jitter + subtle file-size scaling so every solve varies naturally (~1.85s – 3.25s)
   const sizeBonus =
@@ -234,6 +220,9 @@ function sleepMs(ms: number): Promise<void> {
 }
 
 export function App() {
+  const { entitlement, hasTier, openUpgradeModal } = useEntitlement();
+  const canUseConsumer = hasTier('consumer');
+  const canUseBusiness = hasTier('business');
   const [chassisList, setChassisList] = useState<ChassisProfile[]>([]);
   const [presets, setPresets] = useState<SamplePresetInfo[]>([]);
 
@@ -282,8 +271,9 @@ export function App() {
       ? hasValidDateOverride
       : Boolean(weatherRecognition || params.preset_id));
 
-  // Hidden Internal Team Torque Mode (#2) — strictly hidden from default Official WHP view (#1)
-  const [teamTorqueMode, setTeamTorqueMode] = useState<boolean>(detectInitialTeamTorqueMode);
+  // Torque Engineer Mode (unlocked on Paid Consumer & Business; no URL backdoor on Free)
+  const [rawTeamTorqueMode, setTeamTorqueMode] = useState<boolean>(false);
+  const teamTorqueMode = canUseConsumer && rawTeamTorqueMode;
   const [acceptedWhpLimit, setAcceptedWhpLimit] = useState<number>(255);
   const userPinnedWhpLimitRef = useRef<boolean>(false);
   const [aiTargetCurve, setAiTargetCurve] = useState<TargetCurvePoint[] | null>(null);
@@ -343,7 +333,7 @@ export function App() {
     return usabilityLogger.initGlobalListeners();
   }, []);
 
-  // Secret keyboard toggle: Shift + T (when focus is not inside a text input / select)
+  // Keyboard shortcut: Shift + T toggles Torque Engineer Mode on Consumer+, or opens Upgrade Modal on Free
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey && e.key.toLowerCase() === 't') {
@@ -353,12 +343,16 @@ export function App() {
           return;
         }
         e.preventDefault();
+        if (!canUseConsumer) {
+          openUpgradeModal('consumer', 'team_torque_mode');
+          return;
+        }
         setTeamTorqueMode((prev) => !prev);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, []);
+  }, [canUseConsumer, openUpgradeModal]);
 
   const handleExitTeamTorqueMode = useCallback(() => {
     setTeamTorqueMode(false);
@@ -593,7 +587,10 @@ export function App() {
       } catch (err) {
         if (solveRunTokenRef.current !== token) return;
         const message = err instanceof Error ? err.message : 'Telemetry solve failed';
-        setErrorMsg(message);
+        if (message.startsWith(OFFLINE_BUSINESS_ERROR_PREFIX)) {
+          openUpgradeModal('business', 'offline_mode');
+        }
+        setErrorMsg(message.replace(OFFLINE_BUSINESS_ERROR_PREFIX, '').trim());
         usabilityLogger.trackUsabilityError('solve_failed', message);
       } finally {
         clearInterval(tickTimer);
@@ -603,8 +600,25 @@ export function App() {
         }
       }
     },
-    [syncDefaultLimitFromResult]
+    [syncDefaultLimitFromResult, openUpgradeModal]
   );
+
+  // Re-fetch active analysis whenever subscription tier changes so newly unlocked Torque / 6-Gate fields appear immediately
+  const prevTierRef = useRef(entitlement.tier);
+  useEffect(() => {
+    if (prevTierRef.current === entitlement.tier) return;
+    prevTierRef.current = entitlement.tier;
+    if (!canUseConsumer) {
+      setAiModeOpen(false);
+    }
+    if (analysis && !stagedFile && (paramsRef.current.use_last_upload || paramsRef.current.preset_id)) {
+      analyzeSession(paramsRef.current)
+        .then((nextRes) => setAnalysis(nextRes))
+        .catch(() => {
+          // ignore background refresh error
+        });
+    }
+  }, [entitlement.tier, canUseConsumer, analysis, stagedFile]);
 
   // Debounced variable micro-solve (460–880 ms) when adjusting Weight / Weather / Priors on an active curve
   const scheduleParameterRecompute = useCallback(
@@ -1408,9 +1422,13 @@ export function App() {
     emptySecretTapRef.current = [...emptySecretTapRef.current.filter((t) => now - t < 2400), now];
     if (emptySecretTapRef.current.length >= 5) {
       emptySecretTapRef.current = [];
+      if (!canUseConsumer) {
+        openUpgradeModal('consumer', 'team_torque_mode');
+        return;
+      }
       setTeamTorqueMode((v) => !v);
     }
-  }, []);
+  }, [canUseConsumer, openUpgradeModal]);
 
   // Staged-file readiness & pre-run telemetry inspection (only meaningful while staged before Run)
   const readinessIsCurrent = Boolean(
@@ -1545,6 +1563,11 @@ export function App() {
 
   return (
     <div className="w-full bg-[#0A0D12] text-[#EDF2F7] min-h-screen flex flex-col">
+      {/* Plan Status, Offline Impound Lease & Local Preview Bar */}
+      <div className="no-print">
+        <PlanStatusHeaderBar />
+      </div>
+
       {/* Slim Persistent Brand Header */}
       <div
         id="trackdyno-brand-bar"
@@ -1742,7 +1765,7 @@ export function App() {
               />
 
               {/* 1b. AI Mode — Quick Launch Bar or Full Interactive Panel */}
-              {aiModeOpen ? (
+              {aiModeOpen && canUseConsumer ? (
                 <AiModePanel
                   analysis={analysis}
                   params={params}
@@ -1763,7 +1786,11 @@ export function App() {
                 >
                   <div className="flex items-center gap-2.5 min-w-0">
                     <span className="inline-flex items-center gap-1.5 rounded-full bg-sky-500/15 border border-sky-400/40 px-2.5 py-0.5 text-xs font-bold uppercase tracking-wider text-sky-300 shrink-0">
-                      <Sparkles className="w-3.5 h-3.5" />
+                      {!canUseConsumer ? (
+                        <Lock className="w-3.5 h-3.5" />
+                      ) : (
+                        <Sparkles className="w-3.5 h-3.5" />
+                      )}
                       AI Mode
                     </span>
                     <span className="text-sm sm:text-base text-slate-200">
@@ -1775,45 +1802,65 @@ export function App() {
                     <button
                       type="button"
                       onClick={() => {
+                        if (!canUseConsumer) {
+                          openUpgradeModal('consumer', 'ai_mode');
+                          return;
+                        }
                         setAiModeTab('summary');
                         setAiModeOpen(true);
                       }}
                       className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/15 hover:bg-sky-500/25 px-3 py-1.5 text-xs sm:text-sm font-semibold text-sky-200 cursor-pointer transition-colors"
                     >
-                      <Sparkles className="w-3.5 h-3.5" />
+                      {!canUseConsumer ? <Lock className="w-3.5 h-3.5" /> : <Sparkles className="w-3.5 h-3.5" />}
                       Summarize Outputs
                     </button>
                     <button
                       type="button"
                       onClick={() => {
+                        if (!canUseBusiness) {
+                          openUpgradeModal('business', 'steward_dispute');
+                          return;
+                        }
                         setAiModeTab('dispute');
                         setAiModeOpen(true);
                       }}
                       className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/15 hover:bg-amber-500/25 px-3 py-1.5 text-xs sm:text-sm font-semibold text-amber-200 cursor-pointer transition-colors"
                     >
-                      <Scale className="w-3.5 h-3.5" />
+                      {!canUseBusiness ? <Lock className="w-3.5 h-3.5" /> : <Scale className="w-3.5 h-3.5" />}
                       Dispute / Admin Review
                     </button>
                     <button
                       type="button"
                       onClick={() => {
+                        if (!canUseConsumer) {
+                          openUpgradeModal('consumer', 'ai_mode');
+                          return;
+                        }
                         setAiModeTab('clarify');
                         setAiModeOpen(true);
                       }}
                       className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/15 hover:bg-emerald-500/25 px-3 py-1.5 text-xs sm:text-sm font-semibold text-emerald-200 cursor-pointer transition-colors"
                     >
-                      <HelpCircle className="w-3.5 h-3.5" />
+                      {!canUseConsumer ? <Lock className="w-3.5 h-3.5" /> : <HelpCircle className="w-3.5 h-3.5" />}
                       Clarify Readings
                     </button>
                     <button
                       type="button"
                       onClick={() => {
+                        if (!canUseConsumer) {
+                          openUpgradeModal('consumer', 'ai_mode');
+                          return;
+                        }
                         setAiModeTab('qa');
                         setAiModeOpen(true);
                       }}
                       className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-[#131C2A] hover:border-sky-400/60 px-3 py-1.5 text-xs sm:text-sm font-semibold text-slate-200 cursor-pointer transition-colors"
                     >
-                      <MessageSquare className="w-3.5 h-3.5 text-sky-400" />
+                      {!canUseConsumer ? (
+                        <Lock className="w-3.5 h-3.5 text-sky-400" />
+                      ) : (
+                        <MessageSquare className="w-3.5 h-3.5 text-sky-400" />
+                      )}
                       Ask a Question
                     </button>
                   </div>
@@ -1879,8 +1926,10 @@ export function App() {
                       Detailed Data &mdash; Gear Comparison, Track Map, Data Checks &amp; Lap Breakdown
                     </span>
                     <span className="text-xs font-mono px-2.5 py-0.5 rounded-full bg-[#0C1017] border border-[#243042] text-[#94A3B8]">
-                      {analysis.flying_laps_count} Flying Laps &bull; {clearGatesCount}/
-                      {analysis.anticheat_gates.length} Checks Clear
+                      {analysis.flying_laps_count} Flying Laps
+                      {canUseBusiness && analysis.anticheat_gates.length > 0
+                        ? ` • ${clearGatesCount}/${analysis.anticheat_gates.length} Checks Clear`
+                        : ''}
                     </span>
                   </div>
                   <span className="inline-flex items-center gap-1 text-sm font-medium text-sky-300">
@@ -1907,12 +1956,36 @@ export function App() {
                       />
                       <TrackGradeMapPanel data={analysis} />
                     </div>
-                    <AntiCheatScorecard
-                      gates={analysis.anticheat_gates}
-                      activePresetId={params.use_last_upload ? undefined : params.preset_id}
-                      teamTorqueMode={teamTorqueMode}
-                      onSelectPreset={handleQuickRunPreset}
-                    />
+                    {canUseBusiness ? (
+                      <AntiCheatScorecard
+                        gates={analysis.anticheat_gates}
+                        activePresetId={params.use_last_upload ? undefined : params.preset_id}
+                        teamTorqueMode={teamTorqueMode}
+                        onSelectPreset={handleQuickRunPreset}
+                      />
+                    ) : (
+                      <div className="rounded-xl border border-amber-500/35 bg-[#0F1622] p-5 flex flex-wrap items-center justify-between gap-4">
+                        <div className="space-y-1">
+                          <div className="inline-flex items-center gap-1.5 text-xs font-mono uppercase tracking-wider text-amber-300">
+                            <Lock className="w-3.5 h-3.5" />
+                            Paid Business &bull; Series &amp; Shop Compliance
+                          </div>
+                          <h4 className="text-base font-bold text-white">
+                            6-Gate Anti-Cheat &amp; Forensic Tamper Audit
+                          </h4>
+                          <p className="text-xs sm:text-sm text-slate-400 max-w-2xl">
+                            Unlock automated TPS/brake spoof scans, corner-exit lateral-G overboost detection, gear-dependent map skew checks, and GPS circumference verification.
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => openUpgradeModal('business', 'anticheat_gates')}
+                          className="px-4 py-2 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 font-bold text-xs sm:text-sm cursor-pointer transition-colors"
+                        >
+                          Unlock Business Compliance &rarr;
+                        </button>
+                      </div>
+                    )}
                     <SessionInspectorBar data={analysis} />
                   </div>
                 )}
@@ -3033,7 +3106,7 @@ export function App() {
                         Or load a sample session&hellip;
                       </option>
                       {presets
-                        .filter((p) => teamTorqueMode || !p.id.startsWith('tamper_'))
+                        .filter((p) => canUseBusiness || !p.id.startsWith('tamper_'))
                         .map((p) => (
                           <option key={p.id} value={p.id} className="bg-[#0C1017] text-[#E2E8F0]">
                             {p.label}
@@ -3063,6 +3136,7 @@ export function App() {
         )}
 
         {teamTorqueMode && <UsabilityHeatmapOverlay activeScreen={activeUsabilityScreen} />}
+        <UpgradePaywallModal />
       </main>
 
       <footer

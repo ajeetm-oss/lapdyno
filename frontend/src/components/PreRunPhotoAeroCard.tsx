@@ -18,6 +18,7 @@ import {
   recomputeAssessmentFromFeatures,
   type UploadedCarPhotoInput,
 } from '../frontierAi';
+import { useEntitlement } from '../entitlements';
 import { SAMPLE_IMPOUND_PHOTOS, type SampleImpoundPhoto } from '../sampleImpoundPhotos';
 import type {
   ChassisProfile,
@@ -51,6 +52,7 @@ export const PreRunPhotoAeroCard: React.FC<PreRunPhotoAeroCardProps> = ({
   onApplyVisionPrior,
   onClearVisionPrior,
 }) => {
+  const { hasTier, openUpgradeModal } = useEntitlement();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [stagedPhotos, setStagedPhotos] = useState<UploadedCarPhotoInput[]>([]);
   const [isAnalyzing, setIsAnalyzing] = useState(false);
@@ -63,6 +65,10 @@ export const PreRunPhotoAeroCard: React.FC<PreRunPhotoAeroCardProps> = ({
   const runInspection = async (photosToInspect: UploadedCarPhotoInput[]) => {
     if (photosToInspect.length === 0) {
       onChangeVisionAssessment(null);
+      return;
+    }
+    if (!hasTier('consumer')) {
+      openUpgradeModal('consumer', 'photo_aero');
       return;
     }
     setIsAnalyzing(true);

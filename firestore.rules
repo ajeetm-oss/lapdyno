@@ -4,12 +4,19 @@ rules_version = '2';
 // Assumed Data Model
 // ===============================================================
 //
-// This security rules file enforces a strict write-only (create-only)
-// telemetry dropbox for unauthenticated TrackDyno web testers, with
-// read-only (get, list) access restricted exclusively to the dedicated
-// weekly digest reporter Firebase Auth account (uid: p4yEmY2JOLgvoNsXS2DFkOTgZyK2)
-// and administrative Google Cloud IAM / Admin SDK credentials.
-// Client-side updates and deletes are unconditionally denied.
+// This security rules file enforces:
+// 1. A strict write-only (create-only) telemetry dropbox (/usability_batches)
+//    for unauthenticated TrackDyno web testers, with read-only (get, list)
+//    access restricted exclusively to the dedicated weekly digest reporter
+//    Firebase Auth account (uid: p4yEmY2JOLgvoNsXS2DFkOTgZyK2) and
+//    administrative Google Cloud IAM / Admin SDK credentials. Client-side
+//    updates and deletes are unconditionally denied.
+// 2. Owner-only single-document read access (get) for user profiles
+//    (/users/{userId}) and server-managed subscription entitlements
+//    (/users/{userId}/entitlements/{docId}). Collection listing (list) and all
+//    client-side writes (create, update, delete) are unconditionally denied;
+//    all writes are performed exclusively by backend Admin SDK / Stripe
+//    webhooks to prevent client-side privilege or tier escalation.
 //
 // Note on CEL Function-Call Quota:
 // Cloud Firestore Security Rules enforce a hard maximum of 20 user-defined
@@ -43,6 +50,27 @@ rules_version = '2';
 //         - meta: string (0..300 chars) - Bounded non-PII event metadata
 //         - ms:   int    (0..4102444800000) - Event epoch ms or dwell duration ms
 //
+// Collection: users
+// Document ID: {userId} (Firebase Auth UID)
+// Access: Owner-only single-document read (get); list and all client writes denied.
+// Fields (server-managed exclusively via backend Admin SDK / Stripe webhooks):
+//   - email:              string    (optional) - User email address (PII, owner-only)
+//   - display_name:       string    (optional) - User display name
+//   - stripe_customer_id: string    (optional) - Associated Stripe Customer ID
+//   - created_at:         timestamp (optional) - Account creation timestamp
+//   - updated_at:         timestamp (optional) - Last server sync timestamp
+//
+// Subcollection: users/{userId}/entitlements
+// Document ID: {docId} (e.g. 'current' or subscription entitlement key)
+// Access: Owner-only single-document read (get); list and all client writes denied.
+// Fields (server-managed exclusively via backend Admin SDK / Stripe webhooks):
+//   - tier:               string    (required, enum: 'free' | 'consumer' | 'business') - Subscription tier
+//   - status:             string    (required, enum: 'active' | 'trialing' | 'past_due' | 'canceled' | 'expired') - Subscription lifecycle status
+//   - valid_until_ms:     int       (required) - Entitlement expiration epoch timestamp in ms
+//   - stripe_customer_id: string    (optional) - Associated Stripe Customer ID
+//   - org_id:             string    (optional) - Organization / team identifier
+//   - updated_at:         timestamp (required) - Server timestamp of last entitlement update
+//
 // ===============================================================
 
 service cloud.firestore {
@@ -51,6 +79,11 @@ service cloud.firestore {
     // ===============================================================
     // Helper & Domain Validator Functions (Inlined for <= 4 calls/eval)
     // ===============================================================
+
+    // Check if the authenticated user owns the user-scoped document path
+    function isOwner(userId) {
+      return request.auth != null && request.auth.uid == userId;
+    }
 
     function isAuthorizedReporter() {
       return request.auth != null && request.auth.uid == 'p4yEmY2JOLgvoNsXS2DFkOTgZyK2';
@@ -144,6 +177,22 @@ service cloud.firestore {
 
       // Allow unauthenticated write-once batch creation only when strictly valid
       allow create: if isValidUsabilityBatch(request.resource.data, batchId);
+    }
+
+    match /users/{userId} {
+      // Allow authenticated user to fetch ONLY their own profile document;
+      // listing and all client-side writes are denied (all writes are performed
+      // exclusively by backend Admin SDK / Stripe webhooks).
+      allow get: if isOwner(userId);
+      allow list, create, update, delete: if false;
+    }
+
+    match /users/{userId}/entitlements/{docId} {
+      // Allow authenticated user to fetch ONLY their own subscription entitlement
+      // documents; listing and all client-side writes are strictly denied
+      // (server-written via Admin SDK) to prevent privilege/tier escalation.
+      allow get: if isOwner(userId);
+      allow list, create, update, delete: if false;
     }
 
     // Explicit default deny for all other collections and subcollections

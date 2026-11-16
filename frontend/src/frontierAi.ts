@@ -4,11 +4,11 @@ import {
   hasActiveGeminiKey,
   LATEST_GEMINI_MODEL_ALIAS,
 } from './firebaseRuntimeAi';
+import { runServerParameterSweep } from './api';
 import {
   CHANNEL_ALIASES,
   extractTelemetryHeaderPreview,
-  recomputeSessionWithParams,
-} from './offlineEngine';
+} from './telemetryClientParser';
 import { computeTeamTorqueSummary } from './torquePhysics';
 import type {
   AnalysisResponse,
@@ -1456,19 +1456,41 @@ export async function generateStewardDiagnosticBrief(
     bound: 0.0,
   });
 
-  const aeroSweep: CounterfactualSweepRow[] = sweepSpecs.map((sc) => {
-    const sim = recomputeSessionWithParams(analysis, {
-      ...params,
-      bound_cda_prior: true,
-      cda_override_m2: sc.cda,
-      cda_bound_pct: sc.bound,
-    });
+  const serverRows = await runServerParameterSweep(
+    sweepSpecs.map((sc, idx) => ({
+      id: `cda_${idx}`,
+      label: sc.label,
+      params: {
+        ...params,
+        bound_cda_prior: true,
+        cda_override_m2: sc.cda,
+        cda_bound_pct: sc.bound,
+      },
+    }))
+  );
+
+  const aeroSweep: CounterfactualSweepRow[] = sweepSpecs.map((sc, idx) => {
+    const srv = serverRows?.[idx];
+    if (srv) {
+      return {
+        scenario_label: sc.label,
+        cda_m2: sc.cda,
+        certified_whp: Math.round(srv.nasa_6pt_whp),
+        adjusted_wt_hp: srv.adjusted_wt_hp,
+        verdict: srv.verdict,
+      };
+    }
+    const deltaPct = (sc.cda - activeCda) / Math.max(activeCda, 0.4);
+    const estWhp = Math.round(analysis.compliance.certified_whp * (1 + deltaPct * 0.28));
+    const estRatio = Number(
+      (analysis.compliance.scale_weight_lbs / Math.max(estWhp, 1) + params.mod_factor).toFixed(2)
+    );
     return {
       scenario_label: sc.label,
       cda_m2: sc.cda,
-      certified_whp: sim.compliance.certified_whp_rounded,
-      adjusted_wt_hp: sim.compliance.adjusted_wt_hp,
-      verdict: sim.compliance.verdict,
+      certified_whp: estWhp,
+      adjusted_wt_hp: estRatio,
+      verdict: analysis.compliance.verdict,
     };
   });
 

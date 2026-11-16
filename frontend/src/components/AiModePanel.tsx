@@ -6,6 +6,7 @@ import {
   ClipboardCopy,
   HelpCircle,
   Loader2,
+  Lock,
   MessageSquare,
   RefreshCw,
   Scale,
@@ -27,6 +28,7 @@ import {
   LATEST_GEMINI_MODEL_ALIAS,
   type RuntimeChatTurn,
 } from '../firebaseRuntimeAi';
+import { useEntitlement } from '../entitlements';
 import { usabilityLogger } from '../usageTelemetry';
 import type {
   AnalysisResponse,
@@ -166,6 +168,8 @@ export const AiModePanel: React.FC<AiModePanelProps> = ({
   onSelectTab,
   onClose,
 }) => {
+  const { hasTier, openUpgradeModal } = useEntitlement();
+  const canUseDispute = hasTier('business');
   const [questionInput, setQuestionInput] = useState('');
   const [isAsking, setIsAsking] = useState(false);
   const [chatEntries, setChatEntries] = useState<ChatEntry[]>([]);
@@ -440,7 +444,7 @@ export const AiModePanel: React.FC<AiModePanelProps> = ({
                     placeholder={
                       backgroundKeyConfigured
                         ? 'Using background Gemini key ••••'
-                        : 'AIza... (or set VITE_GEMINI_API_KEY)'
+                        : 'Optional personal Gemini API key (AIza...)'
                     }
                     className="impound-input w-full px-3 py-2 text-sm font-mono"
                   />
@@ -495,14 +499,24 @@ export const AiModePanel: React.FC<AiModePanelProps> = ({
 
         <button
           type="button"
-          onClick={() => onSelectTab('dispute')}
+          onClick={() => {
+            if (!canUseDispute) {
+              openUpgradeModal('business', 'steward_dispute');
+              return;
+            }
+            onSelectTab('dispute');
+          }}
           className={`flex items-center gap-2.5 rounded-lg border px-4 py-3 text-left text-sm sm:text-base font-semibold transition-colors cursor-pointer ${
-            activeTab === 'dispute'
+            activeTab === 'dispute' && canUseDispute
               ? 'border-amber-400 bg-amber-500/15 text-white'
               : 'border-slate-800 bg-[#0B0F16] text-slate-300 hover:border-slate-700 hover:text-white'
           }`}
         >
-          <Scale className="w-4 h-4 text-amber-400 shrink-0" />
+          {!canUseDispute ? (
+            <Lock className="w-4 h-4 text-amber-400 shrink-0" />
+          ) : (
+            <Scale className="w-4 h-4 text-amber-400 shrink-0" />
+          )}
           <span>Dispute / Admin Review</span>
         </button>
 

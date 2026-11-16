@@ -11,6 +11,7 @@ import {
   Download,
   FileSpreadsheet,
   Loader2,
+  Lock,
   RefreshCw,
   RotateCcw,
   Scale,
@@ -20,6 +21,7 @@ import {
   Wind,
   X,
 } from 'lucide-react';
+import { useEntitlement } from '../entitlements';
 import { computeAllCorrectionFactors } from '../exportDynoCsv';
 import type {
   AnalysisResponse,
@@ -114,6 +116,9 @@ export const TopControlBar: React.FC<TopControlBarProps> = ({
   onReset,
   onExportPdf,
 }) => {
+  const { hasTier, openUpgradeModal } = useEntitlement();
+  const canUseConsumer = hasTier('consumer');
+  const canUseBusiness = hasTier('business');
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const secretTapTimestampsRef = useRef<number[]>([]);
   const [showSetupDrawer, setShowSetupDrawer] = useState(false);
@@ -250,15 +255,46 @@ export const TopControlBar: React.FC<TopControlBarProps> = ({
           <button
             id="btn-ai-mode"
             type="button"
-            onClick={onToggleAiMode}
+            onClick={() => {
+              if (!canUseConsumer) {
+                openUpgradeModal('consumer', 'ai_mode');
+                return;
+              }
+              onToggleAiMode();
+            }}
             className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs sm:text-sm font-bold border whitespace-nowrap transition-colors cursor-pointer ${
               aiModeOpen
                 ? 'bg-sky-500 text-slate-950 border-sky-300 shadow-[0_0_16px_rgba(56,189,248,0.28)]'
                 : 'bg-sky-500/15 hover:bg-sky-500/25 text-sky-200 border-sky-400/50'
             }`}
           >
-            <Sparkles className="w-4 h-4 shrink-0" />
+            {!canUseConsumer ? (
+              <Lock className="w-3.5 h-3.5 shrink-0" />
+            ) : (
+              <Sparkles className="w-4 h-4 shrink-0" />
+            )}
             <span>AI Mode</span>
+          </button>
+
+          <button
+            id="btn-torque-engineer-mode"
+            type="button"
+            onClick={() => {
+              if (!canUseConsumer) {
+                openUpgradeModal('consumer', 'team_torque_mode');
+                return;
+              }
+              onSecretIconTrigger();
+            }}
+            className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs sm:text-sm font-semibold border whitespace-nowrap transition-colors cursor-pointer ${
+              teamTorqueMode
+                ? 'bg-emerald-500/20 border-emerald-400 text-emerald-200'
+                : 'bg-[#131C2A] hover:bg-[#1B273A] text-sky-200 border-[#2B3B52]'
+            }`}
+            title="Consumer Pro: Toggle Torque Ceiling & AI Target Curve Engineer Mode"
+          >
+            {!canUseConsumer && <Lock className="w-3.5 h-3.5 text-sky-300 shrink-0" />}
+            <span>{teamTorqueMode ? 'Exit Torque Mode' : 'Torque Mode'}</span>
           </button>
 
           <button
@@ -285,11 +321,27 @@ export const TopControlBar: React.FC<TopControlBarProps> = ({
             id="export-pdf-btn"
             type="button"
             disabled={isExportingPdf}
-            onClick={onExportPdf}
+            onClick={() => {
+              if (!canUseConsumer) {
+                openUpgradeModal('consumer', 'export_download');
+                return;
+              }
+              onExportPdf();
+            }}
             className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs sm:text-sm font-bold bg-amber-500 hover:bg-amber-400 text-[#0A0D12] border border-amber-300 whitespace-nowrap transition-colors disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
           >
-            <Download className="w-4 h-4 shrink-0" />
-            <span>{isExportingPdf ? 'Exporting...' : 'Export Dyno Sheet'}</span>
+            {!canUseConsumer ? (
+              <Lock className="w-3.5 h-3.5 shrink-0" />
+            ) : (
+              <Download className="w-4 h-4 shrink-0" />
+            )}
+            <span>
+              {isExportingPdf
+                ? 'Exporting...'
+                : canUseBusiness
+                  ? 'Official Compliance PDF'
+                  : 'Export Dyno Sheet'}
+            </span>
           </button>
 
           <button
@@ -945,9 +997,8 @@ export const TopControlBar: React.FC<TopControlBarProps> = ({
                           </option>
                         ))}
                       </optgroup>
-                      {(teamTorqueMode ||
-                        integrityPresets.some((p) => p.id === params.preset_id)) && (
-                        <optgroup label="Signal Anomaly Demos">
+                      {canUseBusiness && (
+                        <optgroup label="Signal Anomaly Demos (Business)">
                           {integrityPresets.map((p) => (
                             <option key={p.id} value={p.id}>
                               {p.label}

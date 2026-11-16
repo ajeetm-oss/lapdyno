@@ -1,8 +1,8 @@
 import { unzipSync } from 'fflate';
 import rawEmbedded from './embeddedCatalogData.json';
-import { computeAllCorrectionFactors } from './exportDynoCsv';
-import { degreesToCompassCardinal, recognizeCircuitByCoords } from './weatherCircuitEngine';
-import { isXrkOrXrzBytes, parseXrkBytes, type XrkParseOutput } from './xrkParser';
+import { computeAllCorrectionFactors } from '../src/exportDynoCsv';
+import { degreesToCompassCardinal, recognizeCircuitByCoords } from '../src/weatherCircuitEngine';
+import { isXrkOrXrzBytes, parseXrkBytes, type XrkParseOutput } from '../src/xrkParser';
 import type {
   AnalysisResponse,
   AntiCheatGateResult,
@@ -22,7 +22,7 @@ import type {
   TrackMapStation,
   TransponderVerificationSummary,
   WotScatterSample,
-} from './types';
+} from '../src/types';
 
 interface EmbeddedBundle {
   catalog: MetadataCatalogResponse;
