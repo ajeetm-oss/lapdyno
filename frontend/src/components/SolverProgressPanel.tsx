@@ -32,12 +32,12 @@ export function buildStageCompletedSummary(
       return `${res.total_samples.toLocaleString()} rows @ ${res.sample_rate_hz.toFixed(1)} Hz • ${res.detected_platform}`;
     case 'spline': {
       const elevFt = Math.round(res.elevation_delta_m * 3.28084);
-      return `${res.flying_laps_count} flying laps • ${res.track_name} • ${elevFt} ft elevation change mapped`;
+      return `${res.flying_laps_count} full laps • ${res.track_name} • ${elevFt} ft elevation change mapped`;
     }
     case 'gears':
       return res.gps_only_mode
-        ? `GPS-Only WHP Mode (no OBD RPM) • ${res.wot_samples.toLocaleString()} straightaway upper-envelope points`
-        : `${res.gear_clusters.length} transmission gears identified • ${res.wot_samples.toLocaleString()} full-throttle data points`;
+        ? `GPS-Only Mode (no OBD RPM) • ${res.wot_samples.toLocaleString()} clean straightaway readings`
+        : `${res.gear_clusters.length} gears detected • ${res.wot_samples.toLocaleString()} full-throttle readings`;
     case 'ols': {
       if (res.gps_only_mode) {
         return `Peak ${res.compliance.peak_whp.toFixed(1)} WHP @ ${res.compliance.peak_rpm} mph • Cd·A locked to ${res.fitted_cda_m2.toFixed(3)} m²`;

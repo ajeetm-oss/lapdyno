@@ -74,6 +74,7 @@ interface TopControlBarProps {
   onUpdateParams: (patch: Partial<SolveParams>, isManualWeather?: boolean) => void;
   onStepWeight: (deltaLbs: number) => void;
   onStageFile: (file: File) => void;
+  onStageFiles?: (files: File[]) => void;
   onReset: () => void;
   onExportPdf: () => void;
 }
@@ -111,6 +112,7 @@ export const TopControlBar: React.FC<TopControlBarProps> = ({
   onUpdateParams,
   onStepWeight,
   onStageFile,
+  onStageFiles,
   onReset,
   onExportPdf,
 }) => {
@@ -213,11 +215,16 @@ export const TopControlBar: React.FC<TopControlBarProps> = ({
         ref={fileInputRef}
         id="telemetry-file-input"
         type="file"
+        multiple
         accept=".csv,.vbo,.xrk,.xrz,.zip,.tsv,.msl,.txt"
         className="hidden"
         onChange={(e) => {
-          const f = e.target.files?.[0];
-          if (f) onStageFile(f);
+          const list = e.target.files ? Array.from(e.target.files) : [];
+          if (list.length > 1 && onStageFiles) {
+            onStageFiles(list);
+          } else if (list[0]) {
+            onStageFile(list[0]);
+          }
           e.target.value = '';
         }}
       />

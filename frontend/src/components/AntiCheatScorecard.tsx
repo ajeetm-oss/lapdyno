@@ -1,5 +1,13 @@
 import React, { useState } from 'react';
-import { AlertTriangle, CheckCircle2, ChevronDown, ChevronUp, FlaskConical, RotateCcw, ShieldX } from 'lucide-react';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  FlaskConical,
+  RotateCcw,
+  ShieldX,
+} from 'lucide-react';
 import type { AntiCheatGateResult } from '../types';
 
 interface AntiCheatScorecardProps {
@@ -16,6 +24,23 @@ const GATE_DEMO_PRESET: Record<string, string> = {
   'GATE-05': 'tamper_gate05',
 };
 
+const FRIENDLY_GATE_NAMES: Record<string, string> = {
+  'GATE-01': 'Throttle & Brake Signal',
+  'GATE-02': 'Corner-Exit Consistency',
+  'GATE-03': 'Cross-Gear Match (3rd vs 4th)',
+  'GATE-04': 'Lap-to-Lap Consistency',
+  'GATE-05': 'GPS & Speed Accuracy',
+  'GATE-06': 'Fuel Burn & Stint Balance',
+};
+
+function formatFriendlyGateDetail(detail: string, keepStrictLabels: boolean): string {
+  if (keepStrictLabels) return detail;
+  return detail
+    .replace(/^TAMPER DETECTED:\s*/i, 'Data Check Notice: ')
+    .replace(/^SANDBAGGING DETECTED:\s*/i, 'Lap Variation Notice: ')
+    .replace(/\bWOT\b/g, 'full-throttle');
+}
+
 export const AntiCheatScorecard: React.FC<AntiCheatScorecardProps> = ({
   gates,
   activePresetId,
@@ -23,9 +48,11 @@ export const AntiCheatScorecard: React.FC<AntiCheatScorecardProps> = ({
   onSelectPreset,
 }) => {
   const [expandedGate, setExpandedGate] = useState<string | null>(null);
+  const [showProSpecs, setShowProSpecs] = useState<Record<string, boolean>>({});
 
   const passCount = gates.filter((g) => g.status === 'PASS').length;
-  const isTamperPreset = activePresetId?.startsWith('tamper_');
+  const isTamperPreset = Boolean(activePresetId?.startsWith('tamper_'));
+  const keepStrictLabels = teamTorqueMode || isTamperPreset;
 
   return (
     <div className="impound-panel p-4 flex flex-col">
@@ -33,10 +60,12 @@ export const AntiCheatScorecard: React.FC<AntiCheatScorecardProps> = ({
       <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
         <div>
           <h3 className="text-sm font-semibold text-[#F1F5F9]">
-            Telemetry Signal &amp; Kinematic Integrity Checks
+            {keepStrictLabels ? 'Telemetry Signal & Kinematic Integrity Checks' : 'Data Quality Checks'}
           </h3>
           <p className="text-xs text-[#94A3B8]">
-            Automated physics validation of GPS velocity loop lock, TPS/brake thresholds &amp; cross-gear convergence
+            {keepStrictLabels
+              ? 'Automated physics validation of GPS velocity loop lock, TPS/brake thresholds & cross-gear convergence'
+              : 'Checks GPS accuracy, throttle & brake signals, consistency across gears, and fuel weight'}
           </p>
         </div>
 
@@ -55,35 +84,46 @@ export const AntiCheatScorecard: React.FC<AntiCheatScorecardProps> = ({
             className={`px-2.5 py-1 rounded text-xs font-mono font-bold border ${
               passCount === gates.length
                 ? 'bg-emerald-500/10 border-emerald-500/35 text-emerald-400'
-                : 'bg-red-500/15 border-red-500/45 text-red-400'
+                : keepStrictLabels
+                ? 'bg-red-500/15 border-red-500/45 text-red-400'
+                : 'bg-amber-500/15 border-amber-500/45 text-amber-300'
             }`}
           >
-            {passCount} / {gates.length} GATES CLEAR
+            {passCount} / {gates.length} {keepStrictLabels ? 'GATES CLEAR' : 'CHECKS CLEAR'}
           </span>
         </div>
       </div>
 
-      {/* 6-Gate Table */}
+      {/* 6-Check Table */}
       <div className="divide-y divide-[#1E293B] border border-[#1E293B] rounded-md bg-[#0C1017] overflow-hidden">
         {gates.map((gate) => {
           const isOpen = expandedGate === gate.gate_id || gate.status === 'FAIL';
           const demoPreset = GATE_DEMO_PRESET[gate.gate_id];
+          const displayTitle = keepStrictLabels
+            ? gate.name
+            : FRIENDLY_GATE_NAMES[gate.gate_id] || gate.name;
+          const techExpanded = Boolean(showProSpecs[gate.gate_id]) || keepStrictLabels;
 
           const badge =
             gate.status === 'PASS' ? (
               <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs font-mono font-bold bg-emerald-500/15 text-emerald-400 border border-emerald-500/30">
                 <CheckCircle2 className="w-3.5 h-3.5" />
-                PASS
+                OK
               </span>
             ) : gate.status === 'WARN' ? (
               <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs font-mono font-bold bg-amber-500/15 text-amber-300 border border-amber-500/30">
                 <AlertTriangle className="w-3.5 h-3.5" />
-                WARN
+                NOTE
               </span>
-            ) : (
+            ) : keepStrictLabels ? (
               <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs font-mono font-bold bg-red-500/20 text-red-400 border border-red-500/45">
                 <ShieldX className="w-3.5 h-3.5" />
                 FLAG
+              </span>
+            ) : (
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs font-mono font-bold bg-amber-500/20 text-amber-300 border border-amber-500/45">
+                <AlertTriangle className="w-3.5 h-3.5" />
+                CHECK
               </span>
             );
 
@@ -91,7 +131,11 @@ export const AntiCheatScorecard: React.FC<AntiCheatScorecardProps> = ({
             <div
               key={gate.gate_id}
               className={`transition-colors ${
-                gate.status === 'FAIL' ? 'bg-red-950/25' : 'hover:bg-[#111722]'
+                gate.status === 'FAIL'
+                  ? keepStrictLabels
+                    ? 'bg-red-950/25'
+                    : 'bg-amber-950/20'
+                  : 'hover:bg-[#111722]'
               }`}
             >
               <div
@@ -102,9 +146,11 @@ export const AntiCheatScorecard: React.FC<AntiCheatScorecardProps> = ({
               >
                 <div className="flex items-center gap-2.5 min-w-0">
                   {badge}
-                  <span className="text-xs font-mono text-[#94A3B8]">{gate.gate_id}</span>
+                  {keepStrictLabels && (
+                    <span className="text-xs font-mono text-[#94A3B8]">{gate.gate_id}</span>
+                  )}
                   <span className="text-xs sm:text-sm font-semibold text-[#F1F5F9] truncate">
-                    {gate.name}
+                    {displayTitle}
                   </span>
                 </div>
 
@@ -135,17 +181,35 @@ export const AntiCheatScorecard: React.FC<AntiCheatScorecardProps> = ({
               </div>
 
               {isOpen && (
-                <div className="px-3 pb-2.5 pt-1 border-t border-[#161F2C] text-xs space-y-1 bg-[#090D13]/70">
-                  <div className="text-[#CBD5E1]">{gate.detail}</div>
-                  <div className="flex flex-wrap gap-x-4 gap-y-1 text-[#94A3B8]">
-                    <span>
-                      <strong className="text-[#CBD5E1]">Vector:</strong> {gate.exploit_vector}
-                    </span>
-                    <span>
-                      <strong className="text-[#CBD5E1]">Threshold:</strong>{' '}
-                      <code className="font-mono text-amber-300">{gate.threshold_label}</code>
-                    </span>
+                <div className="px-3 pb-2.5 pt-1 border-t border-[#161F2C] text-xs space-y-1.5 bg-[#090D13]/70">
+                  <div className="text-[#CBD5E1]">
+                    {formatFriendlyGateDetail(gate.detail, keepStrictLabels)}
                   </div>
+                  {!keepStrictLabels && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setShowProSpecs((prev) => ({
+                          ...prev,
+                          [gate.gate_id]: !prev[gate.gate_id],
+                        }))
+                      }
+                      className="text-[11px] font-medium text-sky-400 hover:text-sky-300 cursor-pointer"
+                    >
+                      {techExpanded ? 'Hide technical threshold' : 'Show technical threshold'}
+                    </button>
+                  )}
+                  {techExpanded && (
+                    <div className="flex flex-wrap gap-x-4 gap-y-1 text-[#94A3B8] pt-0.5">
+                      <span>
+                        <strong className="text-[#CBD5E1]">Check:</strong> {gate.countermeasure}
+                      </span>
+                      <span>
+                        <strong className="text-[#CBD5E1]">Limit:</strong>{' '}
+                        <code className="font-mono text-amber-300">{gate.threshold_label}</code>
+                      </span>
+                    </div>
+                  )}
                 </div>
               )}
             </div>

@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertCircle,
   Calendar,
+  Car,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
@@ -57,7 +58,32 @@ import { TrackDynoLogo } from './components/TrackDynoLogo';
 import { TrackGradeMapPanel } from './components/TrackGradeMapPanel';
 import { UsabilityHeatmapOverlay } from './components/UsabilityHeatmapOverlay';
 import { VirtualDynoPanel } from './components/VirtualDynoPanel';
+import {
+  GarageSessionsBar,
+  type GarageResultViewMode,
+} from './components/GarageSessionsBar';
+import { MyCarsBar } from './components/MyCarsBar';
 import { computeAllCorrectionFactors, getCorrectionScale } from './exportDynoCsv';
+import {
+  buildCombinedAnalysisResponse,
+  buildStoredSessionFromAnalysis,
+  compareSessionAgainstGroupPct,
+  computeFileSha256Hex,
+  deleteGarageCar,
+  deleteGarageSession,
+  detectBatchSetupSplit,
+  formatPlainGearSummary,
+  formatPullDurationPlain,
+  loadAllGarageState,
+  matchInspectionToSavedCar,
+  rescaleStoredSessionWeight,
+  saveGarageCar,
+  saveGarageSession,
+  updateGarageSessionMeta,
+  type ModShiftNotice,
+  type SavedCarProfile,
+  type StoredGarageSession,
+} from './localGarageStore';
 import { usabilityLogger, type UsabilityScreenId } from './usageTelemetry';
 import {
   checkStagedTelemetryReadiness,
@@ -238,6 +264,16 @@ function sleepMs(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+interface StagedBatchFileItem {
+  file: File;
+  sha256: string;
+  status: 'checking' | 'ready' | 'duplicate' | 'skipped';
+  skipReason?: string;
+  inspection?: StagedTelemetryReadiness | null;
+  weatherRec?: CircuitWeatherRecognition | null;
+  dateOverride: string;
+}
+
 export function App() {
   const [chassisList, setChassisList] = useState<ChassisProfile[]>([]);
   const [presets, setPresets] = useState<SamplePresetInfo[]>([]);
@@ -269,23 +305,47 @@ export function App() {
   const [uploadedFilename, setUploadedFilename] = useState<string | null>(null);
   const [analysis, setAnalysis] = useState<AnalysisResponse | null>(null);
 
+  // Local "My Cars" Multi-Session Garage & Batch Upload State
+  const [garageCars, setGarageCars] = useState<SavedCarProfile[]>([]);
+  const garageCarsRef = useRef<SavedCarProfile[]>([]);
+  const [garageSessions, setGarageSessions] = useState<StoredGarageSession[]>([]);
+  const garageSessionsRef = useRef<StoredGarageSession[]>([]);
+  const [activeGarageCarId, setActiveGarageCarId] = useState<string | null>(null);
+  const [activeGarageSessionId, setActiveGarageSessionId] = useState<string | null>(null);
+  const [garageViewMode, setGarageViewMode] = useState<GarageResultViewMode>('combined');
+  const [modShiftNotice, setModShiftNotice] = useState<ModShiftNotice | null>(null);
+  const [matchedStagedCar, setMatchedStagedCar] = useState<SavedCarProfile | null>(null);
+  const [allowEstimatedWeatherForUndated, setAllowEstimatedWeatherForUndated] =
+    useState<boolean>(false);
+  const [stagedBatchItems, setStagedBatchItems] = useState<StagedBatchFileItem[]>([]);
+  const batchTokenRef = useRef<number>(0);
+
   // Automatic GPS Circuit & Trackside METAR Weather Recognition State
   const [weatherRecognition, setWeatherRecognition] =
     useState<CircuitWeatherRecognition | null>(null);
   const [isRecognizingWeather, setIsRecognizingWeather] = useState<boolean>(false);
 
+  const isMultiFileBatch = stagedBatchItems.length >= 2;
+  const batchCheckingCount = stagedBatchItems.filter((b) => b.status === 'checking').length;
+  const readyBatchItems = stagedBatchItems.filter((b) => b.status === 'ready');
+
   const telemetryRequiresDateInput = Boolean(
     weatherRecognition ? weatherRecognition.telemetry_omits_date : !params.preset_id
   );
   const hasValidDateOverride = /^\d{4}-\d{2}-\d{2}$/.test(sessionDateOverride.trim());
-  const dateDetectionPending = Boolean(stagedFile) && isRecognizingWeather && !weatherRecognition;
+  const dateDetectionPending =
+    !isMultiFileBatch && Boolean(stagedFile) && isRecognizingWeather && !weatherRecognition;
   const dateAutoDetected =
-    !dateDetectionPending && !telemetryRequiresDateInput && !hasValidDateOverride;
-  const dateConfirmed =
+    !isMultiFileBatch &&
     !dateDetectionPending &&
-    (telemetryRequiresDateInput
-      ? hasValidDateOverride
-      : Boolean(weatherRecognition || params.preset_id));
+    !telemetryRequiresDateInput &&
+    !hasValidDateOverride;
+  const dateConfirmed = isMultiFileBatch
+    ? batchCheckingCount === 0 && readyBatchItems.length >= 1
+    : !dateDetectionPending &&
+      (telemetryRequiresDateInput
+        ? hasValidDateOverride || allowEstimatedWeatherForUndated
+        : Boolean(weatherRecognition || params.preset_id));
 
   // Hidden Internal Team Torque Mode (#2) — strictly hidden from default Official WHP view (#1)
   const [teamTorqueMode, setTeamTorqueMode] = useState<boolean>(detectInitialTeamTorqueMode);
@@ -383,15 +443,55 @@ export function App() {
     }
   }, []);
 
-  // Load Chassis Reference Catalog on startup (vehicle prep inputs remain blank until user enters them)
+  const syncGarageCars = useCallback((next: SavedCarProfile[]) => {
+    const sorted = [...next].sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+    garageCarsRef.current = sorted;
+    setGarageCars(sorted);
+  }, []);
+
+  const syncGarageSessions = useCallback((next: StoredGarageSession[]) => {
+    garageSessionsRef.current = next;
+    setGarageSessions(next);
+  }, []);
+
+  const applySavedCarToPrep = useCallback(
+    (car: SavedCarProfile) => {
+      setMatchedStagedCar(car);
+      setAeroConfirmed(true);
+      setTireConfirmed(true);
+      setWeightConfirmed(true);
+      setPrepWeightText(String(car.scaleWeightLbs));
+      setAeroAutoDetectedReason(`Matched saved car (${car.displayName})`);
+      setTireAutoDetectedReason(`Matched saved car (${car.displayName})`);
+      setParams((prev) => ({
+        ...prev,
+        chassis_id: car.chassisId,
+        custom_make_model: car.customMakeModel,
+        custom_vehicle_category: car.customVehicleCategory,
+        scale_weight_lbs: car.scaleWeightLbs,
+        tire_compound: car.tireCompound,
+        target_class: car.targetClass,
+        mod_factor: car.modFactor,
+        cda_override_m2: car.cdaOverrideM2,
+        cda_bound_pct: car.cdaBoundPct,
+        vision_override_label: car.visionOverrideLabel,
+        use_dynamic_fuel_mass: true,
+      }));
+    },
+    [setParams]
+  );
+
+  // Load Chassis Reference Catalog + Local Browser Garage on startup
   useEffect(() => {
     let cancelled = false;
     async function bootstrapCatalog() {
       try {
-        const cat = await fetchCatalog();
+        const [cat, garage] = await Promise.all([fetchCatalog(), loadAllGarageState()]);
         if (!cancelled) {
           setChassisList(cat.chassis_list);
           setPresets(cat.presets);
+          syncGarageCars(garage.cars);
+          syncGarageSessions(garage.sessions);
         }
       } catch (err) {
         if (!cancelled) {
@@ -403,12 +503,12 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [syncGarageCars, syncGarageSessions]);
 
   // Pre-run telemetry inspection: verify required channels, count clean WOT samples, and auto-detect vehicle setup
   const stagedChannelOverrides = params.channel_overrides;
   useEffect(() => {
-    if (!stagedFile) return;
+    if (!stagedFile || isMultiFileBatch) return;
     const token = ++readinessTokenRef.current;
     const fileAtCheck = stagedFile;
     const overridesAtCheck = stagedChannelOverrides;
@@ -429,6 +529,15 @@ export function App() {
           );
         }
 
+        // First check if this file matches a previously saved car in My Cars
+        if (!userEditedAeroRef.current && !userEditedTireRef.current) {
+          const savedMatch = matchInspectionToSavedCar(res, garageCarsRef.current);
+          if (savedMatch) {
+            applySavedCarToPrep(savedMatch);
+            return;
+          }
+        }
+
         const patch: Partial<SolveParams> = {};
         if (!userEditedAeroRef.current && res.autoDetectedChassisId) {
           const matchedChassis =
@@ -443,6 +552,12 @@ export function App() {
             patch.cda_bound_pct = matchedChassis.default_cda_bound_pct ?? 0.14;
             patch.use_dynamic_fuel_mass = true;
           }
+        } else if (
+          !userEditedAeroRef.current &&
+          res.vehicleHeaderHint &&
+          res.vehicleHeaderHint.length >= 3
+        ) {
+          patch.custom_make_model = res.vehicleHeaderHint;
         }
         if (!userEditedTireRef.current && res.autoDetectedTireCompound) {
           setTireConfirmed(true);
@@ -462,7 +577,7 @@ export function App() {
           info: { ready: true, missingChannels: [], extractedHeaders: [] },
         });
       });
-  }, [stagedFile, stagedChannelOverrides, chassisList, setParams]);
+  }, [stagedFile, isMultiFileBatch, stagedChannelOverrides, chassisList, applySavedCarToPrep, setParams]);
 
   const syncDefaultLimitFromResult = useCallback((res: AnalysisResponse) => {
     if (!userPinnedWhpLimitRef.current) {
@@ -646,6 +761,35 @@ export function App() {
               : prev
           );
           setAnalysis(updated);
+          if (activeGarageSessionId && nextParams.use_last_upload) {
+            const existingSess = garageSessionsRef.current.find(
+              (s) => s.id === activeGarageSessionId
+            );
+            if (existingSess) {
+              const refreshed = buildStoredSessionFromAnalysis({
+                id: existingSess.id,
+                carId: existingSess.carId,
+                setupId: existingSess.setupId,
+                filename: existingSess.filename,
+                fileSizeBytes: existingSess.fileSizeBytes,
+                sessionDateIso: existingSess.sessionDateIso,
+                dateWasEstimated: existingSess.dateWasEstimated,
+                tireCompound: nextParams.tire_compound || existingSess.tireCompound,
+                analysis: updated,
+              });
+              const mergedSess: StoredGarageSession = {
+                ...refreshed,
+                included: existingSess.included,
+                uploadedAtMs: existingSess.uploadedAtMs,
+              };
+              syncGarageSessions(
+                garageSessionsRef.current.map((s) =>
+                  s.id === mergedSess.id ? mergedSess : s
+                )
+              );
+              void updateGarageSessionMeta(mergedSess.id, mergedSess);
+            }
+          }
           syncDefaultLimitFromResult(updated);
         } catch (err) {
           if (solveRunTokenRef.current !== token) return;
@@ -657,7 +801,7 @@ export function App() {
         }
       }, 200);
     },
-    [syncDefaultLimitFromResult]
+    [activeGarageSessionId, syncGarageSessions, syncDefaultLimitFromResult]
   );
 
   const triggerWeatherRecognition = useCallback(
@@ -738,11 +882,42 @@ export function App() {
       }
       const merged: SolveParams = { ...paramsRef.current, ...safePatch };
       setParams(merged);
+      if (activeGarageCarId && safePatch.scale_weight_lbs !== undefined) {
+        const nextW = safePatch.scale_weight_lbs;
+        const targetCar = garageCarsRef.current.find((c) => c.id === activeGarageCarId);
+        if (targetCar) {
+          const updatedCar: SavedCarProfile = {
+            ...targetCar,
+            scaleWeightLbs: nextW,
+            updatedAtMs: Date.now(),
+          };
+          syncGarageCars([
+            updatedCar,
+            ...garageCarsRef.current.filter((c) => c.id !== updatedCar.id),
+          ]);
+          void saveGarageCar(updatedCar);
+        }
+        const updatedSessions = garageSessionsRef.current.map((s) => {
+          if (s.carId !== activeGarageCarId) return s;
+          const rescaled = rescaleStoredSessionWeight(s, nextW);
+          void updateGarageSessionMeta(s.id, rescaled);
+          return rescaled;
+        });
+        syncGarageSessions(updatedSessions);
+      }
       if (analysis !== null && !stagedFile && (merged.use_last_upload || merged.preset_id)) {
         scheduleParameterRecompute(merged);
       }
     },
-    [setParams, analysis, stagedFile, scheduleParameterRecompute]
+    [
+      setParams,
+      activeGarageCarId,
+      syncGarageCars,
+      syncGarageSessions,
+      analysis,
+      stagedFile,
+      scheduleParameterRecompute,
+    ]
   );
 
   const handleChangePrepWeightText = useCallback(
@@ -1002,10 +1177,17 @@ export function App() {
   const handleStageFile = useCallback(
     async (file: File) => {
       solveRunTokenRef.current++;
+      batchTokenRef.current++;
       setIsFullPipelineSolving(false);
       setIsLoading(false);
       userPinnedWhpLimitRef.current = false;
       setAiTargetCurve(null);
+      setStagedBatchItems([]);
+      setMatchedStagedCar(null);
+      setAllowEstimatedWeatherForUndated(false);
+      setActiveGarageCarId(null);
+      setActiveGarageSessionId(null);
+      setModShiftNotice(null);
 
       // Errors are cleared only after validation: clearing them before the await briefly showed the
       // previous file's card as green "READY" while the new file was still being checked.
@@ -1076,6 +1258,215 @@ export function App() {
     [frontierConfig, triggerWeatherRecognition, setParams]
   );
 
+  const handleStageBatchFiles = useCallback(
+    async (files: File[]) => {
+      if (files.length === 0) return;
+      if (files.length === 1) {
+        await handleStageFile(files[0]);
+        return;
+      }
+
+      solveRunTokenRef.current++;
+      weatherTokenRef.current++;
+      const bToken = ++batchTokenRef.current;
+      pendingWeatherPromiseRef.current = null;
+      setIsFullPipelineSolving(false);
+      setIsLoading(false);
+      setIsRecognizingWeather(false);
+      setWeatherRecognition(null);
+      userPinnedWhpLimitRef.current = false;
+      userEditedAeroRef.current = false;
+      userEditedTireRef.current = false;
+      setAiTargetCurve(null);
+      setMatchedStagedCar(null);
+      setAllowEstimatedWeatherForUndated(false);
+      setActiveGarageCarId(null);
+      setActiveGarageSessionId(null);
+      setModShiftNotice(null);
+      setAeroConfirmed(false);
+      setTireConfirmed(false);
+      setWeightConfirmed(false);
+      setPrepWeightText('');
+      setAeroAutoDetectedReason(null);
+      setTireAutoDetectedReason(null);
+      setSessionDateOverride('');
+      setShowStagedWeatherAdvanced(false);
+      setVisionAssessment(null);
+      setErrorMsg(null);
+      setStagedColumnIssue(null);
+      setUploadedFilename(null);
+      setAnalysis(null);
+      setSolveStages([]);
+      setSolveProgressPct(0);
+      setSolveElapsedMs(0);
+      setSolveTargetLabel(null);
+      setZeroShotSchema(null);
+      setShowCertificateModal(false);
+      setParams({ ...DEFAULT_PARAMS });
+
+      const initialItems: StagedBatchFileItem[] = files.map((f) => ({
+        file: f,
+        sha256: '',
+        status: 'checking',
+        dateOverride: '',
+      }));
+      setStagedBatchItems(initialItems);
+      setStagedFile(files[0]);
+      setStagedFormatLabel(`Batch (${files.length} files)`);
+
+      const seenHashes = new Set<string>(garageSessionsRef.current.map((s) => s.id));
+      const resolvedItems: StagedBatchFileItem[] = [];
+
+      for (const f of files) {
+        if (batchTokenRef.current !== bToken) return;
+        const vCheck = await validateTelemetryFile(f);
+        if (!vCheck.valid) {
+          resolvedItems.push({
+            file: f,
+            sha256: '',
+            status: 'skipped',
+            skipReason: vCheck.error || 'Unsupported or empty file',
+            dateOverride: '',
+          });
+          continue;
+        }
+        const sha = await computeFileSha256Hex(f);
+        if (seenHashes.has(sha)) {
+          resolvedItems.push({
+            file: f,
+            sha256: sha,
+            status: 'duplicate',
+            skipReason: 'Duplicate file (already included)',
+            dateOverride: '',
+          });
+          continue;
+        }
+        seenHashes.add(sha);
+
+        const [readyInfo, wRec] = await Promise.all([
+          checkStagedTelemetryReadiness(f).catch(() => null),
+          recognizeWeatherAndCircuitFromFile(f, undefined, frontierConfig, null).catch(() => null),
+        ]);
+
+        if (!readyInfo || !readyInfo.ready) {
+          resolvedItems.push({
+            file: f,
+            sha256: sha,
+            status: 'skipped',
+            skipReason: 'Missing required speed or GPS columns',
+            inspection: readyInfo,
+            weatherRec: wRec,
+            dateOverride: '',
+          });
+          continue;
+        }
+        if (readyInfo.wotSufficient === false) {
+          resolvedItems.push({
+            file: f,
+            sha256: sha,
+            status: 'skipped',
+            skipReason:
+              readyInfo.sampleRateTooLowError || 'Not enough clean full-throttle straightaway data',
+            inspection: readyInfo,
+            weatherRec: wRec,
+            dateOverride: '',
+          });
+          continue;
+        }
+
+        resolvedItems.push({
+          file: f,
+          sha256: sha,
+          status: 'ready',
+          inspection: readyInfo,
+          weatherRec: wRec,
+          dateOverride: '',
+        });
+      }
+
+      if (batchTokenRef.current !== bToken) return;
+      setStagedBatchItems(resolvedItems);
+
+      const firstReady = resolvedItems.find((it) => it.status === 'ready');
+      if (firstReady) {
+        lastUploadedFileRef.current = firstReady.file;
+        setStagedFile(firstReady.file);
+        if (firstReady.inspection) {
+          setStagedReadiness({
+            file: firstReady.file,
+            overrides: undefined,
+            info: firstReady.inspection,
+          });
+          const savedMatch = matchInspectionToSavedCar(
+            firstReady.inspection,
+            garageCarsRef.current
+          );
+          if (savedMatch) {
+            applySavedCarToPrep(savedMatch);
+          } else {
+            const patch: Partial<SolveParams> = {};
+            if (firstReady.inspection.autoDetectedChassisId) {
+              const mc = chassisList.find(
+                (c) => c.id === firstReady.inspection!.autoDetectedChassisId
+              );
+              if (mc) {
+                setAeroConfirmed(true);
+                setAeroAutoDetectedReason(
+                  firstReady.inspection.autoDetectReason || 'Auto-detected from telemetry'
+                );
+                patch.chassis_id = mc.id;
+                patch.target_class = mc.default_class;
+                patch.mod_factor = mc.default_mod_factor;
+                patch.cda_bound_pct = mc.default_cda_bound_pct ?? 0.14;
+              }
+            } else if (
+              firstReady.inspection.vehicleHeaderHint &&
+              firstReady.inspection.vehicleHeaderHint.length >= 3
+            ) {
+              patch.custom_make_model = firstReady.inspection.vehicleHeaderHint;
+            }
+            if (firstReady.inspection.autoDetectedTireCompound) {
+              setTireConfirmed(true);
+              patch.tire_compound = firstReady.inspection.autoDetectedTireCompound;
+            }
+            if (Object.keys(patch).length > 0) {
+              setParams((prev) => ({ ...prev, ...patch }));
+            }
+          }
+        }
+        if (firstReady.weatherRec) {
+          setWeatherRecognition(firstReady.weatherRec);
+        }
+      }
+    },
+    [handleStageFile, frontierConfig, applySavedCarToPrep, chassisList, setParams]
+  );
+
+  const handleChangeBatchItemDate = useCallback(
+    async (sha256: string, nextDate: string) => {
+      setStagedBatchItems((prev) =>
+        prev.map((it) => (it.sha256 === sha256 ? { ...it, dateOverride: nextDate } : it))
+      );
+      if (/^\d{4}-\d{2}-\d{2}$/.test(nextDate)) {
+        const target = stagedBatchItems.find((it) => it.sha256 === sha256);
+        if (target) {
+          const updatedRec = await recognizeWeatherAndCircuitFromFile(
+            target.file,
+            undefined,
+            frontierConfig,
+            nextDate
+          ).catch(() => null);
+          if (updatedRec) {
+            setStagedBatchItems((prev) =>
+              prev.map((it) => (it.sha256 === sha256 ? { ...it, weatherRec: updatedRec } : it))
+            );
+          }
+        }
+      }
+    },
+    [stagedBatchItems, frontierConfig]
+  );
+
   const handleChangeSessionDate = useCallback(
     (nextDate: string) => {
       setSessionDateOverride(nextDate);
@@ -1134,6 +1525,7 @@ export function App() {
   const handleSelectPreset = useCallback(
     (presetId: string) => {
       solveRunTokenRef.current++;
+      batchTokenRef.current++;
       setIsFullPipelineSolving(false);
       setIsLoading(false);
       setErrorMsg(null);
@@ -1143,6 +1535,12 @@ export function App() {
       setSessionDateOverride('');
       setShowStagedWeatherAdvanced(false);
       setAiTargetCurve(null);
+      setStagedBatchItems([]);
+      setMatchedStagedCar(null);
+      setAllowEstimatedWeatherForUndated(false);
+      setActiveGarageCarId(null);
+      setActiveGarageSessionId(null);
+      setModShiftNotice(null);
       setStagedFile(null);
       setStagedFormatLabel(null);
       setUploadedFilename(null);
@@ -1215,8 +1613,15 @@ export function App() {
 
   const handleQuickRunPreset = useCallback(
     async (presetId: string) => {
+      batchTokenRef.current++;
       userPinnedWhpLimitRef.current = false;
       setAiTargetCurve(null);
+      setStagedBatchItems([]);
+      setMatchedStagedCar(null);
+      setAllowEstimatedWeatherForUndated(false);
+      setActiveGarageCarId(null);
+      setActiveGarageSessionId(null);
+      setModShiftNotice(null);
       setStagedFile(null);
       setStagedFormatLabel(null);
       setUploadedFilename(null);
@@ -1264,64 +1669,506 @@ export function App() {
     [params, presets, frontierConfig, triggerWeatherRecognition, executeFullVariableSolve, setParams]
   );
 
+  const resolveOrCreateSavedCar = useCallback(
+    (
+      effective: SolveParams,
+      solvedRes: AnalysisResponse,
+      headerHints: Array<string | null | undefined>
+    ): SavedCarProfile => {
+      const cleanHints = Array.from(
+        new Set(
+          headerHints
+            .map((h) => (h || '').trim().toLowerCase())
+            .filter((h) => h.length >= 3)
+        )
+      );
+      const primaryHintRaw = headerHints.map((h) => (h || '').trim()).find((h) => h.length >= 3);
+      const displayName =
+        effective.chassis_id === 'other'
+          ? effective.custom_make_model?.trim() ||
+            primaryHintRaw ||
+            solvedRes.chassis.make_model ||
+            'Custom Track Car'
+          : solvedRes.chassis.make_model || solvedRes.chassis.name;
+
+      const gearSig = (solvedRes.gear_clusters || [])
+        .filter((gc) => gc.gear === 3 || gc.gear === 4 || gc.gear === 5)
+        .sort((a, b) => a.gear - b.gear)
+        .map((gc) => gc.rpm_per_kmh);
+
+      let existing =
+        matchedStagedCar && matchedStagedCar.chassisId === effective.chassis_id
+          ? garageCarsRef.current.find((c) => c.id === matchedStagedCar.id) || matchedStagedCar
+          : null;
+
+      if (!existing) {
+        existing =
+          garageCarsRef.current.find((c) => {
+            if (c.chassisId !== effective.chassis_id) return false;
+            if (effective.chassis_id === 'other') {
+              return c.displayName.toLowerCase() === displayName.toLowerCase();
+            }
+            return true;
+          }) || null;
+      }
+
+      const now = Date.now();
+      if (existing) {
+        const mergedHints = Array.from(new Set([...existing.vehicleHeaderHints, ...cleanHints]));
+        return {
+          ...existing,
+          displayName,
+          customMakeModel: effective.custom_make_model ?? existing.customMakeModel,
+          customVehicleCategory: effective.custom_vehicle_category ?? existing.customVehicleCategory,
+          scaleWeightLbs: effective.scale_weight_lbs,
+          tireCompound: effective.tire_compound || existing.tireCompound || 'r_comp_200tw',
+          targetClass: effective.target_class,
+          modFactor: effective.mod_factor,
+          cdaOverrideM2: effective.cda_override_m2 ?? null,
+          cdaBoundPct: effective.cda_bound_pct ?? existing.cdaBoundPct,
+          visionOverrideLabel: effective.vision_override_label ?? null,
+          vehicleHeaderHints: mergedHints,
+          gearSignature: gearSig.length >= 2 ? gearSig : existing.gearSignature,
+          updatedAtMs: now,
+        };
+      }
+
+      const setupId = 'setup_1';
+      return {
+        id: `car_${now}_${Math.random().toString(36).slice(2, 7)}`,
+        displayName,
+        chassisId: effective.chassis_id,
+        customMakeModel: effective.custom_make_model ?? null,
+        customVehicleCategory: effective.custom_vehicle_category ?? null,
+        scaleWeightLbs: effective.scale_weight_lbs,
+        tireCompound: effective.tire_compound || 'r_comp_200tw',
+        targetClass: effective.target_class,
+        modFactor: effective.mod_factor,
+        cdaOverrideM2: effective.cda_override_m2 ?? null,
+        cdaBoundPct: effective.cda_bound_pct ?? 0.14,
+        visionOverrideLabel: effective.vision_override_label ?? null,
+        vehicleHeaderHints: cleanHints,
+        gearSignature: gearSig,
+        setups: [{ id: setupId, name: 'Setup 1', createdAtMs: now }],
+        activeSetupId: setupId,
+        updatedAtMs: now,
+      };
+    },
+    [matchedStagedCar]
+  );
+
   const handleRun = useCallback(async () => {
     if (!aeroConfirmed || !tireConfirmed || !weightConfirmed || !dateConfirmed) {
       return;
     }
-    if (stagedFile) {
-      const fileToRun = stagedFile;
+
+    // Multi-file batch upload path: solve each ready session on its own track grade map & historical weather
+    if (isMultiFileBatch && readyBatchItems.length >= 1) {
+      const itemsToSolve = [...readyBatchItems];
+      const totalBytes = itemsToSolve.reduce((acc, it) => acc + it.file.size, 0);
+      const batchRunLabel =
+        itemsToSolve.length === 1
+          ? itemsToSolve[0].file.name
+          : `Batch (${itemsToSolve.length} Track Sessions)`;
+
+      let commitCallback: (() => void) | null = null;
       await executeFullVariableSolve(
         async () => {
-          let weatherPatch: Partial<SolveParams> = {};
-          if (pendingWeatherPromiseRef.current && !manualWeatherPinnedRef.current) {
-            const awaited = await pendingWeatherPromiseRef.current;
-            if (awaited && !manualWeatherPinnedRef.current) {
-              weatherPatch = {
-                ambient_temp_f: awaited.ambient_temp_f,
-                baro_inhg: awaited.baro_inhg,
-                humidity_pct: awaited.humidity_pct,
-                wind_speed_mph: awaited.wind_mph ?? 0,
-                wind_dir_deg: awaited.wind_dir_deg ?? null,
+          const baseEffective = { ...paramsRef.current };
+          const solvedRecords: Array<{
+            item: StagedBatchFileItem;
+            res: AnalysisResponse;
+            rawBytes: Uint8Array;
+            sessionDateIso: string | null;
+            dateWasEstimated: boolean;
+            circuitName: string | null;
+          }> = [];
+
+          for (const item of itemsToSolve) {
+            let rec = item.weatherRec || null;
+            const cleanOverride = /^\d{4}-\d{2}-\d{2}$/.test(item.dateOverride.trim())
+              ? item.dateOverride.trim()
+              : null;
+            if (cleanOverride && rec?.session_local_ymd !== cleanOverride) {
+              rec =
+                (await recognizeWeatherAndCircuitFromFile(
+                  item.file,
+                  baseEffective.channel_overrides,
+                  frontierConfig,
+                  cleanOverride
+                ).catch(() => rec)) || rec;
+            }
+            const itemTempF = rec?.ambient_temp_f ?? baseEffective.ambient_temp_f;
+            const itemBaro = rec?.baro_inhg ?? baseEffective.baro_inhg;
+            const itemHum = rec?.humidity_pct ?? baseEffective.humidity_pct;
+            const itemWindMph = rec ? (rec.wind_mph ?? 0) : (baseEffective.wind_speed_mph ?? 0);
+            const itemWindDir = rec ? (rec.wind_dir_deg ?? null) : (baseEffective.wind_dir_deg ?? null);
+
+            const res = await uploadTelemetryFile(item.file, {
+              chassis_id: baseEffective.chassis_id,
+              target_class: baseEffective.target_class,
+              scale_weight_lbs: baseEffective.scale_weight_lbs,
+              mod_factor: baseEffective.mod_factor,
+              ambient_temp_f: itemTempF,
+              baro_inhg: itemBaro,
+              humidity_pct: itemHum,
+              wind_speed_mph: itemWindMph,
+              wind_dir_deg: itemWindDir,
+              lap_window_mode: baseEffective.lap_window_mode,
+              lap_range_start: baseEffective.lap_range_start,
+              lap_range_end: baseEffective.lap_range_end,
+              filing_mode: baseEffective.filing_mode,
+              bound_cda_prior: baseEffective.bound_cda_prior,
+              use_dynamic_fuel_mass: baseEffective.use_dynamic_fuel_mass,
+              tire_compound: baseEffective.tire_compound,
+              cda_override_m2: baseEffective.cda_override_m2,
+              cda_bound_pct: baseEffective.cda_bound_pct,
+              vision_override_label: baseEffective.vision_override_label,
+              custom_make_model: baseEffective.custom_make_model,
+              custom_vehicle_category: baseEffective.custom_vehicle_category,
+              channel_overrides: baseEffective.channel_overrides,
+            });
+            const rawBytes = new Uint8Array(await item.file.arrayBuffer());
+            const detectedYmd =
+              cleanOverride ||
+              (!rec?.telemetry_omits_date
+                ? rec?.session_local_ymd || rec?.session_timestamp_utc?.slice(0, 10) || null
+                : null);
+            const dateWasEstimated = !detectedYmd;
+            solvedRecords.push({
+              item,
+              res,
+              rawBytes,
+              sessionDateIso: detectedYmd,
+              dateWasEstimated,
+              circuitName: rec?.circuit_name || null,
+            });
+          }
+
+          let car = resolveOrCreateSavedCar(
+            baseEffective,
+            solvedRecords[0].res,
+            solvedRecords.map((r) => r.item.inspection?.vehicleHeaderHint)
+          );
+
+          const newBatchIds = new Set(solvedRecords.map((r) => r.item.sha256));
+          const existingIncluded = garageSessionsRef.current.filter(
+            (s) => s.carId === car.id && s.setupId === car.activeSetupId && s.included && !newBatchIds.has(s.id)
+          );
+
+          let batchSessions: StoredGarageSession[] = solvedRecords.map((rec) =>
+            buildStoredSessionFromAnalysis({
+              id: rec.item.sha256,
+              carId: car.id,
+              setupId: car.activeSetupId,
+              filename: rec.item.file.name,
+              fileSizeBytes: rec.item.file.size,
+              sessionDateIso: rec.sessionDateIso,
+              dateWasEstimated: rec.dateWasEstimated,
+              trackNameOverride: rec.circuitName,
+              tireCompound: baseEffective.tire_compound || 'r_comp_200tw',
+              analysis: rec.res,
+            })
+          );
+
+          let nextNotice: ModShiftNotice | null = null;
+          let nextViewMode: GarageResultViewMode = 'combined';
+
+          if (existingIncluded.length === 0 && batchSessions.length >= 2) {
+            const split = detectBatchSetupSplit(batchSessions);
+            if (split?.splitDetected) {
+              const s1 = car.setups[0] || {
+                id: 'setup_1',
+                name: 'Setup 1',
+                createdAtMs: Date.now(),
+              };
+              const s2 = {
+                id: `setup_${Date.now()}_2`,
+                name: `Setup ${car.setups.length + 1}`,
+                createdAtMs: Date.now() + 1,
+              };
+              car = {
+                ...car,
+                setups: [s1, ...car.setups.filter((st) => st.id !== s1.id), s2],
+                activeSetupId: s2.id,
+              };
+              const g2Set = new Set(split.group2Ids);
+              batchSessions = batchSessions.map((bs) => ({
+                ...bs,
+                setupId: g2Set.has(bs.id) ? s2.id : s1.id,
+                included: true,
+              }));
+              nextNotice = {
+                kind: 'batch_auto_split',
+                deltaWhp: split.deltaWhp,
+                deltaPct: split.deltaPct,
+                splitDateLabel: split.splitDateIso,
+                undatedSplit: split.undatedSplit,
+                setup1Id: s1.id,
+                setup2Id: s2.id,
+                setup1Count: split.group1Ids.length,
+                setup2Count: split.group2Ids.length,
+                setup1Whp: split.group1MeanWhp,
+                setup2Whp: split.group2MeanWhp,
+              };
+            }
+          } else if (existingIncluded.length >= 1 && batchSessions.length === 1) {
+            const singleCand = batchSessions[0];
+            const { deltaPct, deltaWhp } = compareSessionAgainstGroupPct(
+              singleCand,
+              existingIncluded
+            );
+            if (Math.abs(deltaPct) >= 6.0 && Math.abs(deltaWhp) >= 12.0) {
+              batchSessions = [{ ...singleCand, included: false }];
+              nextViewMode = 'single';
+              nextNotice = {
+                kind: 'single_upload_shift',
+                deltaWhp,
+                deltaPct,
+                sessionId: singleCand.id,
+              };
+            }
+          } else if (existingIncluded.length >= 1 && batchSessions.length >= 2) {
+            const oldMean =
+              existingIncluded.reduce((a, s) => a + s.peakWhpSae, 0) / existingIncluded.length;
+            const newMean =
+              batchSessions.reduce((a, s) => a + s.peakWhpSae, 0) / batchSessions.length;
+            const dWhp = newMean - oldMean;
+            const dPct = (dWhp / Math.max(oldMean, 1)) * 100;
+            if (Math.abs(dPct) >= 6.5 && Math.abs(dWhp) >= 12.0) {
+              const prevSetupId = car.activeSetupId;
+              const sNew = {
+                id: `setup_${Date.now()}_b`,
+                name: `Setup ${car.setups.length + 1}`,
+                createdAtMs: Date.now(),
+              };
+              car = {
+                ...car,
+                setups: [...car.setups, sNew],
+                activeSetupId: sNew.id,
+              };
+              batchSessions = batchSessions.map((bs) => ({ ...bs, setupId: sNew.id }));
+              nextNotice = {
+                kind: 'batch_auto_split',
+                deltaWhp: Number(dWhp.toFixed(1)),
+                deltaPct: Number(dPct.toFixed(1)),
+                splitDateLabel: batchSessions[0].sessionDateIso,
+                undatedSplit: false,
+                setup1Id: prevSetupId,
+                setup2Id: sNew.id,
+                setup1Count: existingIncluded.length,
+                setup2Count: batchSessions.length,
+                setup1Whp: Number(oldMean.toFixed(1)),
+                setup2Whp: Number(newMean.toFixed(1)),
               };
             }
           }
+
+          await saveGarageCar(car);
+          for (let i = 0; i < batchSessions.length; i++) {
+            await saveGarageSession(batchSessions[i], solvedRecords[i].rawBytes);
+          }
+
+          const mergedSessions = [
+            ...garageSessionsRef.current.filter((s) => !newBatchIds.has(s.id)),
+            ...batchSessions,
+          ];
+          const activeSetupPool = mergedSessions.filter(
+            (s) => s.carId === car.id && s.setupId === car.activeSetupId && s.included
+          );
+          const anchorSess =
+            nextViewMode === 'single'
+              ? batchSessions[batchSessions.length - 1]
+              : activeSetupPool[activeSetupPool.length - 1] || batchSessions[batchSessions.length - 1];
+          const finalViewMode: GarageResultViewMode =
+            nextViewMode === 'single' || activeSetupPool.length < 2 ? 'single' : 'combined';
+          const combinedRes =
+            finalViewMode === 'combined'
+              ? buildCombinedAnalysisResponse(activeSetupPool, anchorSess)
+              : anchorSess.analysisSnapshot;
+
+          commitCallback = () => {
+            syncGarageCars([car, ...garageCarsRef.current.filter((c) => c.id !== car.id)]);
+            syncGarageSessions(mergedSessions);
+            setActiveGarageCarId(car.id);
+            setActiveGarageSessionId(anchorSess.id);
+            setGarageViewMode(finalViewMode);
+            setModShiftNotice(nextNotice);
+            setUploadedFilename(
+              activeSetupPool.length >= 2
+                ? `${car.displayName} (${activeSetupPool.length} sessions)`
+                : anchorSess.filename
+            );
+            setStagedBatchItems([]);
+            setStagedFile(null);
+            setStagedFormatLabel(null);
+            setMatchedStagedCar(null);
+            setParams((prev) => ({
+              ...prev,
+              preset_id: undefined,
+              use_last_upload: solvedRecords.length === 1,
+            }));
+          };
+
+          return combinedRes || solvedRecords[solvedRecords.length - 1].res;
+        },
+        batchRunLabel,
+        totalBytes,
+        () => {
+          if (commitCallback) commitCallback();
+        }
+      );
+      return;
+    }
+
+    if (stagedFile) {
+      const fileToRun = stagedFile;
+      let commitSingleCallback: (() => void) | null = null;
+      await executeFullVariableSolve(
+        async () => {
+          let awaitedRec: CircuitWeatherRecognition | null = weatherRecognition;
+          let weatherPatch: Partial<SolveParams> = {};
+          if (pendingWeatherPromiseRef.current && !manualWeatherPinnedRef.current) {
+            const awaited = await pendingWeatherPromiseRef.current;
+            if (awaited) {
+              awaitedRec = awaited;
+              if (!manualWeatherPinnedRef.current) {
+                weatherPatch = {
+                  ambient_temp_f: awaited.ambient_temp_f,
+                  baro_inhg: awaited.baro_inhg,
+                  humidity_pct: awaited.humidity_pct,
+                  wind_speed_mph: awaited.wind_mph ?? 0,
+                  wind_dir_deg: awaited.wind_dir_deg ?? null,
+                };
+              }
+            }
+          }
           const effective = { ...paramsRef.current, ...weatherPatch };
-          return uploadTelemetryFile(fileToRun, {
-            chassis_id: effective.chassis_id,
-            target_class: effective.target_class,
-            scale_weight_lbs: effective.scale_weight_lbs,
-            mod_factor: effective.mod_factor,
-            ambient_temp_f: effective.ambient_temp_f,
-            baro_inhg: effective.baro_inhg,
-            humidity_pct: effective.humidity_pct,
-            wind_speed_mph: effective.wind_speed_mph,
-            wind_dir_deg: effective.wind_dir_deg,
-            lap_window_mode: effective.lap_window_mode,
-            lap_range_start: effective.lap_range_start,
-            lap_range_end: effective.lap_range_end,
-            filing_mode: effective.filing_mode,
-            bound_cda_prior: effective.bound_cda_prior,
-            use_dynamic_fuel_mass: effective.use_dynamic_fuel_mass,
-            tire_compound: effective.tire_compound,
-            cda_override_m2: effective.cda_override_m2,
-            cda_bound_pct: effective.cda_bound_pct,
-            vision_override_label: effective.vision_override_label,
-            custom_make_model: effective.custom_make_model,
-            custom_vehicle_category: effective.custom_vehicle_category,
-            channel_overrides: effective.channel_overrides,
+          const [singleRes, sha, rawBuf] = await Promise.all([
+            uploadTelemetryFile(fileToRun, {
+              chassis_id: effective.chassis_id,
+              target_class: effective.target_class,
+              scale_weight_lbs: effective.scale_weight_lbs,
+              mod_factor: effective.mod_factor,
+              ambient_temp_f: effective.ambient_temp_f,
+              baro_inhg: effective.baro_inhg,
+              humidity_pct: effective.humidity_pct,
+              wind_speed_mph: effective.wind_speed_mph,
+              wind_dir_deg: effective.wind_dir_deg,
+              lap_window_mode: effective.lap_window_mode,
+              lap_range_start: effective.lap_range_start,
+              lap_range_end: effective.lap_range_end,
+              filing_mode: effective.filing_mode,
+              bound_cda_prior: effective.bound_cda_prior,
+              use_dynamic_fuel_mass: effective.use_dynamic_fuel_mass,
+              tire_compound: effective.tire_compound,
+              cda_override_m2: effective.cda_override_m2,
+              cda_bound_pct: effective.cda_bound_pct,
+              vision_override_label: effective.vision_override_label,
+              custom_make_model: effective.custom_make_model,
+              custom_vehicle_category: effective.custom_vehicle_category,
+              channel_overrides: effective.channel_overrides,
+            }),
+            computeFileSha256Hex(fileToRun),
+            fileToRun.arrayBuffer(),
+          ]);
+
+          const car = resolveOrCreateSavedCar(effective, singleRes, [
+            stagedReadiness?.info?.vehicleHeaderHint,
+          ]);
+          const cleanDateOverride = /^\d{4}-\d{2}-\d{2}$/.test(sessionDateOverride.trim())
+            ? sessionDateOverride.trim()
+            : null;
+          const resolvedDateIso =
+            cleanDateOverride ||
+            (!awaitedRec?.telemetry_omits_date
+              ? awaitedRec?.session_local_ymd ||
+                awaitedRec?.session_timestamp_utc?.slice(0, 10) ||
+                null
+              : null);
+          const dateWasEstimated = !resolvedDateIso;
+
+          let stored = buildStoredSessionFromAnalysis({
+            id: sha,
+            carId: car.id,
+            setupId: car.activeSetupId,
+            filename: fileToRun.name,
+            fileSizeBytes: fileToRun.size,
+            sessionDateIso: resolvedDateIso,
+            dateWasEstimated,
+            trackNameOverride: awaitedRec?.circuit_name || null,
+            tireCompound: effective.tire_compound || 'r_comp_200tw',
+            analysis: singleRes,
           });
+
+          const existingIncluded = garageSessionsRef.current.filter(
+            (s) =>
+              s.carId === car.id &&
+              s.setupId === car.activeSetupId &&
+              s.included &&
+              s.id !== sha
+          );
+
+          let nextViewMode: GarageResultViewMode =
+            existingIncluded.length >= 1 ? 'combined' : 'single';
+          let nextNotice: ModShiftNotice | null = null;
+
+          if (existingIncluded.length >= 1) {
+            const { deltaPct, deltaWhp } = compareSessionAgainstGroupPct(
+              stored,
+              existingIncluded
+            );
+            if (Math.abs(deltaPct) >= 6.0 && Math.abs(deltaWhp) >= 12.0) {
+              stored = { ...stored, included: false };
+              nextViewMode = 'single';
+              nextNotice = {
+                kind: 'single_upload_shift',
+                deltaWhp,
+                deltaPct,
+                sessionId: sha,
+              };
+            }
+          }
+
+          await saveGarageCar(car);
+          await saveGarageSession(stored, new Uint8Array(rawBuf));
+
+          const mergedSessions = [
+            ...garageSessionsRef.current.filter((s) => s.id !== sha),
+            stored,
+          ];
+          const activePool = mergedSessions.filter(
+            (s) => s.carId === car.id && s.setupId === car.activeSetupId && s.included
+          );
+          const displayRes =
+            nextViewMode === 'combined' && activePool.length >= 2
+              ? buildCombinedAnalysisResponse(activePool, stored) || singleRes
+              : singleRes;
+
+          commitSingleCallback = () => {
+            syncGarageCars([car, ...garageCarsRef.current.filter((c) => c.id !== car.id)]);
+            syncGarageSessions(mergedSessions);
+            setActiveGarageCarId(car.id);
+            setActiveGarageSessionId(sha);
+            setGarageViewMode(nextViewMode);
+            setModShiftNotice(nextNotice);
+            setUploadedFilename(fileToRun.name);
+            setStagedFile(null);
+            setStagedFormatLabel(null);
+            setMatchedStagedCar(null);
+            setParams((prev) => ({
+              ...prev,
+              preset_id: undefined,
+              use_last_upload: true,
+            }));
+          };
+
+          return displayRes;
         },
         fileToRun.name,
         fileToRun.size,
         () => {
-          setUploadedFilename(fileToRun.name);
-          setStagedFile(null);
-          setStagedFormatLabel(null);
-          setParams((prev) => ({
-            ...prev,
-            preset_id: undefined,
-            use_last_upload: true,
-          }));
+          if (commitSingleCallback) commitSingleCallback();
         }
       );
       return;
@@ -1356,7 +2203,16 @@ export function App() {
     tireConfirmed,
     weightConfirmed,
     dateConfirmed,
+    isMultiFileBatch,
+    readyBatchItems,
+    frontierConfig,
+    resolveOrCreateSavedCar,
+    syncGarageCars,
+    syncGarageSessions,
     stagedFile,
+    stagedReadiness,
+    sessionDateOverride,
+    weatherRecognition,
     params,
     presets,
     uploadedFilename,
@@ -1364,9 +2220,266 @@ export function App() {
     setParams,
   ]);
 
+  const handleOpenSavedCar = useCallback(
+    (carId: string) => {
+      const car = garageCarsRef.current.find((c) => c.id === carId);
+      if (!car) return;
+      const carSess = garageSessionsRef.current.filter((s) => s.carId === carId);
+      const setupIncluded = carSess.filter((s) => s.setupId === car.activeSetupId && s.included);
+      const pool =
+        setupIncluded.length > 0
+          ? setupIncluded
+          : carSess.filter((s) => s.setupId === car.activeSetupId);
+      const effectivePool = pool.length > 0 ? pool : carSess;
+      if (effectivePool.length === 0) return;
+
+      const latest = [...effectivePool].sort(
+        (a, b) => (b.sessionTimestampMs ?? b.uploadedAtMs) - (a.sessionTimestampMs ?? a.uploadedAtMs)
+      )[0];
+      const nextMode: GarageResultViewMode = setupIncluded.length >= 2 ? 'combined' : 'single';
+      const nextAnalysis =
+        nextMode === 'combined'
+          ? buildCombinedAnalysisResponse(setupIncluded, latest) || latest.analysisSnapshot
+          : latest.analysisSnapshot;
+
+      setErrorMsg(null);
+      setStagedColumnIssue(null);
+      setStagedBatchItems([]);
+      setStagedFile(null);
+      setStagedFormatLabel(null);
+      setMatchedStagedCar(null);
+      setModShiftNotice(null);
+      setAeroConfirmed(true);
+      setTireConfirmed(true);
+      setWeightConfirmed(true);
+      setPrepWeightText(String(car.scaleWeightLbs));
+      setParams({
+        ...DEFAULT_PARAMS,
+        preset_id: undefined,
+        use_last_upload: false,
+        chassis_id: car.chassisId,
+        custom_make_model: car.customMakeModel,
+        custom_vehicle_category: car.customVehicleCategory,
+        scale_weight_lbs: car.scaleWeightLbs,
+        tire_compound: car.tireCompound,
+        target_class: car.targetClass,
+        mod_factor: car.modFactor,
+        cda_override_m2: car.cdaOverrideM2,
+        cda_bound_pct: car.cdaBoundPct,
+        vision_override_label: car.visionOverrideLabel,
+        ambient_temp_f: nextAnalysis.compliance.ambient_temp_f,
+        baro_inhg: nextAnalysis.compliance.baro_inhg,
+        humidity_pct: nextAnalysis.compliance.humidity_pct,
+      });
+      setUploadedFilename(
+        setupIncluded.length >= 2
+          ? `${car.displayName} (${setupIncluded.length} sessions)`
+          : latest.filename
+      );
+      setActiveGarageCarId(car.id);
+      setActiveGarageSessionId(latest.id);
+      setGarageViewMode(nextMode);
+      setAnalysis(nextAnalysis);
+      syncDefaultLimitFromResult(nextAnalysis);
+    },
+    [setParams, syncDefaultLimitFromResult]
+  );
+
+  const handleDeleteSavedCar = useCallback(
+    async (carId: string) => {
+      await deleteGarageCar(carId);
+      syncGarageCars(garageCarsRef.current.filter((c) => c.id !== carId));
+      syncGarageSessions(garageSessionsRef.current.filter((s) => s.carId !== carId));
+      if (activeGarageCarId === carId) {
+        setActiveGarageCarId(null);
+        setActiveGarageSessionId(null);
+        setModShiftNotice(null);
+        setAnalysis(null);
+      }
+    },
+    [activeGarageCarId, syncGarageCars, syncGarageSessions]
+  );
+
+  const handleToggleIncludeGarageSession = useCallback(
+    async (sessionId: string, included: boolean) => {
+      await updateGarageSessionMeta(sessionId, { included });
+      const nextSessions = garageSessionsRef.current.map((s) =>
+        s.id === sessionId ? { ...s, included } : s
+      );
+      syncGarageSessions(nextSessions);
+      if (activeGarageCarId) {
+        const car = garageCarsRef.current.find((c) => c.id === activeGarageCarId);
+        if (car) {
+          const cnt = nextSessions.filter(
+            (s) => s.carId === car.id && s.setupId === car.activeSetupId && s.included
+          ).length;
+          if (cnt >= 2 && included) {
+            setGarageViewMode('combined');
+          } else if (cnt < 2) {
+            setGarageViewMode('single');
+          }
+        }
+      }
+    },
+    [activeGarageCarId, syncGarageSessions]
+  );
+
+  const handleDeleteGarageSession = useCallback(
+    async (sessionId: string) => {
+      const target = garageSessionsRef.current.find((s) => s.id === sessionId);
+      await deleteGarageSession(sessionId);
+      const remaining = garageSessionsRef.current.filter((s) => s.id !== sessionId);
+      syncGarageSessions(remaining);
+
+      if (target) {
+        const carRemaining = remaining.filter((s) => s.carId === target.carId);
+        if (carRemaining.length === 0) {
+          await deleteGarageCar(target.carId);
+          syncGarageCars(garageCarsRef.current.filter((c) => c.id !== target.carId));
+          if (activeGarageCarId === target.carId) {
+            setActiveGarageCarId(null);
+            setActiveGarageSessionId(null);
+            setModShiftNotice(null);
+            setAnalysis(null);
+          }
+          return;
+        }
+        if (activeGarageSessionId === sessionId) {
+          setActiveGarageSessionId(carRemaining[carRemaining.length - 1].id);
+        }
+      }
+    },
+    [activeGarageCarId, activeGarageSessionId, syncGarageCars, syncGarageSessions]
+  );
+
+  const handleSelectGarageSetup = useCallback(
+    async (setupId: string) => {
+      if (!activeGarageCarId) return;
+      const car = garageCarsRef.current.find((c) => c.id === activeGarageCarId);
+      if (!car) return;
+      const updatedCar: SavedCarProfile = {
+        ...car,
+        activeSetupId: setupId,
+        updatedAtMs: Date.now(),
+      };
+      await saveGarageCar(updatedCar);
+      syncGarageCars([
+        updatedCar,
+        ...garageCarsRef.current.filter((c) => c.id !== updatedCar.id),
+      ]);
+      const setupSess = garageSessionsRef.current.filter(
+        (s) => s.carId === updatedCar.id && s.setupId === setupId
+      );
+      const inc = setupSess.filter((s) => s.included);
+      if (setupSess.length > 0) {
+        setActiveGarageSessionId((inc[inc.length - 1] || setupSess[0]).id);
+      }
+      setGarageViewMode(inc.length >= 2 ? 'combined' : 'single');
+    },
+    [activeGarageCarId, syncGarageCars]
+  );
+
+  const handleSelectSingleGarageSession = useCallback((sessionId: string) => {
+    setActiveGarageSessionId(sessionId);
+    setGarageViewMode('single');
+  }, []);
+
+  const handleCreateNewGarageSetup = useCallback(
+    async (fromSessionId?: string) => {
+      if (!activeGarageCarId) return;
+      const car = garageCarsRef.current.find((c) => c.id === activeGarageCarId);
+      if (!car) return;
+      const newSetup = {
+        id: `setup_${Date.now()}`,
+        name: `Setup ${car.setups.length + 1}`,
+        createdAtMs: Date.now(),
+      };
+      const updatedCar: SavedCarProfile = {
+        ...car,
+        setups: [...car.setups, newSetup],
+        activeSetupId: newSetup.id,
+        updatedAtMs: Date.now(),
+      };
+      await saveGarageCar(updatedCar);
+      syncGarageCars([
+        updatedCar,
+        ...garageCarsRef.current.filter((c) => c.id !== updatedCar.id),
+      ]);
+      if (fromSessionId) {
+        await updateGarageSessionMeta(fromSessionId, {
+          setupId: newSetup.id,
+          included: true,
+        });
+        syncGarageSessions(
+          garageSessionsRef.current.map((s) =>
+            s.id === fromSessionId ? { ...s, setupId: newSetup.id, included: true } : s
+          )
+        );
+        setActiveGarageSessionId(fromSessionId);
+        setGarageViewMode('single');
+      }
+    },
+    [activeGarageCarId, syncGarageCars, syncGarageSessions]
+  );
+
+  const handleResolveModShift = useCallback(
+    async (action: 'new_setup' | 'include_same' | 'exclude' | 'keep_split' | 'merge_split') => {
+      const notice = modShiftNotice;
+      setModShiftNotice(null);
+      if (!notice || !activeGarageCarId) return;
+
+      if (action === 'keep_split' || action === 'exclude') {
+        return;
+      }
+      if (action === 'new_setup' && notice.sessionId) {
+        await handleCreateNewGarageSetup(notice.sessionId);
+        return;
+      }
+      if (action === 'include_same' && notice.sessionId) {
+        await handleToggleIncludeGarageSession(notice.sessionId, true);
+        setGarageViewMode('combined');
+        return;
+      }
+      if (action === 'merge_split' && notice.setup1Id && notice.setup2Id) {
+        const car = garageCarsRef.current.find((c) => c.id === activeGarageCarId);
+        if (!car) return;
+        const targetSetupId = notice.setup1Id;
+        const updatedCar: SavedCarProfile = {
+          ...car,
+          setups: car.setups.filter((st) => st.id !== notice.setup2Id),
+          activeSetupId: targetSetupId,
+          updatedAtMs: Date.now(),
+        };
+        await saveGarageCar(updatedCar);
+        syncGarageCars([
+          updatedCar,
+          ...garageCarsRef.current.filter((c) => c.id !== updatedCar.id),
+        ]);
+        const nextSessions = garageSessionsRef.current.map((s) => {
+          if (s.carId === car.id && s.setupId === notice.setup2Id) {
+            void updateGarageSessionMeta(s.id, { setupId: targetSetupId, included: true });
+            return { ...s, setupId: targetSetupId, included: true };
+          }
+          return s;
+        });
+        syncGarageSessions(nextSessions);
+        setGarageViewMode('combined');
+      }
+    },
+    [
+      modShiftNotice,
+      activeGarageCarId,
+      handleCreateNewGarageSetup,
+      handleToggleIncludeGarageSession,
+      syncGarageCars,
+      syncGarageSessions,
+    ]
+  );
+
   const handleReset = useCallback(async () => {
     solveRunTokenRef.current++;
     weatherTokenRef.current++;
+    batchTokenRef.current++;
     pendingWeatherPromiseRef.current = null;
     manualWeatherPinnedRef.current = false;
     if (recomputeDebounceRef.current) {
@@ -1393,6 +2506,12 @@ export function App() {
     setSessionDateOverride('');
     setShowStagedWeatherAdvanced(false);
     setShowFrontierPanel(false);
+    setStagedBatchItems([]);
+    setMatchedStagedCar(null);
+    setAllowEstimatedWeatherForUndated(false);
+    setActiveGarageCarId(null);
+    setActiveGarageSessionId(null);
+    setModShiftNotice(null);
     setStagedFile(null);
     setStagedFormatLabel(null);
     setUploadedFilename(null);
@@ -1415,6 +2534,48 @@ export function App() {
     setParams(DEFAULT_PARAMS);
   }, [setParams]);
 
+  const activeGarageCar = useMemo(
+    () => (activeGarageCarId ? garageCars.find((c) => c.id === activeGarageCarId) || null : null),
+    [activeGarageCarId, garageCars]
+  );
+
+  const activeCarSessions = useMemo(
+    () => (activeGarageCar ? garageSessions.filter((s) => s.carId === activeGarageCar.id) : []),
+    [activeGarageCar, garageSessions]
+  );
+
+  const displayedAnalysis = useMemo<AnalysisResponse | null>(() => {
+    if (!activeGarageCar || analysis === null) return analysis;
+    const setupSessions = activeCarSessions.filter(
+      (s) => s.setupId === activeGarageCar.activeSetupId
+    );
+    const includedSessions = setupSessions.filter((s) => s.included);
+    const activeSingle =
+      activeCarSessions.find((s) => s.id === activeGarageSessionId) ||
+      includedSessions[includedSessions.length - 1] ||
+      setupSessions[0] ||
+      activeCarSessions[0] ||
+      null;
+
+    if (garageViewMode === 'combined' && includedSessions.length >= 2) {
+      return (
+        buildCombinedAnalysisResponse(includedSessions, activeSingle) ||
+        activeSingle?.analysisSnapshot ||
+        analysis
+      );
+    }
+    if (activeSingle) {
+      return activeSingle.analysisSnapshot;
+    }
+    return analysis;
+  }, [analysis, activeGarageCar, activeCarSessions, activeGarageSessionId, garageViewMode]);
+
+  useEffect(() => {
+    if (displayedAnalysis) {
+      syncDefaultLimitFromResult(displayedAnalysis);
+    }
+  }, [displayedAnalysis, syncDefaultLimitFromResult]);
+
   const handleChangeAcceptedWhpLimit = useCallback((nextLimit: number) => {
     userPinnedWhpLimitRef.current = true;
     setAcceptedWhpLimit(nextLimit);
@@ -1425,42 +2586,43 @@ export function App() {
       correctionModeRef.current = nextMode;
       setCorrectionMode(nextMode);
       usabilityLogger.trackFunnel('correction_mode_changed', nextMode);
-      if (!userPinnedWhpLimitRef.current && analysis) {
-        const scale = getCorrectionScale(analysis.compliance, nextMode);
-        setAcceptedWhpLimit(Math.round(analysis.compliance.peak_whp * scale));
+      if (!userPinnedWhpLimitRef.current && displayedAnalysis) {
+        const scale = getCorrectionScale(displayedAnalysis.compliance, nextMode);
+        setAcceptedWhpLimit(Math.round(displayedAnalysis.compliance.peak_whp * scale));
       }
     },
-    [analysis]
+    [displayedAnalysis]
   );
 
   const handlePinBaseline = useCallback(() => {
-    if (!analysis) return;
+    if (!displayedAnalysis) return;
     const shortSlice =
-      analysis.lap_window_mode === 'last_5_scale'
+      displayedAnalysis.lap_window_mode === 'last_5_scale'
         ? 'Last 5'
-        : analysis.lap_window_mode === 'first_5'
+        : displayedAnalysis.lap_window_mode === 'first_5'
           ? 'First 5'
-          : analysis.lap_window_mode === 'custom'
+          : displayedAnalysis.lap_window_mode === 'custom'
             ? 'Custom'
             : 'All Laps';
     setPinnedBaseline({
       pinned_at_iso: new Date().toISOString(),
-      label: `${analysis.compliance.scale_weight_lbs.toFixed(0)}lb • ${shortSlice}`,
-      vehicle_name: analysis.chassis.name,
-      scale_weight_lbs: analysis.compliance.scale_weight_lbs,
-      sae_j1349_factor: analysis.compliance.sae_j1349_factor,
-      std_factor: analysis.compliance.std_factor,
-      din_70020_factor: analysis.compliance.din_70020_factor,
-      ambient_temp_f: analysis.compliance.ambient_temp_f,
-      baro_inhg: analysis.compliance.baro_inhg,
-      humidity_pct: analysis.compliance.humidity_pct,
-      lap_window_label: analysis.lap_window_label || `${analysis.flying_laps_count} Flying Laps`,
-      peak_whp_sae: analysis.compliance.peak_whp,
-      peak_rpm: analysis.compliance.peak_rpm,
-      powerband_avg_whp_sae: analysis.compliance.nasa_6pt_whp,
-      dyno_smooth_50rpm: analysis.dyno_smooth_50rpm,
+      label: `${displayedAnalysis.compliance.scale_weight_lbs.toFixed(0)}lb • ${shortSlice}`,
+      vehicle_name: displayedAnalysis.chassis.name,
+      scale_weight_lbs: displayedAnalysis.compliance.scale_weight_lbs,
+      sae_j1349_factor: displayedAnalysis.compliance.sae_j1349_factor,
+      std_factor: displayedAnalysis.compliance.std_factor,
+      din_70020_factor: displayedAnalysis.compliance.din_70020_factor,
+      ambient_temp_f: displayedAnalysis.compliance.ambient_temp_f,
+      baro_inhg: displayedAnalysis.compliance.baro_inhg,
+      humidity_pct: displayedAnalysis.compliance.humidity_pct,
+      lap_window_label:
+        displayedAnalysis.lap_window_label || `${displayedAnalysis.flying_laps_count} Full Laps`,
+      peak_whp_sae: displayedAnalysis.compliance.peak_whp,
+      peak_rpm: displayedAnalysis.compliance.peak_rpm,
+      powerband_avg_whp_sae: displayedAnalysis.compliance.nasa_6pt_whp,
+      dyno_smooth_50rpm: displayedAnalysis.dyno_smooth_50rpm,
     });
-  }, [analysis]);
+  }, [displayedAnalysis]);
 
   const handleClearBaseline = useCallback(() => {
     setPinnedBaseline(null);
@@ -1539,10 +2701,12 @@ export function App() {
       stagedReadiness.file === stagedFile &&
       stagedReadiness.overrides === params.channel_overrides
   );
-  const stagedReadinessPending = Boolean(stagedFile) && !readinessIsCurrent;
-  const stagedNeedsMapping = Boolean(
-    stagedFile && readinessIsCurrent && stagedReadiness && !stagedReadiness.info.ready
-  );
+  const stagedReadinessPending = isMultiFileBatch
+    ? batchCheckingCount > 0
+    : Boolean(stagedFile) && !readinessIsCurrent;
+  const stagedNeedsMapping = isMultiFileBatch
+    ? false
+    : Boolean(stagedFile && readinessIsCurrent && stagedReadiness && !stagedReadiness.info.ready);
   const stagedMissingChannels =
     stagedNeedsMapping && stagedReadiness ? stagedReadiness.info.missingChannels : [];
   const errorIsColumnRelated = Boolean(errorMsg && /column|channel/i.test(errorMsg));
@@ -1558,8 +2722,10 @@ export function App() {
     errorIsColumnRelated && errorMsg && /missing[^.]*Engine Speed \(RPM\)/i.test(errorMsg)
   );
   const displayColumnIssue = stripMapperRouteHint(stagedColumnIssue);
-  const stagedHasColumnProblem =
-    Boolean(stagedFile) && (stagedNeedsMapping || Boolean(stagedColumnIssue) || errorIsColumnRelated);
+  const stagedHasColumnProblem = isMultiFileBatch
+    ? false
+    : Boolean(stagedFile) &&
+      (stagedNeedsMapping || Boolean(stagedColumnIssue) || errorIsColumnRelated);
 
   const selectedPresetObj = presets.find((p) => p.id === params.preset_id) || null;
   const activeInspection: StagedTelemetryReadiness | null = stagedFile
@@ -1570,10 +2736,10 @@ export function App() {
       ? getPresetInspectionSummary(selectedPresetObj.id)
       : null;
 
-  const stagedWotInsufficient = Boolean(
-    activeInspection && activeInspection.ready && activeInspection.wotSufficient === false
-  );
-  const stagedWeakGpsNoWot = Boolean(activeInspection?.weakGpsNoWot);
+  const stagedWotInsufficient = isMultiFileBatch
+    ? batchCheckingCount === 0 && readyBatchItems.length === 0
+    : Boolean(activeInspection && activeInspection.ready && activeInspection.wotSufficient === false);
+  const stagedWeakGpsNoWot = Boolean(!isMultiFileBatch && activeInspection?.weakGpsNoWot);
 
   const allPrepConfirmed = aeroConfirmed && tireConfirmed && weightConfirmed && dateConfirmed;
   const confirmedPrepCount =
@@ -1602,20 +2768,22 @@ export function App() {
     ? getTireCompoundOption(params.tire_compound)
     : undefined;
 
-  const canRun =
-    Boolean(stagedFile || params.use_last_upload || params.preset_id) &&
-    allPrepConfirmed &&
-    !stagedReadinessPending &&
-    !stagedWotInsufficient;
+  const canRun = isMultiFileBatch
+    ? readyBatchItems.length >= 1 && allPrepConfirmed && batchCheckingCount === 0
+    : Boolean(stagedFile || params.use_last_upload || params.preset_id) &&
+      allPrepConfirmed &&
+      !stagedReadinessPending &&
+      !stagedWotInsufficient;
   const canReset = Boolean(
     isLoading ||
       isRecognizingWeather ||
       weatherRecognition ||
       stagedFile ||
+      stagedBatchItems.length > 0 ||
       uploadedFilename ||
       params.use_last_upload ||
       params.preset_id ||
-      analysis ||
+      displayedAnalysis ||
       errorMsg ||
       params.cda_override_m2 != null ||
       params.channel_overrides ||
@@ -1626,10 +2794,10 @@ export function App() {
   );
   // The staged card has its own Reset button; the error banner hides its duplicate while the card is shown.
   const stagedCardVisible =
-    !isFullPipelineSolving && !analysis && Boolean(stagedFile || selectedPresetObj);
+    !isFullPipelineSolving && !displayedAnalysis && Boolean(stagedFile || selectedPresetObj);
   const activeUsabilityScreen: UsabilityScreenId = isFullPipelineSolving
     ? 'solving'
-    : analysis
+    : displayedAnalysis
       ? 'results'
       : stagedFile || selectedPresetObj
         ? 'setup'
@@ -1667,8 +2835,8 @@ export function App() {
     params.humidity_pct
   );
 
-  const clearGatesCount = analysis
-    ? analysis.anticheat_gates.filter((g) => g.status === 'PASS').length
+  const clearGatesCount = displayedAnalysis
+    ? displayedAnalysis.anticheat_gates.filter((g) => g.status === 'PASS').length
     : 0;
 
   return (
@@ -1706,9 +2874,9 @@ export function App() {
                 </button>
               </span>
             )}
-            {analysis ? (
+            {displayedAnalysis ? (
               <span className="text-xs font-mono px-2.5 py-0.5 rounded-full bg-[#111826] border border-[#243246] text-[#94A3B8]">
-                TD-{analysis.session_id.toUpperCase()}
+                TD-{displayedAnalysis.session_id.toUpperCase()}
               </span>
             ) : (
               <span className="hidden md:inline text-xs font-mono text-[#64748B]">
@@ -1720,9 +2888,9 @@ export function App() {
       </div>
 
       <main className="w-full max-w-6xl mx-auto px-4 sm:px-6 py-5 pb-10 flex-1">
-        {analysis !== null && !isFullPipelineSolving && (
+        {displayedAnalysis !== null && !isFullPipelineSolving && (
           <TopControlBar
-            analysis={analysis}
+            analysis={displayedAnalysis}
             chassisList={chassisList}
             presets={presets}
             params={params}
@@ -1731,12 +2899,12 @@ export function App() {
             weightConfirmed={weightConfirmed}
             uploadedFilename={uploadedFilename}
             detectedPlatform={
-              analysis?.detected_platform ??
+              displayedAnalysis?.detected_platform ??
               stagedFormatLabel ??
               selectedPresetObj?.platform ??
               null
             }
-            solveTimeMs={isFullPipelineSolving ? null : (analysis?.solve_time_ms ?? null)}
+            solveTimeMs={isFullPipelineSolving ? null : (displayedAnalysis?.solve_time_ms ?? null)}
             canReset={canReset}
             isLoading={isLoading}
             isExportingPdf={false}
@@ -1759,6 +2927,7 @@ export function App() {
             onUpdateParams={handleUpdateParams}
             onStepWeight={handleStepWeight}
             onStageFile={handleStageFile}
+            onStageFiles={handleStageBatchFiles}
             onReset={handleReset}
             onExportPdf={() => {
               usabilityLogger.trackFunnel('certificate_modal_opened');
@@ -1842,7 +3011,7 @@ export function App() {
               targetLabel={solveTargetLabel}
             />
           </div>
-        ) : analysis ? (
+        ) : displayedAnalysis ? (
           <div className="space-y-4">
             {/* Subtle Recalculating Bar during Weight / Weather / Chassis updates */}
             {isLoading && (
@@ -1858,21 +3027,42 @@ export function App() {
             )}
 
             <div className={`space-y-4 transition-opacity duration-150 ${isLoading ? 'opacity-60' : 'opacity-100'}`}>
+              {/* 0. Saved Car Multi-Session Accuracy & Combined / Single Session Toggle */}
+              {activeGarageCar && (
+                <GarageSessionsBar
+                  car={activeGarageCar}
+                  carSessions={activeCarSessions}
+                  activeSessionId={activeGarageSessionId}
+                  viewMode={garageViewMode}
+                  correctionMode={correctionMode}
+                  modShiftNotice={modShiftNotice}
+                  onChangeViewMode={setGarageViewMode}
+                  onSelectActiveSetup={handleSelectGarageSetup}
+                  onSelectSingleSession={handleSelectSingleGarageSession}
+                  onToggleIncludeSession={handleToggleIncludeGarageSession}
+                  onDeleteSession={handleDeleteGarageSession}
+                  onCreateNewSetup={handleCreateNewGarageSetup}
+                  onResolveModShift={handleResolveModShift}
+                />
+              )}
+
               {/* 1. Clean KPI Summary Strip + Prominent Weather Correction Selector */}
               <HeroComplianceBanner
-                data={analysis}
+                data={displayedAnalysis}
                 teamTorqueMode={teamTorqueMode}
                 acceptedWhpLimit={acceptedWhpLimit}
                 correctionMode={correctionMode}
                 onChangeCorrectionMode={handleChangeCorrectionMode}
                 pinnedBaseline={pinnedBaseline}
-                weatherRecognition={weatherRecognition}
+                weatherRecognition={
+                  activeGarageCar && garageViewMode === 'combined' ? null : weatherRecognition
+                }
               />
 
               {/* 1b. AI Mode — Quick Launch Bar or Full Interactive Panel */}
               {aiModeOpen ? (
                 <AiModePanel
-                  analysis={analysis}
+                  analysis={displayedAnalysis}
                   params={params}
                   weatherRecognition={weatherRecognition}
                   correctionMode={correctionMode}
@@ -1950,7 +3140,7 @@ export function App() {
 
               {/* 2. Full-Width Hero Virtual Chassis Dynamometer */}
               <VirtualDynoPanel
-                data={analysis}
+                data={displayedAnalysis}
                 teamTorqueMode={teamTorqueMode}
                 acceptedWhpLimit={acceptedWhpLimit}
                 correctionMode={correctionMode}
@@ -1965,7 +3155,7 @@ export function App() {
               {/* 2b. Hidden Internal Team Torque AI Calibration Engineer (Shift+T Mode ONLY) */}
               {teamTorqueMode && (
                 <TeamTorqueAiEngineerPanel
-                  data={analysis}
+                  data={displayedAnalysis}
                   acceptedWhpLimit={acceptedWhpLimit}
                   correctionMode={correctionMode}
                   providerConfig={frontierConfig}
@@ -1982,7 +3172,7 @@ export function App() {
                   defaultExpanded={false}
                   stages={solveStages}
                   progressPct={100}
-                  elapsedMs={solveElapsedMs || analysis.solve_time_ms}
+                  elapsedMs={solveElapsedMs || displayedAnalysis.solve_time_ms}
                   targetLabel={solveTargetLabel}
                 />
               )}
@@ -2007,8 +3197,8 @@ export function App() {
                       Detailed Data &mdash; Gear Comparison, Track Map, Data Checks &amp; Lap Breakdown
                     </span>
                     <span className="text-xs font-mono px-2.5 py-0.5 rounded-full bg-[#0C1017] border border-[#243042] text-[#94A3B8]">
-                      {analysis.flying_laps_count} Flying Laps &bull; {clearGatesCount}/
-                      {analysis.anticheat_gates.length} Checks Clear
+                      {displayedAnalysis.flying_laps_count} Full Laps &bull; {clearGatesCount}/
+                      {displayedAnalysis.anticheat_gates.length} Checks Clear
                     </span>
                   </div>
                   <span className="inline-flex items-center gap-1 text-sm font-medium text-sky-300">
@@ -2028,20 +3218,20 @@ export function App() {
                   <div className="p-4 pt-2 border-t border-[#1F2937] space-y-4 bg-[#0B0F16]">
                     <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
                       <MultiGearParityPanel
-                        data={analysis}
+                        data={displayedAnalysis}
                         teamTorqueMode={teamTorqueMode}
                         acceptedWhpLimit={acceptedWhpLimit}
                         correctionMode={correctionMode}
                       />
-                      <TrackGradeMapPanel data={analysis} />
+                      <TrackGradeMapPanel data={displayedAnalysis} />
                     </div>
                     <AntiCheatScorecard
-                      gates={analysis.anticheat_gates}
+                      gates={displayedAnalysis.anticheat_gates}
                       activePresetId={params.use_last_upload ? undefined : params.preset_id}
                       teamTorqueMode={teamTorqueMode}
                       onSelectPreset={handleQuickRunPreset}
                     />
-                    <SessionInspectorBar data={analysis} />
+                    <SessionInspectorBar data={displayedAnalysis} />
                   </div>
                 )}
               </div>
@@ -2059,11 +3249,16 @@ export function App() {
             <input
               ref={emptyStateFileInputRef}
               type="file"
+              multiple
               accept=".csv,.vbo,.xrk,.xrz,.zip,.tsv,.msl,.txt"
               className="hidden"
               onChange={(e) => {
-                const f = e.target.files?.[0];
-                if (f) handleStageFile(f);
+                const list = e.target.files ? Array.from(e.target.files) : [];
+                if (list.length > 1) {
+                  void handleStageBatchFiles(list);
+                } else if (list.length === 1) {
+                  void handleStageFile(list[0]);
+                }
                 e.target.value = '';
               }}
             />
@@ -2159,10 +3354,21 @@ export function App() {
                       </div>
 
                       <h2 className="text-lg sm:text-xl font-bold text-[#F8FAFC] break-all">
-                        {stagedFile ? stagedFile.name : selectedPresetObj?.label}
+                        {isMultiFileBatch
+                          ? batchCheckingCount > 0
+                            ? `Scanning ${stagedBatchItems.length} Telemetry Files…`
+                            : `Batch Upload — ${readyBatchItems.length} of ${stagedBatchItems.length} Sessions Ready`
+                          : stagedFile
+                            ? stagedFile.name
+                            : selectedPresetObj?.label}
                       </h2>
                       <p className="text-sm text-[#94A3B8] mt-1">
-                        {stagedFile ? (
+                        {isMultiFileBatch ? (
+                          <span>
+                            Each track session is solved on its own GPS road grade &amp; historical weather first, then
+                            combined into one accuracy-boosted curve.
+                          </span>
+                        ) : stagedFile ? (
                           <>
                             Logger:{' '}
                             <span className="font-mono text-sky-300">
@@ -2190,7 +3396,7 @@ export function App() {
                       className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-sm font-semibold bg-[#131C2A] hover:bg-[#1B273A] text-[#E2E8F0] border border-[#2B3B52] cursor-pointer transition-colors"
                     >
                       <Upload className="w-4 h-4 text-amber-400" />
-                      Choose Another File
+                      Choose File(s)
                     </button>
                     <button
                       id="staged-top-reset-btn"
@@ -2204,8 +3410,139 @@ export function App() {
                   </div>
                 </div>
 
+                {/* Auto-Matched Saved Car Notice */}
+                {matchedStagedCar && (
+                  <div
+                    id="matched-saved-car-banner"
+                    className="p-3.5 rounded-xl bg-emerald-950/25 border border-emerald-500/40 flex flex-wrap items-center justify-between gap-2.5 text-xs sm:text-sm text-emerald-100"
+                  >
+                    <div className="flex items-center gap-2.5">
+                      <Car className="w-4 h-4 text-emerald-400 shrink-0" />
+                      <span>
+                        Matched your saved car: <strong>{matchedStagedCar.displayName}</strong> (
+                        <span className="font-mono">
+                          {matchedStagedCar.scaleWeightLbs.toLocaleString()} lbs
+                        </span>
+                        ) &mdash; setup pre-filled below. New run(s) will combine with your saved history.
+                      </span>
+                    </div>
+                  </div>
+                )}
+
+                {/* Multi-File Batch Sessions Breakdown */}
+                {isMultiFileBatch && (
+                  <div
+                    id="staged-batch-files-panel"
+                    className="p-4 sm:p-5 rounded-xl bg-[#0C1017] border border-[#1F2937] space-y-3"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-sm font-bold text-[#F1F5F9]">
+                        Sessions in Batch ({readyBatchItems.length} usable of {stagedBatchItems.length})
+                      </span>
+                      <span className="text-xs text-[#94A3B8]">
+                        Different race tracks &amp; dates are handled automatically per file
+                      </span>
+                    </div>
+
+                    <div className="divide-y divide-[#1A2434] max-h-72 overflow-y-auto pr-1">
+                      {stagedBatchItems.map((item, idx) => {
+                        const autoDate =
+                          !item.weatherRec?.telemetry_omits_date
+                            ? item.weatherRec?.session_local_ymd ||
+                              item.weatherRec?.session_timestamp_utc?.slice(0, 10) ||
+                              null
+                            : null;
+                        const needsOptionalDate =
+                          item.status === 'ready' && !autoDate;
+
+                        return (
+                          <div
+                            key={`${item.file.name}_${idx}`}
+                            className="py-2.5 first:pt-1 last:pb-1 flex flex-wrap items-center justify-between gap-3 text-xs sm:text-sm"
+                          >
+                            <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                              {item.status === 'checking' ? (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-sky-500/15 border border-sky-500/35 text-[11px] font-mono text-sky-300 shrink-0">
+                                  <Loader2 className="w-3 h-3 animate-spin" />
+                                  SCANNING
+                                </span>
+                              ) : item.status === 'ready' ? (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/35 text-[11px] font-mono text-emerald-300 shrink-0">
+                                  READY
+                                </span>
+                              ) : item.status === 'duplicate' ? (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-500/15 border border-slate-500/35 text-[11px] font-mono text-slate-300 shrink-0">
+                                  DUPLICATE
+                                </span>
+                              ) : (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-500/15 border border-amber-500/35 text-[11px] font-mono text-amber-300 shrink-0">
+                                  SKIPPED
+                                </span>
+                              )}
+                              <div className="min-w-0">
+                                <div className="font-semibold text-[#F8FAFC] truncate">
+                                  {item.file.name}
+                                </div>
+                                {item.status === 'ready' ? (
+                                  <div className="text-xs text-[#94A3B8] flex flex-wrap items-center gap-1.5 mt-0.5">
+                                    <span className="text-sky-300 font-medium">
+                                      {item.weatherRec?.circuit_name || 'Track GPS'}
+                                    </span>
+                                    <span>&bull;</span>
+                                    <span>
+                                      {formatPullDurationPlain(
+                                        item.inspection?.wotSamplesCount,
+                                        item.inspection?.sampleRateHz
+                                      )}
+                                    </span>
+                                    {autoDate && (
+                                      <>
+                                        <span>&bull;</span>
+                                        <span className="font-mono text-emerald-300">
+                                          {autoDate}
+                                        </span>
+                                      </>
+                                    )}
+                                    {item.weatherRec && (
+                                      <>
+                                        <span>&bull;</span>
+                                        <span>{item.weatherRec.ambient_temp_f.toFixed(0)}&deg;F</span>
+                                      </>
+                                    )}
+                                  </div>
+                                ) : item.skipReason ? (
+                                  <div className="text-xs text-[#94A3B8] mt-0.5">
+                                    {item.skipReason}
+                                  </div>
+                                ) : null}
+                              </div>
+                            </div>
+
+                            {needsOptionalDate && (
+                              <div className="flex items-center gap-2 shrink-0">
+                                <span className="text-[11px] text-amber-300">
+                                  {item.dateOverride ? 'Exact weather' : 'Est. weather — add date (optional):'}
+                                </span>
+                                <input
+                                  type="date"
+                                  aria-label={`Optional session date for ${item.file.name}`}
+                                  value={item.dateOverride}
+                                  onChange={(e) =>
+                                    void handleChangeBatchItemDate(item.sha256, e.target.value)
+                                  }
+                                  className="impound-input px-2 py-1 text-xs font-mono"
+                                />
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
                 {/* Missing Required Columns / Custom Column Mapper Notice */}
-                {stagedFile && stagedMissingChannels.length > 0 && (
+                {!isMultiFileBatch && stagedFile && stagedMissingChannels.length > 0 && (
                   <div
                     id="staged-missing-columns"
                     role="status"
@@ -2238,7 +3575,11 @@ export function App() {
                   </div>
                 )}
 
-                {stagedFile && stagedColumnIssue && !errorMsg && stagedMissingChannels.length === 0 && (
+                {!isMultiFileBatch &&
+                  stagedFile &&
+                  stagedColumnIssue &&
+                  !errorMsg &&
+                  stagedMissingChannels.length === 0 && (
                   <div
                     id="staged-column-issue"
                     role="status"
@@ -2254,7 +3595,7 @@ export function App() {
                 )}
 
                 {/* 2. Auto-Detected Session Summary */}
-                {activeInspection && activeInspection.ready && (
+                {!isMultiFileBatch && activeInspection && activeInspection.ready && (
                   <div
                     id="staged-telemetry-summary"
                     className="p-4 sm:p-5 rounded-xl bg-[#0C1017] border border-[#1F2937] space-y-3.5"
@@ -2329,9 +3670,10 @@ export function App() {
                               : 'text-emerald-300'
                           }`}
                         >
-                          {activeInspection.sampleRateHz && activeInspection.wotSamplesCount != null
-                            ? `${(activeInspection.wotSamplesCount / activeInspection.sampleRateHz).toFixed(1)} sec clean`
-                            : `${(activeInspection.wotSamplesCount ?? 0).toLocaleString()} readings`}
+                          {formatPullDurationPlain(
+                            activeInspection.wotSamplesCount,
+                            activeInspection.sampleRateHz
+                          )}
                         </div>
                         <div
                           className={`text-xs mt-0.5 ${
@@ -2340,8 +3682,9 @@ export function App() {
                               : 'text-emerald-200/85'
                           }`}
                         >
-                          {(activeInspection.wotSamplesCount ?? 0).toLocaleString()} readings (min{' '}
-                          {MIN_WOT_DURATION_S}s needed)
+                          {activeInspection.wotSufficient === false
+                            ? `At least ${MIN_WOT_DURATION_S}s of pulls needed`
+                            : 'Clean straightaway pulls ready'}
                         </div>
                       </div>
 
@@ -2364,7 +3707,10 @@ export function App() {
                           }`}
                           title={activeInspection.detectedGearSummary || undefined}
                         >
-                          {activeInspection.detectedGearSummary || 'Automatic gear detection'}
+                          {formatPlainGearSummary(
+                            activeInspection.detectedGearSummary,
+                            activeInspection.gpsOnlyMode
+                          )}
                         </div>
                       </div>
                     </div>
@@ -2416,17 +3762,9 @@ export function App() {
                               </span>
                             ) : (
                               <span>
-                                <strong>Not enough clean full-throttle straightaway data:</strong> found{' '}
-                                <span className="font-mono font-bold text-red-200">
-                                  {(activeInspection.wotSamplesCount ?? 0).toLocaleString()}
-                                </span>{' '}
-                                readings, which is less than the{' '}
-                                <span className="font-mono font-bold text-red-200">
-                                  {(activeInspection.minWotSamplesRequired ?? 150).toLocaleString()}
-                                </span>{' '}
-                                readings ({MIN_WOT_DURATION_S.toFixed(0)} seconds of clean full-throttle acceleration)
-                                needed for an accurate wheel horsepower reading. Please upload a longer session with more
-                                laps.
+                                <strong>Not enough clean full-throttle straightaway data:</strong> this file has less
+                                than {MIN_WOT_DURATION_S.toFixed(0)} seconds of clean full-throttle acceleration.
+                                Please upload a longer session with more laps.
                               </span>
                             )}
                           </div>
@@ -2447,6 +3785,7 @@ export function App() {
                 )}
 
                 {/* 3. Auto-Detected Track & Weather (with Advanced Sub-Menu) */}
+                {!isMultiFileBatch && (
                 <div
                   id="staged-weather-panel"
                   className="p-4 sm:p-5 rounded-xl bg-[#0C1017] border border-[#1F2937] space-y-3"
@@ -2728,6 +4067,7 @@ export function App() {
                     </div>
                   )}
                 </div>
+                )}
 
                 {/* 4. Required Car Setup Checklist (4 Items) */}
                 <div
@@ -2996,12 +4336,12 @@ export function App() {
                           <span className="text-sm font-bold text-[#F1F5F9]">
                             4. Session Date
                           </span>
-                          {dateDetectionPending ? (
+                          {dateDetectionPending || (isMultiFileBatch && batchCheckingCount > 0) ? (
                             <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-sky-500/15 border border-sky-500/40 text-[11px] font-mono font-semibold text-sky-300">
                               <Loader2 className="w-3 h-3 animate-spin" />
                               SCANNING
                             </span>
-                          ) : dateConfirmed && dateAutoDetected ? (
+                          ) : dateConfirmed && (dateAutoDetected || isMultiFileBatch) ? (
                             <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-sky-500/15 border border-sky-500/40 text-[11px] font-mono font-semibold text-sky-300">
                               <Sparkles className="w-3 h-3" />
                               AUTO
@@ -3017,26 +4357,56 @@ export function App() {
                             </span>
                           )}
                         </div>
-                        <SessionDateControl
-                          idPrefix="prep-session-date"
-                          fullWidth
-                          autoApply
-                          value={sessionDateOverride}
-                          fallbackIsoDate={detectedFallbackIsoDate}
-                          isUpdating={isRecognizingWeather}
-                          onApply={handleChangeSessionDate}
-                        />
+                        {isMultiFileBatch ? (
+                          <div className="px-3 py-2 rounded-lg bg-[#101620] border border-[#1E2A3C] text-xs font-medium text-emerald-200">
+                            Per-file dates &amp; weather synced above
+                          </div>
+                        ) : (
+                          <>
+                            <SessionDateControl
+                              idPrefix="prep-session-date"
+                              fullWidth
+                              autoApply
+                              value={sessionDateOverride}
+                              fallbackIsoDate={detectedFallbackIsoDate}
+                              isUpdating={isRecognizingWeather}
+                              onApply={handleChangeSessionDate}
+                            />
+                            {telemetryRequiresDateInput &&
+                              !hasValidDateOverride &&
+                              !allowEstimatedWeatherForUndated && (
+                                <button
+                                  type="button"
+                                  onClick={() => setAllowEstimatedWeatherForUndated(true)}
+                                  className="mt-2 w-full text-left text-[11px] font-semibold text-sky-300 hover:text-sky-200 underline cursor-pointer"
+                                >
+                                  Don&apos;t know the date? Use estimated weather
+                                </button>
+                              )}
+                          </>
+                        )}
                       </div>
                       <div id="prep-date-summary" className="pt-2 border-t border-[#1A2434]/80 space-y-1">
-                        {dateConfirmed ? (
+                        {isMultiFileBatch ? (
+                          <>
+                            <div className="text-xs font-mono font-semibold text-emerald-200 truncate">
+                              {readyBatchItems.length} session{readyBatchItems.length === 1 ? '' : 's'} ready
+                            </div>
+                            <div className="text-xs text-sky-300 truncate">
+                              Each file uses its own track &amp; day weather
+                            </div>
+                          </>
+                        ) : dateConfirmed ? (
                           <>
                             <div
                               className="text-xs font-mono font-semibold text-emerald-200 truncate"
                               title={weatherRecognition?.session_time_label || undefined}
                             >
-                              {weatherRecognition?.weather_timestamp_local ||
-                                sessionDateOverride ||
-                                detectedFallbackIsoDate}
+                              {allowEstimatedWeatherForUndated && !hasValidDateOverride
+                                ? 'Estimated Track Weather'
+                                : weatherRecognition?.weather_timestamp_local ||
+                                  sessionDateOverride ||
+                                  detectedFallbackIsoDate}
                             </div>
                             <div className="text-xs text-sky-300 truncate">
                               {isRecognizingWeather
@@ -3089,11 +4459,15 @@ export function App() {
                     }`}
                   >
                     {stagedWotInsufficient
-                      ? activeInspection?.sampleRateTooLowError
-                        ? activeInspection.sampleRateTooLowError
-                        : `Not enough full-throttle straightaway data (${activeInspection?.wotSamplesCount ?? 0} / ${activeInspection?.minWotSamplesRequired ?? 150} readings needed).`
+                      ? isMultiFileBatch
+                        ? 'None of the selected files had enough clean full-throttle straightaway data.'
+                        : activeInspection?.sampleRateTooLowError
+                          ? activeInspection.sampleRateTooLowError
+                          : 'Not enough clean full-throttle straightaway data in this file.'
                       : allPrepConfirmed
-                        ? '✓ Setup confirmed — ready to run Virtual Dyno.'
+                        ? isMultiFileBatch
+                          ? `✓ Setup confirmed — ready to solve & combine ${readyBatchItems.length} sessions.`
+                          : '✓ Setup confirmed — ready to run Virtual Dyno.'
                         : `Complete ${missingPrepLabels.join(', ')} above to unlock Run Virtual Dyno.`}
                   </div>
 
@@ -3131,7 +4505,9 @@ export function App() {
                       }
                     >
                       <Play className="w-4 h-4 fill-current" />
-                      Run Virtual Dyno
+                      {isMultiFileBatch && readyBatchItems.length >= 2
+                        ? `Run Virtual Dyno (${readyBatchItems.length} Sessions)`
+                        : 'Run Virtual Dyno'}
                     </button>
 
                     <button
@@ -3147,94 +4523,107 @@ export function App() {
                 </div>
               </section>
             ) : (
-              /* Minimal Initial / Post-Reset Upload Card */
-              <section
-                id="empty-upload-screen"
-                aria-label="Upload Telemetry to Measure Wheel HP & Torque"
-                onDragOver={(e) => {
-                  e.preventDefault();
-                  setIsEmptyDragging(true);
-                }}
-                onDragLeave={() => setIsEmptyDragging(false)}
-                onDrop={(e) => {
-                  e.preventDefault();
-                  setIsEmptyDragging(false);
-                  const dropped = e.dataTransfer.files?.[0];
-                  if (dropped) handleStageFile(dropped);
-                }}
-                className={`impound-panel p-8 sm:p-12 max-w-2xl w-full flex flex-col items-center text-center transition-colors ${
-                  isEmptyDragging ? 'border-amber-400 bg-amber-500/5' : ''
-                }`}
-              >
-                <div className="mb-5">
-                  <TrackDynoLogo
-                    size={52}
-                    stacked
-                    subtitle="Telemetry Chassis Dynamometer"
-                    onIconClick={handleEmptyIconTap}
-                  />
-                </div>
-
-                <h1 className="text-2xl sm:text-3xl font-bold text-[#F8FAFC] tracking-tight">
-                  Upload Telemetry to Measure Wheel HP &amp; Torque
-                </h1>
-                <p className="text-sm sm:text-base text-[#94A3B8] mt-3 max-w-lg leading-relaxed">
-                  Drop a session log here or choose a file from your computer (
-                  <code className="font-mono text-amber-300">.zip</code>,{' '}
-                  <code className="font-mono text-amber-300">.xrk</code>,{' '}
-                  <code className="font-mono text-amber-300">.csv</code>,{' '}
-                  <code className="font-mono text-amber-300">.vbo</code>,{' '}
-                  <code className="font-mono text-amber-300">.xrz</code>,{' '}
-                  <code className="font-mono text-amber-300">.msl</code>). Supports Porsche Track Precision, TrackAddict,
-                  Harry&apos;s LapTimer, Track Attack, RaceBox, RaceChrono, VBOX, AiM &amp; MoTeC (with OBD/CAN RPM or
-                  10+ Hz GPS-Only WHP).
-                </p>
-
-                <div className="mt-7">
-                  <button
-                    id="initial-upload-btn"
-                    type="button"
-                    onClick={() => emptyStateFileInputRef.current?.click()}
-                    className="inline-flex items-center gap-2.5 px-7 py-3.5 rounded-lg text-base font-bold bg-amber-500 hover:bg-amber-400 text-[#0A0D12] border border-amber-300 shadow-[0_0_22px_rgba(245,158,11,0.25)] cursor-pointer transition-all"
-                  >
-                    <Upload className="w-5 h-5" />
-                    Select Telemetry File
-                  </button>
-                </div>
-
-                {presets.length > 0 && (
-                  <div className="mt-7 pt-4 border-t border-[#1A2434] w-full max-w-sm flex items-center justify-center gap-2 text-sm text-[#64748B]">
-                    <FileSpreadsheet className="w-4 h-4 text-[#64748B] shrink-0" />
-                    <select
-                      id="initial-sample-selector"
-                      aria-label="Or load a sample telemetry session"
-                      value=""
-                      onChange={(e) => {
-                        if (e.target.value) handleSelectPreset(e.target.value);
-                      }}
-                      className="bg-transparent text-sm text-[#94A3B8] hover:text-[#E2E8F0] focus:outline-none cursor-pointer max-w-[270px] truncate"
-                    >
-                      <option value="" className="bg-[#0C1017] text-[#94A3B8]">
-                        Or load a sample session&hellip;
-                      </option>
-                      {presets
-                        .filter((p) => teamTorqueMode || !p.id.startsWith('tamper_'))
-                        .map((p) => (
-                          <option key={p.id} value={p.id} className="bg-[#0C1017] text-[#E2E8F0]">
-                            {p.label}
-                          </option>
-                        ))}
-                    </select>
+              /* Minimal Initial / Post-Reset Upload Card + Quiet "My Cars" Garage Bar */
+              <>
+                <section
+                  id="empty-upload-screen"
+                  aria-label="Upload Telemetry to Measure Wheel HP & Torque"
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    setIsEmptyDragging(true);
+                  }}
+                  onDragLeave={() => setIsEmptyDragging(false)}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    setIsEmptyDragging(false);
+                    const dropped = e.dataTransfer.files ? Array.from(e.dataTransfer.files) : [];
+                    if (dropped.length > 1) {
+                      void handleStageBatchFiles(dropped);
+                    } else if (dropped.length === 1) {
+                      void handleStageFile(dropped[0]);
+                    }
+                  }}
+                  className={`impound-panel p-8 sm:p-12 max-w-2xl w-full flex flex-col items-center text-center transition-colors ${
+                    isEmptyDragging ? 'border-amber-400 bg-amber-500/5' : ''
+                  }`}
+                >
+                  <div className="mb-5">
+                    <TrackDynoLogo
+                      size={52}
+                      stacked
+                      subtitle="Telemetry Chassis Dynamometer"
+                      onIconClick={handleEmptyIconTap}
+                    />
                   </div>
-                )}
-              </section>
+
+                  <h1 className="text-2xl sm:text-3xl font-bold text-[#F8FAFC] tracking-tight">
+                    Upload Telemetry to Measure Wheel HP &amp; Torque
+                  </h1>
+                  <p className="text-sm sm:text-base text-[#94A3B8] mt-3 max-w-lg leading-relaxed">
+                    Drop one or more session logs here or choose files from your computer (
+                    <code className="font-mono text-amber-300">.zip</code>,{' '}
+                    <code className="font-mono text-amber-300">.xrk</code>,{' '}
+                    <code className="font-mono text-amber-300">.csv</code>,{' '}
+                    <code className="font-mono text-amber-300">.vbo</code>,{' '}
+                    <code className="font-mono text-amber-300">.xrz</code>,{' '}
+                    <code className="font-mono text-amber-300">.msl</code>). Supports Porsche Track Precision, TrackAddict,
+                    Harry&apos;s LapTimer, Track Attack, RaceBox, RaceChrono, VBOX, AiM &amp; MoTeC (with OBD/CAN RPM or
+                    10+ Hz GPS-Only WHP).
+                  </p>
+
+                  <div className="mt-7">
+                    <button
+                      id="initial-upload-btn"
+                      type="button"
+                      onClick={() => emptyStateFileInputRef.current?.click()}
+                      className="inline-flex items-center gap-2.5 px-7 py-3.5 rounded-lg text-base font-bold bg-amber-500 hover:bg-amber-400 text-[#0A0D12] border border-amber-300 shadow-[0_0_22px_rgba(245,158,11,0.25)] cursor-pointer transition-all"
+                    >
+                      <Upload className="w-5 h-5" />
+                      Select Telemetry File(s)
+                    </button>
+                  </div>
+
+                  {presets.length > 0 && (
+                    <div className="mt-7 pt-4 border-t border-[#1A2434] w-full max-w-sm flex items-center justify-center gap-2 text-sm text-[#64748B]">
+                      <FileSpreadsheet className="w-4 h-4 text-[#64748B] shrink-0" />
+                      <select
+                        id="initial-sample-selector"
+                        aria-label="Or load a sample telemetry session"
+                        value=""
+                        onChange={(e) => {
+                          if (e.target.value) handleSelectPreset(e.target.value);
+                        }}
+                        className="bg-transparent text-sm text-[#94A3B8] hover:text-[#E2E8F0] focus:outline-none cursor-pointer max-w-[270px] truncate"
+                      >
+                        <option value="" className="bg-[#0C1017] text-[#94A3B8]">
+                          Or load a sample session&hellip;
+                        </option>
+                        {presets
+                          .filter((p) => teamTorqueMode || !p.id.startsWith('tamper_'))
+                          .map((p) => (
+                            <option key={p.id} value={p.id} className="bg-[#0C1017] text-[#E2E8F0]">
+                              {p.label}
+                            </option>
+                          ))}
+                      </select>
+                    </div>
+                  )}
+                </section>
+
+                <MyCarsBar
+                  cars={garageCars}
+                  sessions={garageSessions}
+                  onOpenCar={handleOpenSavedCar}
+                  onDeleteCar={handleDeleteSavedCar}
+                />
+              </>
             )}
           </div>
         )}
 
-        {showCertificateModal && analysis && (
+        {showCertificateModal && displayedAnalysis && (
           <ComplianceCertificateModal
-            data={analysis}
+            data={displayedAnalysis}
             teamTorqueMode={teamTorqueMode}
             acceptedWhpLimit={acceptedWhpLimit}
             correctionMode={correctionMode}

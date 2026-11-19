@@ -1191,6 +1191,12 @@ function parseFlexibleDateString(raw: string, preferDayFirst = false): string | 
     return `${ymd[1]}-${ymd[2].padStart(2, '0')}-${ymd[3].padStart(2, '0')}`;
   }
 
+  // 1b. Compact YYYYMMDD (e.g. "File created on 20240526-155524" or "20240309")
+  const ymdCompact = s.match(/\b(20\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])(?:[-_T\s]\d{4,6})?\b/);
+  if (ymdCompact) {
+    return `${ymdCompact[1]}-${ymdCompact[2]}-${ymdCompact[3]}`;
+  }
+
   // 2. Named month e.g. "Sunday, November 8, 2026" or "Nov 8, 2026"
   const mdyText = s.match(/\b([A-Za-z]{3,9})\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(20\d{2})\b/);
   if (mdyText) {
@@ -1259,6 +1265,14 @@ function parseFilenameDateHint(rawName: string): string | null {
     return `${ymd[1]}-${ymd[2]}-${ymd[3]}`;
   }
 
+  // 1b. Compact YYYYMMDD or YYYYMMDD-HHMMSS in filename (e.g. "Log-20240309-221409 Laguna Seca.vbo")
+  const ymdCompact = cleaned.match(
+    /(?:^|[^\d])(20\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])(?:[-_T](\d{2})(\d{2})(\d{2})?)?(?:[^\d]|$)/
+  );
+  if (ymdCompact) {
+    return `${ymdCompact[1]}-${ymdCompact[2]}-${ymdCompact[3]}`;
+  }
+
   // 2. Explicit US M_D_YYYY or M_D_YY in filename (e.g. "Spec E46_Sonoma Race_11_8_26_Val.csv")
   const mdy = cleaned.match(
     /(?:^|[^\d])(0?[1-9]|1[0-2])[-_](0?[1-9]|[12]\d|3[01])[-_](20\d{2}|2[0-9])(?:[^\d]|$)/
@@ -1311,6 +1325,7 @@ function extractGeoAndTimestampFromText(
   let isoTimeParts: { hh: number; mm: number; ss: number } | null = null;
   let headerWallTime: { hh: number; mm: number; ss: number; explicitUtc: boolean } | null = null;
   let isoHasDotNetExportTicks = false;
+  let dateCameFromFileCreatedHeader = false;
   let venueHint: string | null = null;
   let prevNonEmptyLower = '';
 
@@ -1340,10 +1355,12 @@ function extractGeoAndTimestampFromText(
 
       // Match VBOX header "File created on DD/MM/YYYY @ HH:MM" or standalone YYYY-MM-DD / MM/DD/YYYY
       if (!isoDatePart) {
-        const isVboCreated = lowerName.endsWith('.vbo') || l.toLowerCase().includes('file created');
+        const isFileCreatedLine = l.toLowerCase().includes('file created');
+        const isVboCreated = lowerName.endsWith('.vbo') || isFileCreatedLine;
         const parsedHeaderDate = parseFlexibleDateString(l, isVboCreated);
         if (parsedHeaderDate) {
           isoDatePart = parsedHeaderDate;
+          dateCameFromFileCreatedHeader = isFileCreatedLine;
           const atTime = l.match(/@\s*(\d{1,2}:\d{2}(?::\d{2})?\s*(?:AM|PM|UTC|Z)?)/i);
           if (atTime && !headerWallTime) {
             headerWallTime = parseFlexibleWallTimeString(atTime[1]);
@@ -1684,10 +1701,13 @@ function extractGeoAndTimestampFromText(
     }
   }
 
-  if (!isoDatePart) {
-    isoDatePart =
-      parseFilenameDateHint(outerFilename || filename) ?? parseFilenameDateHint(filename);
-    dateIsExplicitUtc = false;
+  const fnDateHint =
+    parseFilenameDateHint(outerFilename || filename) ?? parseFilenameDateHint(filename);
+  if (!isoDatePart || (dateCameFromFileCreatedHeader && fnDateHint && fnDateHint !== isoDatePart)) {
+    if (fnDateHint) {
+      isoDatePart = fnDateHint;
+      dateIsExplicitUtc = false;
+    }
   }
 
   const pad2 = (n: number) => String(Math.max(0, Math.floor(n))).padStart(2, '0');

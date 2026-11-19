@@ -15,6 +15,7 @@ import {
   resolveCorrectionFactor,
 } from '../exportDynoCsv';
 import { computeTeamTorqueSummary, hpToTorqueLbFt } from '../torquePhysics';
+import { formatPullDurationPlain } from '../localGarageStore';
 import type {
   AnalysisResponse,
   CircuitWeatherRecognition,
@@ -223,7 +224,7 @@ export const HeroComplianceBanner: React.FC<HeroComplianceBannerProps> = ({
                 <strong className="text-[#E2E8F0]">
                   {(c.scale_weight_lbs / Math.max(dispPeakWhp, 1)).toFixed(2)} lbs/WHP
                 </strong>{' '}
-                &bull; &plusmn;{peakWhpCiHalf.toFixed(1)} HP (95% CI)
+                &bull; &plusmn;{peakWhpCiHalf.toFixed(1)} HP margin
               </div>
             </div>
 
@@ -275,7 +276,7 @@ export const HeroComplianceBanner: React.FC<HeroComplianceBannerProps> = ({
                     <strong className="text-[#E2E8F0]">
                       {(c.scale_weight_lbs / Math.max(tqSummary.peakWtqLbFt, 1)).toFixed(2)} lbs/lb-ft
                     </strong>{' '}
-                    &bull; &plusmn;{tqSummary.peakWtqCiHalf.toFixed(1)} lb-ft (95% CI)
+                    &bull; &plusmn;{tqSummary.peakWtqCiHalf.toFixed(1)} lb-ft margin
                     {tqSummary.isHighRpmTrackBandOnly && (
                       <div
                         className="mt-1.5 text-[11px] font-sans text-sky-300/85 leading-snug"
@@ -316,30 +317,32 @@ export const HeroComplianceBanner: React.FC<HeroComplianceBannerProps> = ({
               </div>
               <div className="mt-3 pt-2.5 border-t border-[#1A2434] text-xs sm:text-sm font-mono text-[#94A3B8]">
                 {spanLowRpm.toLocaleString()}&ndash;{spanHighRpm.toLocaleString()}{' '}
-                {isGpsOnly ? 'mph' : 'RPM'} &bull; {data.flying_laps_count} Flying Laps
+                {isGpsOnly ? 'mph' : 'RPM'} &bull; {data.flying_laps_count} Full Laps
               </div>
             </div>
 
-            {/* Card 4: Log Integrity & Run Conditions */}
+            {/* Card 4: Conditions & Data Check */}
             <div className="impound-panel p-5 flex flex-col justify-between">
               <div className="flex items-center justify-between gap-2 flex-wrap">
                 <span className="text-xs sm:text-sm font-semibold uppercase tracking-wide text-[#CBD5E1]">
-                  Log Integrity &amp; Conditions
+                  Conditions &amp; Data Check
                 </span>
                 {failedGates.length > 0 ? (
-                  <span className="inline-flex items-center gap-1 text-xs font-mono font-bold px-2.5 py-0.5 rounded-full bg-red-500/20 text-red-300 border border-red-500/45">
+                  <span className="inline-flex items-center gap-1 text-xs font-mono font-bold px-2.5 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/45">
                     <ShieldAlert className="w-3.5 h-3.5" />
-                    TAMPER FLAG ({failedGates.length})
+                    {teamTorqueMode
+                      ? `TAMPER FLAG (${failedGates.length})`
+                      : `DATA WARNING (${failedGates.length})`}
                   </span>
                 ) : warnGates.length > 0 ? (
                   <span className="inline-flex items-center gap-1 text-xs font-mono font-bold px-2.5 py-0.5 rounded-full bg-amber-500/15 text-amber-300 border border-amber-500/35">
                     <AlertTriangle className="w-3.5 h-3.5" />
-                    WARN ({passedGatesCount}/{totalGatesCount})
+                    CHECK ({passedGatesCount}/{totalGatesCount})
                   </span>
                 ) : (
                   <span className="inline-flex items-center gap-1 text-xs font-mono font-bold px-2.5 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/35">
                     <ShieldCheck className="w-3.5 h-3.5" />
-                    LOG VERIFIED ({passedGatesCount}/{totalGatesCount})
+                    DATA CLEAN ({passedGatesCount}/{totalGatesCount})
                   </span>
                 )}
               </div>
@@ -357,8 +360,12 @@ export const HeroComplianceBanner: React.FC<HeroComplianceBannerProps> = ({
                 )}
               </div>
               <div className="mt-3 pt-2.5 border-t border-[#1A2434] flex items-center justify-between gap-2 text-xs sm:text-sm text-[#94A3B8]">
-                <span className="font-mono truncate">
-                  {c.scale_weight_lbs.toLocaleString()} lbs &bull; {data.wot_samples.toLocaleString()} WOT pts
+                <span
+                  className="font-mono truncate"
+                  title={`${data.wot_samples.toLocaleString()} clean full-throttle straightaway data points`}
+                >
+                  {c.scale_weight_lbs.toLocaleString()} lbs &bull;{' '}
+                  {formatPullDurationPlain(data.wot_samples, data.sample_rate_hz)}
                 </span>
                 <button
                   type="button"
