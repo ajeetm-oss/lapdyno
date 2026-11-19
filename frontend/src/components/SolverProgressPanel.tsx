@@ -35,8 +35,13 @@ export function buildStageCompletedSummary(
       return `${res.flying_laps_count} flying laps • ${res.track_name} • ${elevFt} ft elevation change mapped`;
     }
     case 'gears':
-      return `${res.gear_clusters.length} transmission gears identified • ${res.wot_samples.toLocaleString()} full-throttle data points`;
+      return res.gps_only_mode
+        ? `GPS-Only WHP Mode (no OBD RPM) • ${res.wot_samples.toLocaleString()} straightaway upper-envelope points`
+        : `${res.gear_clusters.length} transmission gears identified • ${res.wot_samples.toLocaleString()} full-throttle data points`;
     case 'ols': {
+      if (res.gps_only_mode) {
+        return `Peak ${res.compliance.peak_whp.toFixed(1)} WHP @ ${res.compliance.peak_rpm} mph • Cd·A locked to ${res.fitted_cda_m2.toFixed(3)} m²`;
+      }
       const tq = computeTeamTorqueSummary(res, 255, 1.0);
       return `Peak ${res.compliance.peak_whp.toFixed(1)} WHP @ ${res.compliance.peak_rpm.toLocaleString()} RPM • Peak ${tq.peakWtqLbFt.toFixed(1)} lb-ft @ ${tq.peakWtqRpm.toLocaleString()} RPM`;
     }

@@ -143,7 +143,13 @@ export const SessionDateControl: React.FC<SessionDateControlProps> = ({
     return d;
   });
 
-  const padCls = compact ? 'px-2.5 py-1.5 text-xs' : 'px-2.5 py-2 text-sm';
+  const padCls = fullWidth
+    ? compact
+      ? 'px-1.5 py-1.5 text-xs'
+      : 'px-1.5 py-2 text-sm'
+    : compact
+      ? 'px-2.5 py-1.5 text-xs'
+      : 'px-2.5 py-2 text-sm';
 
   if (fullWidth) {
     return (
@@ -171,9 +177,9 @@ export const SessionDateControl: React.FC<SessionDateControlProps> = ({
               setMonthDraft(nextM);
               maybeAutoCommit(nextM, nextD, yearDraft);
             }}
-            className={`col-span-5 impound-input ${padCls} font-mono w-full px-1.5`}
+            className={`col-span-4 impound-input ${padCls} font-mono w-full min-w-0`}
           >
-            <option value="">Month</option>
+            <option value="">Mon</option>
             {MONTHS.map((m) => (
               <option key={m.value} value={m.value}>
                 {m.label.slice(0, 3)}
@@ -196,7 +202,7 @@ export const SessionDateControl: React.FC<SessionDateControlProps> = ({
               setDayDraft(nextD);
               maybeAutoCommit(monthDraft, nextD, yearDraft);
             }}
-            className={`col-span-3 impound-input ${padCls} font-mono w-full px-1.5`}
+            className={`col-span-4 impound-input ${padCls} font-mono w-full min-w-0`}
           >
             <option value="">Day</option>
             {dayOptions.map((d) => (

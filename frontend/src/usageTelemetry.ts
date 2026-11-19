@@ -26,7 +26,7 @@ export interface UsabilityTelemetryEvent {
   ms: number;
 }
 
-const APP_VERSION = '2026.11.15';
+const APP_VERSION = '2026.11.18';
 const VISITOR_STORAGE_KEY = 'trackdyno_anon_visitor_v1';
 const LOCAL_HEATMAP_STORAGE_KEY = 'trackdyno_local_heatmap_events_v1';
 const MAX_BATCH_EVENTS = 50;
@@ -403,6 +403,14 @@ class UsabilityLogger {
         }, FLUSH_INTERVAL_MS);
       }
     }
+  }
+
+  public getIdentity(): { sessionId: string; visitorId: string; appVersion: string } {
+    return {
+      sessionId: this.sessionId,
+      visitorId: this.visitorId,
+      appVersion: APP_VERSION,
+    };
   }
 }
 

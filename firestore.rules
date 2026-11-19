@@ -4,19 +4,29 @@ rules_version = '2';
 // Assumed Data Model
 // ===============================================================
 //
-// This security rules file enforces a strict write-only (create-only)
-// telemetry dropbox for unauthenticated TrackDyno web testers, with
-// read-only (get, list) access restricted exclusively to the dedicated
-// weekly digest reporter Firebase Auth account (uid: p4yEmY2JOLgvoNsXS2DFkOTgZyK2)
-// and administrative Google Cloud IAM / Admin SDK credentials.
-// Client-side updates and deletes are unconditionally denied.
+// This security rules file enforces strict write-only (create-only)
+// dropboxes for unauthenticated TrackDyno web testers across two collections:
+//   1. /usability_batches/{batchId} — UI interaction & funnel telemetry batches
+//   2. /vehicle_photo_submissions/{submissionId} — Spark-Free-Tier vehicle photo
+//      archive for Vision AI / unlisted-car calibration review
 //
-// Note on CEL Function-Call Quota:
-// Cloud Firestore Security Rules enforce a hard maximum of 20 user-defined
-// function invocations per rule evaluation. All primitive type/bound checks
-// are intentionally inlined inside the validators below so `allow create`
-// executes at most 4 function calls total regardless of batch size (1..60)
-// or screens_seen count (1..10).
+// Read access (get, list) on both collections is restricted exclusively to the
+// dedicated digest reporter Firebase Auth account (uid: p4yEmY2JOLgvoNsXS2DFkOTgZyK2)
+// and administrative Google Cloud IAM / Admin SDK credentials.
+// Client-side updates are unconditionally denied on all collections.
+// Deletes are unconditionally denied on /usability_batches, and restricted
+// exclusively to the dedicated reporter UID on /vehicle_photo_submissions so
+// exported photo documents can be pruned to stay well within the 1 GiB Spark
+// Free Tier storage limit.
+//
+// Note on CEL Function-Call & Expression Quotas:
+// Cloud Firestore Security Rules enforce hard limits of 20 user-defined
+// function invocations and 1,000 evaluated AST expressions per request.
+// All primitive checks are inlined inside the validators below (<= 4 calls on
+// /usability_batches and <= 6 calls on /vehicle_photo_submissions), and string
+// type+length bounds in /vehicle_photo_submissions use single-dereference
+// `(?s)^.{min,max}$` checks so worst-case 4-photo + 10-aero-feature submissions
+// stay comfortably below the 1,000-expression evaluation cap.
 //
 // Collection: usability_batches
 // Document ID: {batchId} (12..64 chars, alphanumeric/underscore/hyphen, e.g. b_<ms>_<hex>)
@@ -43,13 +53,43 @@ rules_version = '2';
 //         - meta: string (0..300 chars) - Bounded non-PII event metadata
 //         - ms:   int    (0..4102444800000) - Event epoch ms or dwell duration ms
 //
+// Collection: vehicle_photo_submissions
+// Document ID: {submissionId} (12..64 chars, alphanumeric/underscore/hyphen, e.g. vps_<ms>_<hex>)
+// Fields (ALL 18 required, no extraneous fields permitted, immutable once created):
+//   - session_id:            string    (required, 8..64 chars, immutable) - Per-tab session identifier
+//   - visitor_id:            string    (required, 8..64 chars, immutable) - Anonymous localStorage visitor ID
+//   - app_version:           string    (required, 1..32 chars, immutable) - Frontend release version tag
+//   - host:                  string    (required, 1..120 chars, immutable) - Window location hostname
+//   - created_at_ms:         int       (required, 1700000000000..4102444800000, immutable) - Client epoch ms
+//   - created_at:            timestamp (required, == request.time via serverTimestamp(), immutable)
+//   - is_unlisted_car:       bool      (required, immutable) - Whether user flagged car as unlisted
+//   - catalog_chassis_id:    string    (required, 1..64 chars, immutable) - Selected/active catalog chassis ID
+//   - identification_source: string    (required, enum: 'vision_ai' | 'user_manual' | 'catalog_selected', immutable)
+//   - detected_make_model:   string    (required, 0..120 chars, immutable) - Vision AI detected make/model string
+//   - resolved_make_model:   string    (required, 1..120 chars, immutable) - Final resolved make/model label
+//   - vehicle_category:      string    (required, enum: 'mid_engine_compact' | 'sports_coupe' | 'sedan_hatch' | 'open_top_roadster' | 'prototype_open_wheel' | 'catalog_preset', immutable)
+//   - confidence_pct:        int       (required, 0..100, immutable) - Vision AI identification confidence %
+//   - scale_weight_lbs:      number    (required, 0..10000, immutable) - Configured vehicle scale weight in lbs
+//   - overwritten_cda_m2:    number    (required, 0.2..3.0, immutable) - Effective CdA drag area in m^2
+//   - aero_feature_ids:      list      (required, 0..10 items, each string 1..40 chars, immutable)
+//   - photo_count:           int       (required, 1..4, must equal photos.size(), immutable)
+//   - photos:                list      (required, 1..4 maps, ALL elements validated, immutable):
+//       Each photo map requires exact keys ['idx', 'name', 'viewpoint', 'mime', 'w', 'h', 'data_url']:
+//         - idx:       int    (1..4)        - 1-based photo slot index
+//         - name:      string (1..120 chars) - Sanitized original filename
+//         - viewpoint: string (1..32 chars)  - Classified camera viewpoint label
+//         - mime:      string (enum: 'image/webp' | 'image/jpeg') - Compressed archive MIME type
+//         - w:         int    (32..1024)    - Resized archive image width in px
+//         - h:         int    (32..1024)    - Resized archive image height in px
+//         - data_url:  string (64..180000 chars, ^data:image/(webp|jpeg);base64,[A-Za-z0-9+/=]+$)
+//
 // ===============================================================
 
 service cloud.firestore {
   match /databases/{database}/documents {
 
     // ===============================================================
-    // Helper & Domain Validator Functions (Inlined for <= 4 calls/eval)
+    // Helper & Domain Validator Functions (Inlined for <= 6 calls/eval)
     // ===============================================================
 
     function isAuthorizedReporter() {
@@ -130,6 +170,103 @@ service cloud.firestore {
         (data.events.size() == 1 || isValidTelemetryEvent(data.events[data.events.size() - 1]));
     }
 
+    // Deep inspection of all 0..10 elements in aero_feature_ids with zero nested calls.
+    // Uses single-dereference `(?s)^.{1,40}$` (equivalent to `is string && size >= 1 && size <= 40`)
+    // to stay well within Firestore's 1,000-expression evaluation quota across 10 items + 4 photos.
+    function isValidAeroFeatureList(features) {
+      return features is list &&
+        features.size() <= 10 &&
+        (features.size() <= 0 || features[0].matches('(?s)^.{1,40}$')) &&
+        (features.size() <= 1 || features[1].matches('(?s)^.{1,40}$')) &&
+        (features.size() <= 2 || features[2].matches('(?s)^.{1,40}$')) &&
+        (features.size() <= 3 || features[3].matches('(?s)^.{1,40}$')) &&
+        (features.size() <= 4 || features[4].matches('(?s)^.{1,40}$')) &&
+        (features.size() <= 5 || features[5].matches('(?s)^.{1,40}$')) &&
+        (features.size() <= 6 || features[6].matches('(?s)^.{1,40}$')) &&
+        (features.size() <= 7 || features[7].matches('(?s)^.{1,40}$')) &&
+        (features.size() <= 8 || features[8].matches('(?s)^.{1,40}$')) &&
+        (features.size() <= 9 || features[9].matches('(?s)^.{1,40}$'));
+    }
+
+    // Strict schema & bound check for archived vehicle photo map with zero nested calls
+    function isValidArchivedPhoto(ev) {
+      let photoFields = ['idx', 'name', 'viewpoint', 'mime', 'w', 'h', 'data_url'];
+      return ev is map &&
+        ev.keys().hasAll(photoFields) &&
+        ev.keys().hasOnly(photoFields) &&
+        ev.idx is int && ev.idx >= 1 && ev.idx <= 4 &&
+        ev.name.matches('(?s)^.{1,120}$') &&
+        ev.viewpoint.matches('(?s)^.{1,32}$') &&
+        ev.mime is string && ev.mime in ['image/webp', 'image/jpeg'] &&
+        ev.w is int && ev.w >= 32 && ev.w <= 1024 &&
+        ev.h is int && ev.h >= 32 && ev.h <= 1024 &&
+        ev.data_url is string && ev.data_url.size() >= 64 && ev.data_url.size() <= 180000 &&
+        (ev.data_url.matches('^data:image/(webp|jpeg);base64,[A-Za-z0-9+/=]+$'));
+    }
+
+    // Domain validator: executes 3..6 total function calls (for 1..4 photos),
+    // well below Cloud Firestore's 20-call and 1,000-expression hard limits
+    function isValidVehiclePhotoSubmission(data, submissionId) {
+      let allowedFields = [
+        'session_id',
+        'visitor_id',
+        'app_version',
+        'host',
+        'created_at_ms',
+        'created_at',
+        'is_unlisted_car',
+        'catalog_chassis_id',
+        'identification_source',
+        'detected_make_model',
+        'resolved_make_model',
+        'vehicle_category',
+        'confidence_pct',
+        'scale_weight_lbs',
+        'overwritten_cda_m2',
+        'aero_feature_ids',
+        'photo_count',
+        'photos'
+      ];
+      let validCategories = [
+        'mid_engine_compact',
+        'sports_coupe',
+        'sedan_hatch',
+        'open_top_roadster',
+        'prototype_open_wheel',
+        'catalog_preset'
+      ];
+      return submissionId is string &&
+        submissionId.size() >= 12 &&
+        submissionId.size() <= 64 &&
+        submissionId.matches('^[A-Za-z0-9_-]+$') &&
+        data is map &&
+        data.keys().hasAll(allowedFields) &&
+        data.keys().hasOnly(allowedFields) &&
+        data.session_id.matches('(?s)^.{8,64}$') &&
+        data.visitor_id.matches('(?s)^.{8,64}$') &&
+        data.app_version.matches('(?s)^.{1,32}$') &&
+        data.host.matches('(?s)^.{1,120}$') &&
+        data.created_at_ms is int && data.created_at_ms >= 1700000000000 && data.created_at_ms <= 4102444800000 &&
+        data.created_at is timestamp && data.created_at == request.time &&
+        data.is_unlisted_car is bool &&
+        data.catalog_chassis_id.matches('(?s)^.{1,64}$') &&
+        data.identification_source is string && data.identification_source in ['vision_ai', 'user_manual', 'catalog_selected'] &&
+        data.detected_make_model is string && data.detected_make_model.size() <= 120 &&
+        data.resolved_make_model.matches('(?s)^.{1,120}$') &&
+        data.vehicle_category is string && data.vehicle_category in validCategories &&
+        data.confidence_pct is int && data.confidence_pct >= 0 && data.confidence_pct <= 100 &&
+        data.scale_weight_lbs is number && data.scale_weight_lbs >= 0 && data.scale_weight_lbs <= 10000 &&
+        data.overwritten_cda_m2 is number && data.overwritten_cda_m2 >= 0.2 && data.overwritten_cda_m2 <= 3.0 &&
+        isValidAeroFeatureList(data.aero_feature_ids) &&
+        data.photo_count is int && data.photo_count >= 1 && data.photo_count <= 4 &&
+        data.photos is list &&
+        data.photo_count == data.photos.size() &&
+        isValidArchivedPhoto(data.photos[0]) &&
+        (data.photos.size() <= 1 || isValidArchivedPhoto(data.photos[1])) &&
+        (data.photos.size() <= 2 || isValidArchivedPhoto(data.photos[2])) &&
+        (data.photos.size() <= 3 || isValidArchivedPhoto(data.photos[3]));
+    }
+
     // ===============================================================
     // Collection Rules
     // ===============================================================
@@ -144,6 +281,21 @@ service cloud.firestore {
 
       // Allow unauthenticated write-once batch creation only when strictly valid
       allow create: if isValidUsabilityBatch(request.resource.data, batchId);
+    }
+
+    match /vehicle_photo_submissions/{submissionId} {
+      // Allow read (get & list) ONLY to the dedicated digest reporter UID
+      allow read: if isAuthorizedReporter();
+
+      // Allow delete ONLY to the dedicated reporter UID to prune exported docs
+      // and stay well within the 1 GiB Spark Free Tier storage limit
+      allow delete: if isAuthorizedReporter();
+
+      // Strictly immutable once created
+      allow update: if false;
+
+      // Allow unauthenticated write-once photo archive creation only when strictly valid
+      allow create: if isValidVehiclePhotoSubmission(request.resource.data, submissionId);
     }
 
     // Explicit default deny for all other collections and subcollections

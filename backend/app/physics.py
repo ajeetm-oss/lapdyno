@@ -27,7 +27,7 @@ from .models import (
     WotScatterSample,
 )
 from .parsers import ParsedSession
-from .reference_db import CHASSIS_DB, NASA_2026_CLASSES
+from .reference_db import CHASSIS_DB, NASA_2026_CLASSES, resolve_chassis_profile
 
 G_ACCEL = 9.80665
 LB_TO_KG = 0.45359237
@@ -262,7 +262,7 @@ def _detect_gear_clusters(
     clusters: List[DetectedGearCluster] = []
     gear_bands: Dict[int, Tuple[float, float]] = {}
 
-    if has_g3 and has_g4 and has_g5:
+    if has_g3 and has_g4 and has_g5 and (chassis is None or bool(chassis.declared_gear_ratios)):
         # Exact bands specified in PRD & user specification, while computing empirical medians from the log
         band_defs = [
             (1, 132.0, 162.0, 147.5),
@@ -308,21 +308,54 @@ def _detect_gear_clusters(
                 key=lambda x: x[1],
                 reverse=True,
             )
+            has_declared = bool(chassis is not None and chassis.declared_gear_ratios)
+            max_distinct = 4 if has_declared else 5
             distinct_scored: List[Tuple[float, int]] = []
             for r_cand, cnt_cand in scored_all:
                 if all(max(r_cand, r_sel) / max(min(r_cand, r_sel), 1e-6) >= 1.12 for r_sel, _ in distinct_scored):
                     distinct_scored.append((r_cand, cnt_cand))
-                if len(distinct_scored) == 4:
+                if len(distinct_scored) == max_distinct:
                     break
 
+            min_valid_cnt = max(20, int(0.008 * len(srv)))
+            if not has_declared and len(distinct_scored) == 5:
+                cand5_pairs = sorted(distinct_scored, key=lambda x: x[0], reverse=True)
+                cand5 = [x[0] for x in cand5_pairs]
+                steps_top4 = [cand5[i] / max(cand5[i + 1], 1e-6) for i in range(1, 4)]
+                if (
+                    cand5[0] > 68.0
+                    and cand5[-1] <= 33.5
+                    and min(x[1] for x in cand5_pairs[1:]) >= min_valid_cnt
+                    and all(1.12 <= st <= 1.45 for st in steps_top4)
+                ):
+                    chosen = cand5
+                    g_nums = [2, 3, 4, 5, 6]
+                else:
+                    distinct_scored = distinct_scored[:4]
+
             if len(distinct_scored) == 4:
-                cand4 = sorted([x[0] for x in distinct_scored], reverse=True)
+                cand4_pairs = sorted(distinct_scored, key=lambda x: x[0], reverse=True)
+                cand4 = [x[0] for x in cand4_pairs]
+                min_cnt4 = min(x[1] for x in cand4_pairs)
+                steps4 = [cand4[i] / max(cand4[i + 1], 1e-6) for i in range(3)]
+                is_close_ratio_4gears = (
+                    (not has_declared)
+                    and cand4[0] <= 74.0
+                    and cand4[-1] <= 33.5
+                    and min_cnt4 >= min_valid_cnt
+                    and all(1.12 <= st <= 1.45 for st in steps4)
+                )
                 if cand4[0] / cand4[-1] > 2.2:
                     chosen = cand4
                     g_nums = [2, 3, 4, 5]
+                elif is_close_ratio_4gears:
+                    chosen = cand4
+                    g_nums = [3, 4, 5, 6]
                 else:
                     chosen = sorted([x[0] for x in distinct_scored[:3]], reverse=True)
                     g_nums = [3, 4, 5]
+            elif len(distinct_scored) == 5:
+                pass
             elif len(distinct_scored) >= 3:
                 chosen = sorted([x[0] for x in distinct_scored[:3]], reverse=True)
                 g_nums = [3, 4, 5]
@@ -406,7 +439,7 @@ def _detect_gear_clusters(
         else:
             r_ref = refined[-1][1]
             for g, med_rc, cnt, lo, hi in refined:
-                if g in (3, 4, 5):
+                if g in (3, 4, 5, 6):
                     gear_bands[g] = (lo, hi)
                 clusters.append(DetectedGearCluster(
                     gear=g,
@@ -437,13 +470,19 @@ def solve_session_telemetry(
     cda_override_m2: Optional[float] = None,
     cda_bound_pct: Optional[float] = None,
     vision_override_label: Optional[str] = None,
+    custom_make_model: Optional[str] = None,
+    custom_vehicle_category: Optional[str] = None,
     lap_window_mode: LapWindowMode = "all",
     lap_range_start: Optional[int] = None,
     lap_range_end: Optional[int] = None,
 ) -> AnalysisResponse:
     t0 = time.perf_counter()
 
-    chassis = CHASSIS_DB.get(chassis_id, CHASSIS_DB["bmw_e36_e46_m3"])
+    chassis = resolve_chassis_profile(
+        chassis_id,
+        custom_make_model=custom_make_model,
+        custom_vehicle_category=custom_vehicle_category,
+    )
     class_rule = NASA_2026_CLASSES.get(target_class, NASA_2026_CLASSES["ST4"])
     sae_cf, std_cf, din_cf, rho_air = compute_all_correction_factors(ambient_temp_f, baro_inhg, humidity_pct)
     m_kg = scale_weight_lbs * LB_TO_KG
@@ -476,9 +515,57 @@ def solve_session_telemetry(
     # drifted ~0.5 WHP from the TS engine on logs whose period isn't a round number, e.g. 15 Hz with ms timestamps.)
     first_lap_t = session.laps[lap_numbers[0]]["time_s"].to_numpy()[:200] if lap_numbers else np.array([])
     first_lap_dts = np.diff(first_lap_t)
-    first_lap_dts = first_lap_dts[(first_lap_dts > 0.004) & (first_lap_dts < 1.0)]
+    first_lap_dts = first_lap_dts[(first_lap_dts > 0.004) & (first_lap_dts <= 2.5)]
     dt_nom = float(np.median(first_lap_dts)) if len(first_lap_dts) > 0 else 0.1
     sample_rate_hz = round(1.0 / dt_nom, 1)
+    if sample_rate_hz < 3.0:
+        raise ValueError(
+            f"GPS update rate is too low ({sample_rate_hz:.1f} Hz — bare phone internal GPS). "
+            "Accurate virtual dyno physics requires either a 5–25 Hz external GPS receiver (e.g., Porsche Track "
+            "Precision Wi-Fi, RaceBox Mini, Dual XGPS160, or Bad Elf) or pairing an OBD-II adapter with both "
+            "Engine RPM and OBD Vehicle Speed enabled."
+        )
+
+    obd_speed_fused = any(
+        m.canonical_name in ("Velocity", "velocity_kmh") and "GPS-Calibrated OBD" in m.source_column
+        for m in session.channel_mappings
+    )
+    lat_g_is_mapped = any(
+        m.canonical_name in ("Lateral Accel", "lat_g") and m.status == "mapped"
+        for m in session.channel_mappings
+    )
+
+    rpm_is_fallback = any(
+        m.canonical_name in ("Engine Speed", "rpm") and m.status == "fallback"
+        for m in session.channel_mappings
+    )
+    all_rpm_probe = (
+        np.concatenate([session.laps[ln]["rpm"].to_numpy() for ln in lap_numbers])
+        if lap_numbers
+        else np.array([], dtype=float)
+    )
+    fin_rpm_probe = all_rpm_probe[np.isfinite(all_rpm_probe)]
+    gps_only_mode = rpm_is_fallback or len(fin_rpm_probe) < 10 or float(np.max(fin_rpm_probe)) < 500.0
+    if gps_only_mode and sample_rate_hz < 8.0:
+        raise ValueError(
+            f"GPS-Only WHP Mode (no OBD-II/CAN Engine RPM) requires at least 8–10 Hz GPS telemetry "
+            f"(found {sample_rate_hz:.1f} Hz). Pair an OBD-II adapter to log Engine RPM, or use a 10–25 Hz "
+            'external GPS receiver. If your log uses custom headers, click "Car Photo & Columns" -> "Custom Column Mapper".'
+        )
+
+    min_req_sats = 10
+    if sample_rate_hz < 8.0 and lap_numbers:
+        all_sats_probe = np.concatenate([session.laps[ln]["satellites"].to_numpy() for ln in lap_numbers])
+        fin_sats = all_sats_probe[np.isfinite(all_sats_probe)]
+        if (
+            len(fin_sats) >= 50
+            and float(np.max(fin_sats)) <= 12.0
+            and float(np.median(fin_sats)) >= 8.0
+            and float(np.percentile(fin_sats, 90)) >= 9.0
+        ):
+            min_req_sats = 8
+
+    laps_work: Dict[int, pd.DataFrame] = {}
     raw_lap_metrics = []
     for ln in lap_numbers:
         d = session.laps[ln].copy()
@@ -487,7 +574,7 @@ def solve_session_telemetry(
         )
         d["lat_deg"] = lat
         d["lon_deg"] = lon
-        session.laps[ln] = d
+        laps_work[ln] = d
 
         t_arr = d["time_s"].to_numpy()
         dur = float(t_arr[-1] - t_arr[0] + dt_nom) if len(t_arr) > 1 else 0.0
@@ -501,7 +588,7 @@ def solve_session_telemetry(
 
         v_ms_raw = d["velocity_kmh"].to_numpy() / 3.6
         int_v_m = float(np.trapezoid(v_ms_raw, t_arr)) if len(t_arr) > 1 else 0.0
-        sats_ok = float(np.mean(d["satellites"].to_numpy() >= 10))
+        sats_ok = float(np.mean(d["satellites"].to_numpy() >= min_req_sats))
         raw_lap_metrics.append({
             "lap": ln,
             "dur": dur,
@@ -513,13 +600,15 @@ def solve_session_telemetry(
     weak_gps_fallback = False
     if len(raw_lap_metrics) >= 5:
         durs = np.array([m["dur"] for m in raw_lap_metrics])
-        dists = np.array([m["gps_m"] for m in raw_lap_metrics])
+        dist_key = "int_v_m" if obd_speed_fused else "gps_m"
+        dists = np.array([m[dist_key] for m in raw_lap_metrics])
         med_dur = float(np.median(durs))
         med_dist = float(np.median(dists))
+        dist_tol = 0.07 if obd_speed_fused else 0.06
 
         def _lap_shape_ok(m: Dict[str, Any]) -> bool:
             return (0.88 * med_dur <= m["dur"] <= 1.045 * med_dur) and (
-                0.94 * med_dist <= m["gps_m"] <= 1.06 * med_dist
+                (1.0 - dist_tol) * med_dist <= m[dist_key] <= (1.0 + dist_tol) * med_dist
             )
 
         session_flying_set = set()
@@ -559,7 +648,7 @@ def solve_session_telemetry(
     golden_lap_num = int(golden_meta["lap"])
 
     # 2. Build 5-meter 2D spatial track spline from Golden Lap (e.g., Lap 25 on Sonoma) via cKDTree
-    ref_df = session.laps[golden_lap_num]
+    ref_df = laps_work[golden_lap_num]
     lat0 = float(np.deg2rad(np.nanmean(ref_df["lat_deg"].to_numpy())))
     lon0 = float(np.nanmean(ref_df["lon_deg"].to_numpy()))
 
@@ -577,7 +666,17 @@ def solve_session_telemetry(
     else:
         track_s_basis = ref_s
 
-    track_length_m = float(track_s_basis[-1])
+    track_length_m = float(track_s_basis[-1]) if len(track_s_basis) > 0 else 0.0
+    if not np.isfinite(track_length_m) or track_length_m < 10.0:
+        mapper_note = (
+            ' If your log uses custom headers, click "Car Photo & Columns" -> "Custom Column Mapper".'
+            if gps_only_mode
+            else ""
+        )
+        raise ValueError(
+            "Telemetry file is too short to analyze: it covers less than 10 m of driving. "
+            f"Please upload an on-track session containing at least one full-throttle straightaway pull.{mapper_note}"
+        )
     s_grid = np.arange(0.0, track_length_m, 5.0)
     grid_x = np.interp(s_grid, track_s_basis, ref_x_raw)
     grid_y = np.interp(s_grid, track_s_basis, ref_y_raw)
@@ -586,7 +685,7 @@ def solve_session_telemetry(
     tree = cKDTree(np.column_stack([grid_x, grid_y]))
 
     # Project all session flying laps onto 5m track spline to compute consensus median altitude H(s)
-    fly_concat = pd.concat([session.laps[ln] for ln in sorted(session_flying_set)], ignore_index=True)
+    fly_concat = pd.concat([laps_work[ln] for ln in sorted(session_flying_set)], ignore_index=True)
     fx, fy = to_xy(fly_concat["lat_deg"].to_numpy(), fly_concat["lon_deg"].to_numpy())
     _, fly_gidx = tree.query(np.column_stack([fx, fy]), k=1)
     fly_concat["grid_idx"] = fly_gidx
@@ -601,30 +700,132 @@ def solve_session_telemetry(
     sin_theta_grid = np.gradient(h_smooth, 5.0)
     elevation_delta_m = float(np.max(h_smooth) - np.min(h_smooth))
 
-    # 3. Unsupervised Gear Clustering across full session
-    all_concat = pd.concat([session.laps[ln] for ln in lap_numbers], ignore_index=True)
-    gear_clusters, gear_bands = _detect_gear_clusters(all_concat, chassis)
-    gamma_map = {c.gear: c.inertia_gamma for c in gear_clusters}
-    gear_ratio_map = {c.gear: c.rpm_per_kmh for c in gear_clusters}
+    # 2b. Stepped Slow-OBD (2–6 Hz Bluetooth ELM327) Staircase & Latency Compensation
+    is_stepped_obd_rpm = False
+    if not gps_only_mode and sample_rate_hz >= 6.0:
+        n_moving_pairs = 0
+        n_held_rpm = 0
+        for ln in lap_numbers:
+            dl = laps_work[ln]
+            if len(dl) < 10:
+                continue
+            t_l = dl["time_s"].to_numpy()
+            v_l = dl["velocity_kmh"].to_numpy()
+            r_l = dl["rpm"].to_numpy()
+            dt_l = np.diff(t_l)
+            dv_l = np.abs(np.diff(v_l))
+            dr_l = np.abs(np.diff(r_l))
+            valid_p = (
+                (dt_l > 0.004)
+                & (dt_l < 0.35)
+                & (v_l[1:] > 50.0)
+                & np.isfinite(r_l[1:])
+                & np.isfinite(r_l[:-1])
+                & (dv_l > 1e-4)
+            )
+            cnt_p = int(np.sum(valid_p))
+            if cnt_p > 0:
+                n_moving_pairs += cnt_p
+                n_held_rpm += int(np.sum(valid_p & (dr_l < 1e-3)))
+        if n_moving_pairs >= 80 and (n_held_rpm / n_moving_pairs) >= 0.42:
+            is_stepped_obd_rpm = True
+            obd_win = max(3, _round_half_up(0.45 * sample_rate_hz))
+            if obd_win % 2 == 0:
+                obd_win += 1
+            max_shift = max(1, _round_half_up(0.50 * sample_rate_hz))
+            lap_dv_dr = []
+            for ln in lap_numbers:
+                dl = laps_work[ln]
+                if len(dl) < max_shift + 25:
+                    continue
+                v_sm = pd.Series(dl["velocity_kmh"].to_numpy()).rolling(obd_win, center=True, min_periods=1).mean().to_numpy()
+                r_sm = pd.Series(dl["rpm"].to_numpy()).rolling(obd_win, center=True, min_periods=1).mean().to_numpy()
+                lap_dv_dr.append((v_sm, np.gradient(v_sm, dt_nom), np.gradient(r_sm, dt_nom)))
+            best_k = 0
+            corr_0 = -1.0
+            best_corr = -1.0
+            for k_cand in range(0, max_shift + 1):
+                xs_c = []
+                ys_c = []
+                for v_sm, dv_s, dr_s in lap_dv_dr:
+                    lim = len(v_sm) - max_shift
+                    if lim <= 5:
+                        continue
+                    v_seg = v_sm[:lim]
+                    dv_seg = dv_s[:lim]
+                    dr_seg = dr_s[k_cand : k_cand + lim]
+                    m_seg = (v_seg > 45.0) & (np.abs(dr_seg) < 2200.0) & np.isfinite(dv_seg) & np.isfinite(dr_seg)
+                    if np.any(m_seg):
+                        xs_c.append(dv_seg[m_seg])
+                        ys_c.append(dr_seg[m_seg])
+                if xs_c:
+                    xa = np.concatenate(xs_c)
+                    ya = np.concatenate(ys_c)
+                    if len(xa) >= 40:
+                        xm = xa - float(np.mean(xa))
+                        ym = ya - float(np.mean(ya))
+                        denom = float(np.sqrt(np.sum(xm * xm) * np.sum(ym * ym)))
+                        c_val = float(np.sum(xm * ym) / denom) if denom > 1e-9 else 0.0
+                        if k_cand == 0:
+                            corr_0 = c_val
+                        if c_val > best_corr:
+                            best_corr = c_val
+                            best_k = k_cand
+            shift_k = best_k if (best_k > 0 and best_corr > corr_0 + 0.015) else 0
+            for ln in lap_numbers:
+                dl = laps_work[ln]
+                r_arr = dl["rpm"].to_numpy()
+                if shift_k > 0 and len(r_arr) > shift_k:
+                    r_arr = np.concatenate([r_arr[shift_k:], np.repeat(r_arr[-1], shift_k)])
+                    if not tps_is_fallback:
+                        t_arr_tps = dl["tps_pct"].to_numpy()
+                        dl["tps_pct"] = np.concatenate([t_arr_tps[shift_k:], np.repeat(t_arr_tps[-1], shift_k)])
+                dl["rpm"] = pd.Series(r_arr).rolling(obd_win, center=True, min_periods=1).mean().to_numpy()
+                laps_work[ln] = dl
+
+    # 3. Unsupervised Gear Clustering across full session (skipped in GPS-Only Mode)
+    if gps_only_mode:
+        gear_clusters: List[DetectedGearCluster] = []
+        gear_bands: Dict[int, Tuple[float, float]] = {}
+        gamma_map: Dict[int, float] = {}
+        gear_ratio_map: Dict[int, float] = {}
+    else:
+        all_concat = pd.concat([laps_work[ln] for ln in lap_numbers], ignore_index=True)
+        gear_clusters, gear_bands = _detect_gear_clusters(all_concat, chassis)
+        gamma_map = {c.gear: c.inertia_gamma for c in gear_clusters}
+        gear_ratio_map = {c.gear: c.rpm_per_kmh for c in gear_clusters}
 
     # Determine impound final fuel level for dynamic fuel-mass calculation
-    last_lap_fuel = session.laps[lap_numbers[-1]]["fuel_pct"].dropna()
+    last_lap_fuel = laps_work[lap_numbers[-1]]["fuel_pct"].dropna()
     impound_fuel_pct = float(last_lap_fuel.iloc[-1]) if len(last_lap_fuel) > 0 else np.nan
+
+    # Reference Aero Cd*A prior (also needed upfront for GPS-Only propulsive upper-envelope WOT isolation)
+    has_vision_override = cda_override_m2 is not None and cda_override_m2 > 0.20
+    effective_cda_m2 = float(cda_override_m2) if has_vision_override else chassis.cda_ref_m2
+    raw_bound_pct = (
+        float(cda_bound_pct)
+        if cda_bound_pct is not None
+        else (chassis.default_cda_bound_pct if chassis.default_cda_bound_pct is not None else 0.14)
+    )
+    bound_pct = max(0.0, min(0.50, raw_bound_pct))
+    k_aero_prior = (0.5 * rho_air * effective_cda_m2) / max(m_kg, 1.0)
 
     # Window sizes scaled to sample rate (0.5s velocity smoothing = 5 samples @ 10Hz; 0.8s WOT = 9 samples @ 10Hz, 21 @ 25Hz)
     # Rounded half-up like the TS engine's Math.round so 25 Hz / 5 Hz logs give identical windows in both engines.
-    v_win = max(3, _round_half_up(0.5 * sample_rate_hz))
+    v_win = 1 if sample_rate_hz < 5.0 else max(3, _round_half_up(0.5 * sample_rate_hz))
     if v_win % 2 == 0:
         v_win += 1
-    wot_win = max(5, _round_half_up(0.8 * sample_rate_hz))
+    wot_win = 3 if sample_rate_hz < 5.0 else max(5, _round_half_up(0.8 * sample_rate_hz))
     if wot_win % 2 == 0:
         wot_win += 1
     chord_half = max(2, _round_half_up(0.5 * sample_rate_hz))
 
     # 4. Per-Lap Signal Preprocessing & WOT Harvesting
+    has_declared_gears = bool(chassis.declared_gear_ratios)
     flying_dfs: List[pd.DataFrame] = []
     wot_rows: List[pd.DataFrame] = []
     all_session_wot_rows: List[pd.DataFrame] = []
+    aux_nonfly_wot_rows: List[pd.DataFrame] = []
     lap_summaries: List[LapSummary] = []
     station_wot_counts = np.zeros(len(s_grid), dtype=int)
     station_gear_sum: Dict[int, List[int]] = {i: [] for i in range(len(s_grid))}
@@ -632,9 +833,105 @@ def solve_session_telemetry(
     total_samples = 0
     # In-window samples that pass every full-throttle check except the >= 10 satellite rule (weak-GPS error copy).
     window_wot_rejected_for_sats_only = 0
+    shift_ref_win = max(9, _round_half_up(2.4 * sample_rate_hz))
+    if shift_ref_win % 2 == 0:
+        shift_ref_win += 1
+    shift_pad_win = max(3, _round_half_up(0.5 * sample_rate_hz))
+    if shift_pad_win % 2 == 0:
+        shift_pad_win += 1
+
+    # Pre-pass for GPS-Only Mode when TPS is absent: build multi-lap per-station propulsive upper envelope
+    station_env = np.zeros(len(s_grid), dtype=float)
+    p90_session_gps = 0.0
+    if gps_only_mode and tps_is_fallback:
+        station_p_buckets: List[List[float]] = [[] for _ in range(len(s_grid))]
+        all_cand_p_shorts: List[np.ndarray] = []
+        for idx_p, m_p in enumerate(raw_lap_metrics):
+            ln_p = m_p["lap"]
+            if ln_p not in session_flying_set:
+                continue
+            dp = laps_work[ln_p]
+            if len(dp) < 10:
+                continue
+            f_cp = dp["fuel_pct"].dropna()
+            l_fp = float(f_cp.median()) if len(f_cp) > 0 else None
+            if l_fp is not None and not np.isnan(impound_fuel_pct):
+                ex_fp = max(0.0, (l_fp - impound_fuel_pct) / 100.0 * chassis.fuel_tank_lbs)
+            else:
+                ex_fp = max(0, len(raw_lap_metrics) - 1 - idx_p) * 0.90
+            m_rat_p = (scale_weight_lbs + ex_fp) / max(scale_weight_lbs, 1.0) if (use_dynamic_fuel_mass and l_fp is not None and not np.isnan(impound_fuel_pct)) else 1.0
+            vp_ms = pd.Series(dp["velocity_kmh"].to_numpy() / 3.6).rolling(v_win, center=True, min_periods=1).mean().to_numpy()
+            dvp_dt = np.gradient(vp_ms, dt_nom)
+            lxp, lyp = to_xy(dp["lat_deg"].to_numpy(), dp["lon_deg"].to_numpy())
+            _, g_idx_p = tree.query(np.column_stack([lxp, lyp]), k=1)
+            sin_th_p = sin_theta_grid[g_idx_p]
+            np_pts = len(dp)
+            idx_p_arr = np.arange(np_pts)
+            ip_lo = np.maximum(0, idx_p_arr - chord_half)
+            ip_hi = np.minimum(np_pts - 1, idx_p_arr + chord_half)
+            dx_cp = lxp[ip_hi] - lxp[ip_lo]
+            dy_cp = lyp[ip_hi] - lyp[ip_lo]
+            dist_cp = np.hypot(dx_cp, dy_cp)
+            psi_p = np.arctan2(dx_cp, dy_cp)
+            hs_p = np.where(dist_cp > 0.4, np.sin(psi_p), 0.0)
+            hc_p = np.where(dist_cp > 0.4, np.cos(psi_p), 0.0)
+            if wind_ms > 0.0 and wind_rad is not None:
+                wh_p = np.where(dist_cp > 0.4, wind_ms * (hc_p * np.cos(wind_rad) + hs_p * np.sin(wind_rad)), 0.0)
+                vair_p = np.maximum(0.5, vp_ms + wh_p)
+            else:
+                vair_p = vp_ms
+            aq_p = vp_ms * (vair_p ** 2)
+            alat_p = dp["lat_g"].to_numpy()
+            st_p = dp["steer_deg"].to_numpy()
+            bad_st_p = (~np.isfinite(st_p)) | (np.abs(st_p) >= 720.0)
+            if steer_is_derived or np.any(bad_st_p):
+                om_p = np.gradient(np.unwrap(psi_p), dt_nom)
+                ay_gp = (vp_ms * om_p) / G_ACCEL
+                st_gp = 2100.0 * (om_p / np.maximum(vp_ms, 3.0)) + 27.5 * ay_gp
+                if steer_is_derived:
+                    str_ok_p = (np.abs(alat_p) <= 0.20) & (np.abs(ay_gp) <= 0.16) & (np.abs(st_gp) <= 11.0)
+                else:
+                    st_eff_p = np.where(bad_st_p, st_gp, st_p)
+                    str_ok_p = (np.abs(alat_p) <= 0.20) & (np.abs(st_eff_p) <= 11.0)
+            else:
+                str_ok_p = (np.abs(alat_p) <= 0.20) & (np.abs(st_p) <= 11.0)
+            if sample_rate_hz >= 15.0:
+                lat_rm_p = pd.Series(np.abs(alat_p)).rolling(wot_win, center=True, min_periods=1).max().to_numpy()
+                str_ok_p = str_ok_p & (lat_rm_p <= 0.32)
+            vkmh_p = vp_ms * 3.6
+            gam_p = np.where(vkmh_p < 95.0, 0.145, np.where(vkmh_p < 140.0, 0.112, np.where(vkmh_p < 185.0, 0.088, 0.072)))
+            crr_ep = crr_val + crr_v2_val * ((vp_ms / CRR_VREF_MS) ** 2)
+            anet_p = (1.0 + gam_p) * dvp_dt + G_ACCEL * sin_th_p + 0.08 * (alat_p ** 2) * G_ACCEL + crr_ep * G_ACCEL
+            p_inst_p = vp_ms * anet_p * m_rat_p + k_aero_prior * aq_p
+            p_short_p = pd.Series(p_inst_p).rolling(v_win, center=True, min_periods=1).mean().to_numpy()
+            p_bmax_p = pd.Series(p_short_p).rolling(shift_ref_win, center=True, min_periods=1).max().to_numpy()
+            no_val_p = (
+                pd.Series((p_short_p >= 0.78 * np.maximum(p_bmax_p, 1.0)) & (dvp_dt > 0.20) & (vp_ms >= 18.0))
+                .rolling(shift_pad_win, center=True)
+                .min()
+                .fillna(0.0)
+                .to_numpy()
+                == 1.0
+            )
+            cand_m = str_ok_p & no_val_p & (dp["satellites"].to_numpy() >= min_req_sats) & (dp["brake_bar"].to_numpy() < 0.4) & (p_short_p > 15.0)
+            if np.any(cand_m):
+                all_cand_p_shorts.append(p_short_p[cand_m])
+                for gi_v, ps_v in zip(g_idx_p[cand_m], p_short_p[cand_m]):
+                    station_p_buckets[int(gi_v)].append(float(ps_v))
+        if all_cand_p_shorts:
+            concat_ps = np.concatenate(all_cand_p_shorts)
+            if len(concat_ps) >= 15:
+                p90_session_gps = float(np.percentile(concat_ps, 90))
+        for st_i in range(len(s_grid)):
+            z_vals: List[float] = []
+            for nb in range(max(0, st_i - 2), min(len(s_grid), st_i + 3)):
+                z_vals.extend(station_p_buckets[nb])
+            if len(z_vals) >= 4:
+                station_env[st_i] = float(np.percentile(z_vals, 85))
+
     for idx_m, m in enumerate(raw_lap_metrics):
         ln = m["lap"]
-        d = session.laps[ln].copy().reset_index(drop=True)
+        d = laps_work[ln].copy().reset_index(drop=True)
         total_samples += len(d)
         is_session_fly = ln in session_flying_set
         is_in_window = ln in active_window_set
@@ -657,7 +954,7 @@ def solve_session_telemetry(
         dv_dt = np.gradient(v_ms, dt_nom)
 
         lx, ly = to_xy(d["lat_deg"].to_numpy(), d["lon_deg"].to_numpy())
-        _, g_idx = tree.query(np.column_stack([lx, ly]), k=1)
+        dist_to_grid, g_idx = tree.query(np.column_stack([lx, ly]), k=1)
         sin_th = sin_theta_grid[g_idx]
 
         # 1.0s chordal compass heading (0 rad = North, pi/2 = East), pointwise WGS84 speed check, & airspeed projection
@@ -688,27 +985,6 @@ def solve_session_telemetry(
             v_air_ms = v_ms
         aero_q = v_ms * (v_air_ms ** 2)
 
-        # Classify gear
-        rv = d["rpm"].to_numpy() / np.maximum(d["velocity_kmh"].to_numpy(), 1.0)
-        gears = np.zeros(len(d), dtype=int)
-        for g_num, (glo, ghi) in gear_bands.items():
-            gears[(rv >= glo) & (rv <= ghi)] = g_num
-
-        tps_brk_cond = (d["tps_pct"].to_numpy() >= 95.0) & (d["brake_bar"].to_numpy() < 0.4)
-        if tps_is_fallback:
-            tps_brk_cond = tps_brk_cond & (dv_dt > 0.15)
-        tps_brk_ok = (
-            pd.Series(tps_brk_cond)
-            .rolling(wot_win, center=True)
-            .min()
-            .fillna(0.0)
-            .to_numpy()
-            == 1.0
-        )
-        g_min = pd.Series(gears).rolling(wot_win, center=True).min().fillna(0).to_numpy()
-        g_max = pd.Series(gears).rolling(wot_win, center=True).max().fillna(-1).to_numpy()
-        gear_const = (g_min == g_max) & np.isin(g_min, [3, 4, 5])
-
         a_lat = d["lat_g"].to_numpy()
         steer = d["steer_deg"].to_numpy()
         sats = d["satellites"].to_numpy()
@@ -731,13 +1007,86 @@ def solve_session_telemetry(
         else:
             ay_gps = a_lat
 
-        gamma_arr = np.vectorize(lambda g: gamma_map.get(int(g), 0.080))(gears)
         a_scrub = 0.08 * (a_lat ** 2) * G_ACCEL
         crr_eff = crr_val + crr_v2_val * ((v_ms / CRR_VREF_MS) ** 2)
         a_roll = crr_eff * G_ACCEL
-        a_net = (1.0 + gamma_arr) * dv_dt + G_ACCEL * sin_th + a_scrub + a_roll
-        p_net_roll = v_ms * a_net * mass_ratio
-        p_net_roll_dyn = v_ms * a_net * dyn_mass_ratio
+
+        if gps_only_mode:
+            v_kmh_arr = v_ms * 3.6
+            v_mph_arr = v_ms * 2.23693629
+            d["rpm"] = v_mph_arr
+            gears = np.where(v_kmh_arr < 140.0, 3, np.where(v_kmh_arr < 185.0, 4, 5)).astype(int)
+            gamma_arr = np.where(
+                v_kmh_arr < 95.0,
+                0.145,
+                np.where(v_kmh_arr < 140.0, 0.112, np.where(v_kmh_arr < 185.0, 0.088, 0.072)),
+            )
+            a_net = (1.0 + gamma_arr) * dv_dt + G_ACCEL * sin_th + a_scrub + a_roll
+            p_net_roll = v_ms * a_net * mass_ratio
+            p_net_roll_dyn = v_ms * a_net * dyn_mass_ratio
+            p_inst = p_net_roll + k_aero_prior * aero_q
+            p_short = pd.Series(p_inst).rolling(v_win, center=True, min_periods=1).mean().to_numpy()
+            p_broad_max = pd.Series(p_short).rolling(shift_ref_win, center=True, min_periods=1).max().to_numpy()
+            gear_const = (
+                pd.Series((p_short >= 0.78 * np.maximum(p_broad_max, 1.0)) & (dv_dt > 0.20) & (v_ms >= 18.0))
+                .rolling(shift_pad_win, center=True)
+                .min()
+                .fillna(0.0)
+                .to_numpy()
+                == 1.0
+            )
+            if tps_is_fallback:
+                st_env_lap = station_env[g_idx]
+                kin_wot_raw = (
+                    gear_const
+                    & (p_short >= max(20.0, 0.72 * p90_session_gps))
+                    & ((st_env_lap <= 0.0) | (p_short >= 0.84 * st_env_lap))
+                    & (d["brake_bar"].to_numpy() < 0.4)
+                )
+                tps_brk_ok = (
+                    pd.Series(kin_wot_raw)
+                    .rolling(v_win, center=True)
+                    .min()
+                    .fillna(0.0)
+                    .to_numpy()
+                    == 1.0
+                )
+            else:
+                tps_brk_cond = (d["tps_pct"].to_numpy() >= 95.0) & (d["brake_bar"].to_numpy() < 0.4)
+                tps_brk_ok = (
+                    pd.Series(tps_brk_cond)
+                    .rolling(wot_win, center=True)
+                    .min()
+                    .fillna(0.0)
+                    .to_numpy()
+                    == 1.0
+                )
+        else:
+            # Classify gear
+            rv = d["rpm"].to_numpy() / np.maximum(d["velocity_kmh"].to_numpy(), 1.0)
+            gears = np.zeros(len(d), dtype=int)
+            for g_num, (glo, ghi) in gear_bands.items():
+                gears[(rv >= glo) & (rv <= ghi)] = g_num
+
+            tps_brk_cond = (d["tps_pct"].to_numpy() >= 95.0) & (d["brake_bar"].to_numpy() < 0.4)
+            if tps_is_fallback:
+                tps_brk_cond = tps_brk_cond & (dv_dt > 0.15)
+            tps_brk_ok = (
+                pd.Series(tps_brk_cond)
+                .rolling(wot_win, center=True)
+                .min()
+                .fillna(0.0)
+                .to_numpy()
+                == 1.0
+            )
+            g_min = pd.Series(gears).rolling(wot_win, center=True).min().fillna(0).to_numpy()
+            g_max = pd.Series(gears).rolling(wot_win, center=True).max().fillna(-1).to_numpy()
+            gear_const = (g_min == g_max) & np.isin(g_min, [3, 4, 5, 6])
+
+            gamma_arr = np.vectorize(lambda g: gamma_map.get(int(g), 0.080))(gears)
+            a_net = (1.0 + gamma_arr) * dv_dt + G_ACCEL * sin_th + a_scrub + a_roll
+            p_net_roll = v_ms * a_net * mass_ratio
+            p_net_roll_dyn = v_ms * a_net * dyn_mass_ratio
 
         d["v_ms"] = v_ms
         d["aero_q"] = aero_q
@@ -752,31 +1101,44 @@ def solve_session_telemetry(
         d["p_net_roll_dyn"] = p_net_roll_dyn
         d["grid_idx"] = g_idx
 
-        if steer_is_derived:
-            straight_ok = (np.abs(a_lat) <= 0.22) & (np.abs(ay_gps) <= 0.18) & (np.abs(steer) <= 12.0)
+        if gps_only_mode:
+            if steer_is_derived:
+                straight_ok = (np.abs(a_lat) <= 0.20) & (np.abs(ay_gps) <= 0.16) & (np.abs(steer) <= 11.0)
+            else:
+                straight_ok = (np.abs(a_lat) <= 0.20) & (np.abs(steer) <= 11.0)
+            if sample_rate_hz >= 15.0:
+                lat_roll_max = pd.Series(np.abs(a_lat)).rolling(wot_win, center=True, min_periods=1).max().to_numpy()
+                straight_ok = straight_ok & (lat_roll_max <= 0.32)
         else:
-            straight_ok = (np.abs(a_lat) <= 0.22) & (np.abs(steer) <= 12.0)
+            if obd_speed_fused and lat_g_is_mapped:
+                lat_roll_obd = pd.Series(np.abs(a_lat)).rolling(wot_win, center=True, min_periods=1).max().to_numpy()
+                straight_ok = (np.abs(a_lat) <= 0.22) & (lat_roll_obd <= 0.34)
+            elif steer_is_derived:
+                straight_ok = (np.abs(a_lat) <= 0.22) & (np.abs(ay_gps) <= 0.18) & (np.abs(steer) <= 12.0)
+            else:
+                straight_ok = (np.abs(a_lat) <= 0.22) & (np.abs(steer) <= 12.0)
 
-        if sample_rate_hz >= 15.0:
-            # Reject S-curve zero-crossings (Sonoma Esses) & localized overhead-bridge GNSS multipath spikes
-            lat_roll_max = pd.Series(np.abs(a_lat)).rolling(wot_win, center=True, min_periods=1).max().to_numpy()
-            rpm_sm = pd.Series(d["rpm"].to_numpy()).rolling(v_win, center=True, min_periods=1).mean().to_numpy()
-            drpm_dt = np.gradient(rpm_sm, dt_nom)
-            r_gear_arr = np.vectorize(lambda g: gear_ratio_map.get(int(g), 0.0))(gears)
-            dv_mech_dt = np.where(r_gear_arr > 1.0, drpm_dt / np.maximum(r_gear_arr * 3.6, 1.0), dv_dt)
-            straight_ok = straight_ok & (lat_roll_max <= 0.35) & (np.abs(dv_dt - dv_mech_dt) <= 0.55)
-        elif sample_rate_hz >= 8.0:
-            # Reject localized overhead-bridge GNSS multipath velocity dips/rebounds on 10 Hz logs
-            rpm_sm = pd.Series(d["rpm"].to_numpy()).rolling(wot_win, center=True, min_periods=1).mean().to_numpy()
-            drpm_dt = np.gradient(rpm_sm, dt_nom)
-            r_gear_arr = np.vectorize(lambda g: gear_ratio_map.get(int(g), 0.0))(gears)
-            dv_mech_dt = np.where(r_gear_arr > 1.0, drpm_dt / np.maximum(r_gear_arr * 3.6, 1.0), dv_dt)
-            straight_ok = straight_ok & (np.abs(dv_dt - dv_mech_dt) <= 2.0)
+            if sample_rate_hz >= 15.0:
+                # Reject S-curve zero-crossings (Sonoma Esses) & localized overhead-bridge GNSS multipath spikes
+                lat_roll_max = pd.Series(np.abs(a_lat)).rolling(wot_win, center=True, min_periods=1).max().to_numpy()
+                rpm_sm = pd.Series(d["rpm"].to_numpy()).rolling(v_win, center=True, min_periods=1).mean().to_numpy()
+                drpm_dt = np.gradient(rpm_sm, dt_nom)
+                r_gear_arr = np.vectorize(lambda g: gear_ratio_map.get(int(g), 0.0))(gears)
+                dv_mech_dt = np.where(r_gear_arr > 1.0, drpm_dt / np.maximum(r_gear_arr * 3.6, 1.0), dv_dt)
+                mech_tol = 2.0 if is_stepped_obd_rpm else 0.55
+                straight_ok = straight_ok & (lat_roll_max <= 0.35) & (np.abs(dv_dt - dv_mech_dt) <= mech_tol)
+            elif sample_rate_hz >= 8.0:
+                # Reject localized overhead-bridge GNSS multipath velocity dips/rebounds on 10 Hz logs
+                rpm_sm = pd.Series(d["rpm"].to_numpy()).rolling(wot_win, center=True, min_periods=1).mean().to_numpy()
+                drpm_dt = np.gradient(rpm_sm, dt_nom)
+                r_gear_arr = np.vectorize(lambda g: gear_ratio_map.get(int(g), 0.0))(gears)
+                dv_mech_dt = np.where(r_gear_arr > 1.0, drpm_dt / np.maximum(r_gear_arr * 3.6, 1.0), dv_dt)
+                straight_ok = straight_ok & (np.abs(dv_dt - dv_mech_dt) <= 2.0)
 
         wot_valid = (
             tps_brk_ok
             & gear_const
-            & (sats >= 10)
+            & (sats >= min_req_sats)
             & straight_ok
             & ((dv_dt > 0.25) if tps_is_fallback else True)
         )
@@ -787,7 +1149,7 @@ def solve_session_telemetry(
                 & straight_ok
                 & ((dv_dt > 0.25) if tps_is_fallback else True)
             )
-            window_wot_rejected_for_sats_only += int(np.sum(wot_valid_except_sats & (sats < 10)))
+            window_wot_rejected_for_sats_only += int(np.sum(wot_valid_except_sats & (sats < min_req_sats)))
 
         wot_cnt = int(np.sum(wot_valid)) if is_session_fly else 0
         if is_session_fly and wot_cnt > 0:
@@ -808,6 +1170,30 @@ def solve_session_telemetry(
             all_session_wot_rows.append(wot_df_lap)
             if is_in_window:
                 wot_rows.append(wot_df_lap)
+        elif not is_session_fly and not has_declared_gears and not gps_only_mode:
+            aux_mid_valid = (
+                wot_valid
+                & (dist_to_grid <= 18.0)
+                & (np.abs(a_lat) <= 0.20)
+                & (np.abs(steer) <= 10.0)
+                & (dv_dt > 0.25)
+                & (v_ms >= 14.0)
+            )
+            if np.any(aux_mid_valid):
+                aux_nonfly_wot_rows.append(pd.DataFrame({
+                    "lap": ln,
+                    "rpm": d["rpm"].to_numpy()[aux_mid_valid],
+                    "v_ms": v_ms[aux_mid_valid],
+                    "aero_q": aero_q[aux_mid_valid],
+                    "hdg_sin": hdg_sin_arr[aux_mid_valid],
+                    "hdg_cos": hdg_cos_arr[aux_mid_valid],
+                    "gps_v_dev_pct": gps_v_dev_pct[aux_mid_valid],
+                    "lat_g": a_lat[aux_mid_valid],
+                    "gear": gears[aux_mid_valid],
+                    "p_net_roll": p_net_roll[aux_mid_valid],
+                    "p_net_roll_dyn": p_net_roll_dyn[aux_mid_valid],
+                    "grid_idx": g_idx[aux_mid_valid],
+                }))
 
         if is_in_window:
             flying_dfs.append(d)
@@ -837,13 +1223,13 @@ def solve_session_telemetry(
             top_speed_mph=round(top_kmh / 1.609344, 1),
         ))
 
-    if not wot_rows:
+    if not wot_rows and not gps_only_mode:
         # Fallback if a tampered TPS-spoofed log suppressed all >=95% TPS samples:
         # Harvest kinematic straightaway samples so we still reconstruct the curve AND trigger GATE-01!
         for d in flying_dfs:
             kin_valid = (
                 d["gear_const"].to_numpy(dtype=bool)
-                & (d["satellites"].to_numpy() >= 10)
+                & (d["satellites"].to_numpy() >= min_req_sats)
                 & (np.abs(d["lat_g"].to_numpy()) <= 0.22)
                 & (np.abs(d["steer_deg"].to_numpy()) <= 12.0)
                 & (d["dv_dt"].to_numpy() > 0.20)
@@ -874,11 +1260,16 @@ def solve_session_telemetry(
     min_wot_samples = compute_min_wot_samples(sample_rate_hz)
     if len(all_session_wot) < min_wot_samples:
         wot_dur_s = len(all_session_wot) / max(float(sample_rate_hz), 1.0)
+        mapper_note = (
+            ' If your log uses custom RPM headers, click "Car Photo & Columns" -> "Custom Column Mapper".'
+            if gps_only_mode
+            else ""
+        )
         raise ValueError(
             f"Insufficient full-throttle (WOT) data for statistical relevance: found {len(all_session_wot)} "
             f"clean straightaway WOT samples ({wot_dur_s:.1f}s at {sample_rate_hz:g} Hz), minimum {min_wot_samples} "
             f"required (~{MIN_WOT_DURATION_S:.0f}s of full-throttle pulls). Please upload a multi-lap session with "
-            f"more full-throttle straightaway pulls."
+            f"more full-throttle straightaway pulls.{mapper_note}"
         )
 
     if len(all_wot) == 0:
@@ -890,323 +1281,644 @@ def solve_session_telemetry(
         s_v = np.sort(vals[np.isfinite(vals)])
         return float(s_v[min(len(s_v) - 1, int(len(s_v) * 0.99))]) if len(s_v) > 0 else 0.0
 
-    max_wot_rpm = _p99_sorted(all_wot["rpm"].to_numpy())
-    for g_chk in (3, 4):
-        g_rpms = all_wot.loc[all_wot["gear"] == g_chk, "rpm"].to_numpy()
-        if len(g_rpms) >= 25:
-            max_wot_rpm = max(max_wot_rpm, _p99_sorted(g_rpms))
-
-    if max_wot_rpm < 6100.0:
-        rpm_top_edge = max(3500, int(np.ceil(max_wot_rpm / 250.0) * 250))
-        rpm_full_lo = max(1500, rpm_top_edge - 3000)
-        rpm_cal_lo = max(1750, rpm_top_edge - 2500)
-    elif max_wot_rpm < 6800.0:
-        rpm_top_edge = 6750
-        rpm_full_lo = 3500
-        rpm_cal_lo = 5250
-    else:
-        rpm_top_edge = 7750
-        rpm_full_lo = 4750
-        rpm_cal_lo = 5250
-
-    # 5. Simultaneous Multi-Gear OLS Drag & Power Solver across 250-RPM bins
-    has_vision_override = cda_override_m2 is not None and cda_override_m2 > 0.20
-    effective_cda_m2 = float(cda_override_m2) if has_vision_override else chassis.cda_ref_m2
-    raw_bound_pct = (
-        float(cda_bound_pct)
-        if cda_bound_pct is not None
-        else (chassis.default_cda_bound_pct if chassis.default_cda_bound_pct is not None else 0.14)
-    )
-    bound_pct = max(0.0, min(0.50, raw_bound_pct))
-    # Normalize specific aerodynamic drag coefficient by actual vehicle mass m_kg
-    k_aero_prior = (0.5 * rho_air * effective_cda_m2) / max(m_kg, 1.0)
-    cal = all_wot[(all_wot["rpm"] >= float(rpm_cal_lo)) & (all_wot["rpm"] < float(rpm_top_edge))].copy()
-
-    # Prefer Gears 3 & 4 for k_aero regression when both are well-populated across >= 2 shared RPM bins,
-    # avoiding single-chute 5th-gear directional wind bias on road courses; fallback to all gears [3, 4, 5].
-    cal_g34 = cal[cal["gear"].isin([3, 4])].copy()
-    bins_cal = np.arange(rpm_cal_lo, rpm_top_edge + 1, 250)
-    use_g34 = False
-    if len(cal_g34) >= 30 and int((cal_g34["gear"] == 3).sum()) >= 15 and int((cal_g34["gear"] == 4).sum()) >= 15:
-        cal_g34["rbin"] = pd.cut(cal_g34["rpm"], bins=bins_cal, labels=bins_cal[:-1] + 125, right=False).astype(int)
-        shared_bins = [
-            b for b in sorted(cal_g34["rbin"].unique())
-            if int(((cal_g34["rbin"] == b) & (cal_g34["gear"] == 3)).sum()) >= 5
-            and int(((cal_g34["rbin"] == b) & (cal_g34["gear"] == 4)).sum()) >= 5
-        ]
-        if len(shared_bins) >= 2:
-            use_g34 = True
-
-    cal_ols = cal_g34 if use_g34 else cal.copy()
-    if len(cal_ols) >= 20 and cal_ols["gear"].nunique() >= 2:
-        if "rbin" not in cal_ols.columns:
-            cal_ols["rbin"] = pd.cut(cal_ols["rpm"], bins=bins_cal, labels=bins_cal[:-1] + 125, right=False).astype(int)
-        bvals = sorted(cal_ols["rbin"].unique())
-        X_bins = np.column_stack([(cal_ols["rbin"].to_numpy() == b).astype(float) for b in bvals])
-        X = np.column_stack([X_bins, -cal_ols["aero_q"].to_numpy()])
-        y = cal_ols["p_net_roll"].to_numpy()
-        beta, *_ = np.linalg.lstsq(X, y, rcond=None)
-        k_aero_unconstrained = float(beta[-1])
-        n_obs, n_par = X.shape
-        if n_obs > n_par:
-            s2 = float(np.sum((y - X @ beta) ** 2) / (n_obs - n_par))
-            try:
-                cov = s2 * np.linalg.inv(X.T @ X)
-                k_aero_se = float(np.sqrt(max(cov[-1, -1], 0.0)))
-            except np.linalg.LinAlgError:
-                k_aero_se = 0.000010
-        else:
-            k_aero_se = 0.000010
-    else:
-        k_aero_unconstrained = k_aero_prior
-        k_aero_se = 0.000010
-
-    if bound_cda_prior:
-        clamped_k = float(np.clip(k_aero_unconstrained, (1.0 - bound_pct) * k_aero_prior, (1.0 + bound_pct) * k_aero_prior))
-        k_aero_fitted = (
-            float(0.65 * k_aero_prior + 0.35 * clamped_k)
-            if has_vision_override
-            else float(0.35 * k_aero_prior + 0.65 * clamped_k)
-        )
-    else:
-        k_aero_fitted = max(0.0, k_aero_unconstrained)
-
-    fitted_cda_m2 = (k_aero_fitted * m_kg) / (0.5 * rho_air)
-
-    all_wot["p_wheel_fitted"] = all_wot["p_net_roll"] + k_aero_fitted * all_wot["aero_q"]
-    all_wot["p_wheel_prior"] = all_wot["p_net_roll"] + k_aero_prior * all_wot["aero_q"]
-
-    # Harmonize opposing-straight directional wind residual on closed-loop circuits when 5th-gear upshifts
-    # partition low-RPM (5th gear, headwind-depressed) and high-RPM (4th gear, tailwind-inflated) pulls onto opposite headings.
-    _g5_wot_cnt = int((all_wot["gear"] == 5).sum())
-    if is_closed_loop and wind_mph_clean < 6.0 and _g5_wot_cnt >= 15 and len(all_wot) >= 60 and rpm_cal_lo >= 5000:
-        _cal_mask = (all_wot["rpm"] >= float(rpm_cal_lo)) & (all_wot["rpm"] < float(rpm_top_edge))
-        _cal_df = all_wot[_cal_mask].copy()
-        _g5_sub = _cal_df[_cal_df["gear"] == 5]
-        _g4_hi_sub = _cal_df[(_cal_df["gear"] == 4) & (_cal_df["rpm"] >= float(rpm_top_edge - 750))]
-        _g5_headwind_depressed = (
-            len(_g5_sub) >= 15
-            and len(_g4_hi_sub) >= 20
-            and float((_g5_sub["p_wheel_fitted"] / _g5_sub["rpm"]).mean())
-            < 1.10 * float((_g4_hi_sub["p_wheel_fitted"] / _g4_hi_sub["rpm"]).mean())
-        )
-        if len(_cal_df) >= 40 and _g5_headwind_depressed:
-            _edges_h = np.arange(rpm_cal_lo, rpm_top_edge + 1, 250)
-            _cal_df["hbin"] = pd.cut(_cal_df["rpm"], bins=_edges_h, labels=_edges_h[:-1] + 125, right=False).astype(int)
-            _bvals_h = sorted(_cal_df["hbin"].unique())
-            _bin_hdgs = [
-                (
-                    float(_cal_df.loc[_cal_df["hbin"] == b, "hdg_cos"].mean()),
-                    float(_cal_df.loc[_cal_df["hbin"] == b, "hdg_sin"].mean()),
-                )
-                for b in _bvals_h
-                if int((_cal_df["hbin"] == b).sum()) >= 10
-            ]
-            _min_dot = min(
-                (
-                    h1[0] * h2[0] + h1[1] * h2[1]
-                    for i, h1 in enumerate(_bin_hdgs)
-                    for h2 in _bin_hdgs[i + 1 :]
-                ),
-                default=1.0,
-            )
-            if len(_bvals_h) >= 3 and _min_dot < -0.15:
-                _k_eff = max(k_aero_fitted, 0.00025)
-                _v2_cal = _cal_df["v_ms"].to_numpy() ** 2
-                _zc_cal = -2.0 * _k_eff * _v2_cal * _cal_df["hdg_cos"].to_numpy()
-                _zs_cal = -2.0 * _k_eff * _v2_cal * _cal_df["hdg_sin"].to_numpy()
-                _Xb = np.column_stack([(_cal_df["hbin"].to_numpy() == b).astype(float) for b in _bvals_h])
-                _Xw = np.column_stack([_Xb, _zc_cal, _zs_cal])
-                _yw = _cal_df["p_wheel_fitted"].to_numpy()
-                _reg = np.zeros((_Xw.shape[1], _Xw.shape[1]))
-                _reg[-2, -2] = 60.0
-                _reg[-1, -1] = 60.0
-                try:
-                    _bw = np.linalg.solve(_Xw.T @ _Xw + _reg, _Xw.T @ _yw)
-                    _wn = float(_bw[-2])
-                    _we = float(_bw[-1])
-                    _wmag = float(np.hypot(_wn, _we))
-                    if _wmag > 3.5 and _wmag > 0:
-                        _wn *= 3.5 / _wmag
-                        _we *= 3.5 / _wmag
-                    _w_corr = _wn * _zc_cal + _we * _zs_cal
-                    all_wot.loc[_cal_mask, "p_wheel_fitted"] = all_wot.loc[_cal_mask, "p_wheel_fitted"].to_numpy() - _w_corr
-                    all_wot.loc[_cal_mask, "p_wheel_prior"] = all_wot.loc[_cal_mask, "p_wheel_prior"].to_numpy() - _w_corr
-                except np.linalg.LinAlgError:
-                    pass
-
-    # 6. Reconstruct 250-RPM Bins (4,750–7,750 RPM standard, or adapted low-RPM window)
-    full_edges = np.arange(rpm_full_lo, rpm_top_edge + 1, 250)
-    full_centers = [int(c) for c in (full_edges[:-1] + 125)]
-    all_wot["full_bin"] = pd.cut(all_wot["rpm"], bins=full_edges, labels=full_centers, right=False)
-    wot_binned = all_wot.dropna(subset=["full_bin"]).copy()
-
-    # Spatially-degenerate single-heading top-RPM tail-bin regularization:
-    # When 5th-gear upshifts drain opposing straights so the highest populated RPM bin (>=10 samples) sits >=90%
-    # on a single track heading (h_norm >= 0.90) with fewer samples than the adjacent plateau bin, shrink any upward
-    # single-spot spike toward the adjacent plateau so a localized crest/gust cannot hijack Peak WHP.
-    _pop_centers = [c for c in full_centers if int((wot_binned["full_bin"] == c).sum()) >= 10]
-    if len(_pop_centers) >= 3:
-        _top_b = _pop_centers[-1]
-        _prev_b = _pop_centers[-2]
-        _prev2_b = _pop_centers[-3]
-        _sub_top = wot_binned[wot_binned["full_bin"] == _top_b]
-        _sub_prev = wot_binned[wot_binned["full_bin"] == _prev_b]
-        _sub_prev2 = wot_binned[wot_binned["full_bin"] == _prev2_b]
-        _h_top = float(np.hypot(_sub_top["hdg_sin"].mean(), _sub_top["hdg_cos"].mean()))
-        _m_top = float(_sub_top["p_wheel_fitted"].mean())
-        _m_plat = float(
-            (_sub_prev["p_wheel_fitted"].sum() + _sub_prev2["p_wheel_fitted"].sum())
-            / max(len(_sub_prev) + len(_sub_prev2), 1)
-        )
-        if _h_top >= 0.90 and len(_sub_top) < 0.80 * len(_sub_prev) and _m_top > _m_plat:
-            _w_keep = max(0.0, min(1.0, (1.0 - _h_top) / 0.10))
-            _delta_top = (_m_top - _m_plat) * (1.0 - _w_keep)
-            wot_binned.loc[wot_binned["full_bin"] == _top_b, "p_wheel_fitted"] -= _delta_top
-            all_wot.loc[all_wot["full_bin"] == _top_b, "p_wheel_fitted"] -= _delta_top
-
-    grp_all = wot_binned.groupby("full_bin", observed=True)["p_wheel_fitted"].agg(["count", "mean", "std"])
-    grp_gear = wot_binned.pivot_table(
-        index="full_bin", columns="gear", values="p_wheel_fitted", aggfunc=["count", "mean"], observed=True
-    )
-
-    # Determine Peak RPM bin among populated bins (>= 10 samples)
-    pop_bins = grp_all[grp_all["count"] >= 10]
-    if len(pop_bins) == 0:
-        pop_bins = grp_all[grp_all["count"] >= 1]
-    if len(pop_bins) == 0:
-        raise ValueError(
-            "Insufficient full-throttle RPM coverage found to reconstruct a wheel horsepower curve."
-        )
-    peak_rpm_bin = int(pop_bins["mean"].idxmax())
-    peak_spec_w_kg = float(grp_all.loc[peak_rpm_bin, "mean"])
-    peak_spec_se = float(grp_all.loc[peak_rpm_bin, "std"] / np.sqrt(max(grp_all.loc[peak_rpm_bin, "count"], 1)))
-    if np.isnan(peak_spec_se):
-        peak_spec_se = 0.5
-
-    # NASA 6-Point Avg RPMs per Section 4.4 & 7: Peak - 2000, -1500, -1000, -500, Peak, Peak + 500
-    nasa_6pt_rpms = [peak_rpm_bin + offset for offset in (-2000, -1500, -1000, -500, 0, 500)]
-
     w_kg_to_whp = (m_kg / W_PER_HP) * sae_cf
     crank_mult = 1.0 / (1.0 - chassis.drivetrain_loss_pct / 100.0)
 
-    dyno_bins: List[DynoBinPoint] = []
-    valid_x_rpm: List[float] = []
-    valid_y_spec: List[float] = []
-    valid_se_spec: List[float] = []
+    if gps_only_mode:
+        # 5 & 6 (GPS-Only Mode): Anchor road-load drag to reference/Photo Cd*A prior & reconstruct 5-mph WHP curve
+        k_aero_unconstrained = k_aero_prior
+        k_aero_fitted = k_aero_prior
+        k_aero_se = 0.000010
+        fitted_cda_m2 = effective_cda_m2
 
-    for b_rpm in full_centers:
-        if b_rpm not in grp_all.index:
-            continue
-        cnt = int(grp_all.loc[b_rpm, "count"])
-        if cnt == 0:
-            continue
-        mean_spec = float(grp_all.loc[b_rpm, "mean"])
-        std_spec = float(grp_all.loc[b_rpm, "std"]) if cnt > 1 else 4.0
-        se_spec = std_spec / np.sqrt(cnt)
+        all_wot["p_wheel_fitted"] = all_wot["p_net_roll"] + k_aero_fitted * all_wot["aero_q"]
+        all_wot["p_wheel_prior"] = all_wot["p_wheel_fitted"]
 
-        sub_b = wot_binned[wot_binned["full_bin"] == b_rpm]
-        v_mean_b = float(sub_b["v_ms"].mean())
-        v_cube_b = float((sub_b["v_ms"] ** 3).mean())
-        h_sin_b = float(sub_b["hdg_sin"].mean())
-        h_cos_b = float(sub_b["hdg_cos"].mean())
+        min_v_mph = float(np.nanmin(all_wot["rpm"].to_numpy()))
+        max_v_mph = _p99_sorted(all_wot["rpm"].to_numpy())
+        rpm_full_lo = max(40, int(math.floor(min_v_mph / 5.0) * 5))
+        rpm_top_edge = min(185, max(rpm_full_lo + 15, int(math.ceil((max_v_mph + 2.5) / 5.0) * 5)))
+        rpm_cal_lo = max(rpm_full_lo, rpm_top_edge - 45)
 
-        whp = mean_spec * w_kg_to_whp
-        ci_half = 1.96 * se_spec * w_kg_to_whp
+        full_centers = list(range(int(rpm_full_lo), int(rpm_top_edge) + 1, 5))
+        full_edges = np.array([c - 2.5 for c in full_centers] + [full_centers[-1] + 2.5], dtype=float)
+        all_wot["full_bin"] = pd.cut(all_wot["rpm"], bins=full_edges, labels=full_centers, right=False)
+        wot_binned = all_wot.dropna(subset=["full_bin"]).copy()
 
-        def _gear_val(g_num: int) -> Tuple[Optional[float], int, Optional[float], Optional[float]]:
-            if ("count", g_num) in grp_gear.columns and b_rpm in grp_gear.index:
-                gc = grp_gear.loc[b_rpm, ("count", g_num)]
-                if pd.notna(gc) and int(gc) >= 3:
-                    gm = float(grp_gear.loc[b_rpm, ("mean", g_num)])
-                    sub_g = sub_b[sub_b["gear"] == g_num]
-                    gs = round(float(sub_g["hdg_sin"].mean()), 4) if len(sub_g) > 0 else None
-                    gco = round(float(sub_g["hdg_cos"].mean()), 4) if len(sub_g) > 0 else None
-                    return round(gm * w_kg_to_whp, 1), int(gc), gs, gco
-            return None, 0, None, None
+        _pop_centers = [c for c in full_centers if int((wot_binned["full_bin"] == c).sum()) >= 10]
+        if len(_pop_centers) >= 3:
+            _top_b = _pop_centers[-1]
+            _prev_b = _pop_centers[-2]
+            _prev2_b = _pop_centers[-3]
+            _sub_top = wot_binned[wot_binned["full_bin"] == _top_b]
+            _sub_prev = wot_binned[wot_binned["full_bin"] == _prev_b]
+            _sub_prev2 = wot_binned[wot_binned["full_bin"] == _prev2_b]
+            _h_top = float(np.hypot(_sub_top["hdg_sin"].mean(), _sub_top["hdg_cos"].mean()))
+            _m_top = float(_sub_top["p_wheel_fitted"].mean())
+            _m_plat = float(
+                (_sub_prev["p_wheel_fitted"].sum() + _sub_prev2["p_wheel_fitted"].sum())
+                / max(len(_sub_prev) + len(_sub_prev2), 1)
+            )
+            if _h_top >= 0.90 and len(_sub_top) < 0.80 * len(_sub_prev) and _m_top > _m_plat:
+                _w_keep = max(0.0, min(1.0, (1.0 - _h_top) / 0.10))
+                _delta_top = (_m_top - _m_plat) * (1.0 - _w_keep)
+                wot_binned.loc[wot_binned["full_bin"] == _top_b, "p_wheel_fitted"] -= _delta_top
+                all_wot.loc[all_wot["full_bin"] == _top_b, "p_wheel_fitted"] -= _delta_top
 
-        g3_w, g3_c, g3_hs, g3_hc = _gear_val(3)
-        g4_w, g4_c, g4_hs, g4_hc = _gear_val(4)
-        g5_w, g5_c, g5_hs, g5_hc = _gear_val(5)
-        tq_factor = 5252.1131 / max(float(b_rpm), 1.0)
-        bhp_val = whp * crank_mult
+        grp_all = wot_binned.groupby("full_bin", observed=True)["p_wheel_fitted"].agg(["count", "mean", "std"])
+        if len(grp_all) == 0 or int(grp_all["count"].max()) == 0:
+            raise ValueError("Insufficient full-throttle straightaway speed coverage found to reconstruct a wheel horsepower curve.")
 
-        dyno_bins.append(DynoBinPoint(
-            rpm=b_rpm,
-            p_spec_w_kg=round(mean_spec, 2),
-            p_spec_se_w_kg=round(se_spec, 2),
-            whp=round(whp, 1),
-            whp_ci_low=round(whp - ci_half, 1),
-            whp_ci_high=round(whp + ci_half, 1),
-            bhp=round(bhp_val, 1),
-            wtq_lbft=round(whp * tq_factor, 1),
-            wtq_ci_low=round((whp - ci_half) * tq_factor, 1),
-            wtq_ci_high=round((whp + ci_half) * tq_factor, 1),
-            ctq_lbft=round(bhp_val * tq_factor, 1),
-            sample_count=cnt,
-            is_nasa_6pt=(b_rpm in nasa_6pt_rpms),
-            v_mean_ms=round(v_mean_b, 3),
-            v_cube_mean=round(v_cube_b, 2),
-            hdg_sin=round(h_sin_b, 4),
-            hdg_cos=round(h_cos_b, 4),
-            gear3_whp=g3_w,
-            gear3_wtq=round(g3_w * tq_factor, 1) if g3_w is not None else None,
-            gear3_count=g3_c,
-            gear3_hdg_sin=g3_hs,
-            gear3_hdg_cos=g3_hc,
-            gear4_whp=g4_w,
-            gear4_wtq=round(g4_w * tq_factor, 1) if g4_w is not None else None,
-            gear4_count=g4_c,
-            gear4_hdg_sin=g4_hs,
-            gear4_hdg_cos=g4_hc,
-            gear5_whp=g5_w,
-            gear5_wtq=round(g5_w * tq_factor, 1) if g5_w is not None else None,
-            gear5_count=g5_c,
-            gear5_hdg_sin=g5_hs,
-            gear5_hdg_cos=g5_hc,
-        ))
-        valid_x_rpm.append(float(b_rpm))
-        valid_y_spec.append(mean_spec)
-        valid_se_spec.append(se_spec)
+        max_bin_cnt = int(grp_all["count"].max())
+        min_curve_cnt = max(8, _round_half_up(0.08 * max_bin_cnt))
+        min_peak_cnt = max(12, _round_half_up(0.12 * max_bin_cnt))
 
-    # 50-RPM PCHIP Interpolated Curve
-    dyno_smooth: List[InterpolatedDynoPoint] = []
-    pchip_y = None
-    if len(valid_x_rpm) >= 3:
-        pchip_y = PchipInterpolator(valid_x_rpm, valid_y_spec)
-        pchip_se = PchipInterpolator(valid_x_rpm, valid_se_spec)
-        r_min = int(min(valid_x_rpm))
-        r_max = int(max(valid_x_rpm))
-        r_start = (r_min // 50) * 50
-        for r_50 in range(r_start, r_max + 1, 50):
-            if r_50 < r_min:
+        grp_se = grp_all["std"].fillna(4.0) / np.sqrt(np.maximum(grp_all["count"], 1))
+        curve_mask = (grp_all["count"] >= min_curve_cnt) & ~(
+            (grp_all["count"] < 0.20 * max_bin_cnt) & (grp_se > 3.0)
+        )
+        if int(curve_mask.sum()) < 3:
+            curve_mask = grp_all["count"] >= 3
+        if int(curve_mask.sum()) == 0:
+            curve_mask = grp_all["count"] >= 1
+        grp_curve = grp_all[curve_mask]
+
+        pop_bins = grp_curve[grp_curve["count"] >= min_peak_cnt]
+        if len(pop_bins) == 0:
+            pop_bins = grp_curve
+        if len(pop_bins) == 0:
+            raise ValueError("Insufficient full-throttle straightaway speed coverage found to reconstruct a wheel horsepower curve.")
+
+        peak_rpm_bin = int(pop_bins["mean"].idxmax())
+        peak_spec_w_kg = float(grp_all.loc[peak_rpm_bin, "mean"])
+        peak_spec_se = float(grp_all.loc[peak_rpm_bin, "std"] / np.sqrt(max(grp_all.loc[peak_rpm_bin, "count"], 1)))
+        if np.isnan(peak_spec_se):
+            peak_spec_se = 0.5
+
+        nasa_6pt_rpms = [peak_rpm_bin + offset for offset in (-20, -15, -10, -5, 0, 5)]
+        dyno_bins = []
+        valid_x_rpm = []
+        valid_y_spec = []
+        valid_se_spec = []
+
+        for b_mph in full_centers:
+            if b_mph not in grp_curve.index:
                 continue
-            sp = float(pchip_y(r_50))
-            se = max(0.2, float(pchip_se(r_50)))
-            whp = sp * w_kg_to_whp
-            ci = 1.96 * se * w_kg_to_whp
-            bhp_50 = whp * crank_mult
-            tq_f50 = 5252.1131 / max(float(r_50), 1.0)
-            dyno_smooth.append(InterpolatedDynoPoint(
-                rpm=r_50,
-                p_spec_w_kg=round(sp, 2),
+            cnt = int(grp_curve.loc[b_mph, "count"])
+            if cnt == 0:
+                continue
+            mean_spec = float(grp_curve.loc[b_mph, "mean"])
+            std_spec = float(grp_curve.loc[b_mph, "std"]) if cnt > 1 else 4.0
+            se_spec = std_spec / np.sqrt(cnt)
+            sub_b = wot_binned[wot_binned["full_bin"] == b_mph]
+            v_mean_b = float(sub_b["v_ms"].mean())
+            v_cube_b = float((sub_b["v_ms"] ** 3).mean())
+            h_sin_b = float(sub_b["hdg_sin"].mean())
+            h_cos_b = float(sub_b["hdg_cos"].mean())
+            whp = mean_spec * w_kg_to_whp
+            ci_half = 1.96 * se_spec * w_kg_to_whp
+            bhp_val = whp * crank_mult
+            dyno_bins.append(DynoBinPoint(
+                rpm=b_mph,
+                p_spec_w_kg=round(mean_spec, 2),
+                p_spec_se_w_kg=round(se_spec, 2),
                 whp=round(whp, 1),
-                whp_ci_low=round(whp - ci, 1),
-                whp_ci_high=round(whp + ci, 1),
-                bhp=round(bhp_50, 1),
-                wtq_lbft=round(whp * tq_f50, 1),
-                wtq_ci_low=round((whp - ci) * tq_f50, 1),
-                wtq_ci_high=round((whp + ci) * tq_f50, 1),
-                ctq_lbft=round(bhp_50 * tq_f50, 1),
-                is_nasa_6pt=(r_50 in nasa_6pt_rpms),
+                whp_ci_low=round(whp - ci_half, 1),
+                whp_ci_high=round(whp + ci_half, 1),
+                bhp=round(bhp_val, 1),
+                wtq_lbft=None,
+                wtq_ci_low=None,
+                wtq_ci_high=None,
+                ctq_lbft=None,
+                sample_count=cnt,
+                is_nasa_6pt=(b_mph in nasa_6pt_rpms),
+                v_mean_ms=round(v_mean_b, 3),
+                v_cube_mean=round(v_cube_b, 2),
+                hdg_sin=round(h_sin_b, 4),
+                hdg_cos=round(h_cos_b, 4),
+                gear3_whp=None,
+                gear3_wtq=None,
+                gear3_count=0,
+                gear4_whp=None,
+                gear4_wtq=None,
+                gear4_count=0,
+                gear5_whp=None,
+                gear5_wtq=None,
+                gear5_count=0,
             ))
+            valid_x_rpm.append(float(b_mph))
+            valid_y_spec.append(mean_spec)
+            valid_se_spec.append(se_spec)
 
-    # Decimated real straightaway WOT pull scatter points (up to ~220 points across RPM band)
-    scatter_band = all_wot[
-        (all_wot["rpm"] >= 4750.0)
-        & (all_wot["rpm"] <= 7750.0)
-        & (all_wot["p_wheel_fitted"] > 40.0)
-        & (all_wot["p_wheel_fitted"] < 320.0)
+        fly_pchip_y = PchipInterpolator(valid_x_rpm, valid_y_spec) if len(valid_x_rpm) >= 3 else None
+        nasa_6pt_specs = []
+        for r in nasa_6pt_rpms:
+            if r in grp_curve.index and int(grp_curve.loc[r, "count"]) >= 1:
+                nasa_6pt_specs.append(float(grp_curve.loc[r, "mean"]))
+            elif fly_pchip_y is not None:
+                nasa_6pt_specs.append(float(fly_pchip_y(np.clip(r, min(valid_x_rpm), max(valid_x_rpm)))))
+        nasa_6pt_spec_w_kg = float(np.mean(nasa_6pt_specs)) if nasa_6pt_specs else peak_spec_w_kg
+
+        dyno_smooth = []
+        if len(valid_x_rpm) >= 3:
+            pchip_y = PchipInterpolator(valid_x_rpm, valid_y_spec)
+            pchip_se = PchipInterpolator(valid_x_rpm, valid_se_spec)
+            r_min = int(min(valid_x_rpm))
+            r_max = int(max(valid_x_rpm))
+            for r_1 in range(r_min, r_max + 1, 1):
+                sp = float(pchip_y(r_1))
+                se = max(0.2, float(pchip_se(r_1)))
+                whp = sp * w_kg_to_whp
+                ci = 1.96 * se * w_kg_to_whp
+                bhp_1 = whp * crank_mult
+                dyno_smooth.append(InterpolatedDynoPoint(
+                    rpm=r_1,
+                    p_spec_w_kg=round(sp, 2),
+                    whp=round(whp, 1),
+                    whp_ci_low=round(whp - ci, 1),
+                    whp_ci_high=round(whp + ci, 1),
+                    bhp=round(bhp_1, 1),
+                    wtq_lbft=None,
+                    wtq_ci_low=None,
+                    wtq_ci_high=None,
+                    ctq_lbft=None,
+                    is_nasa_6pt=(r_1 in nasa_6pt_rpms),
+                ))
+        elif len(dyno_bins) >= 1:
+            for b in dyno_bins:
+                dyno_smooth.append(InterpolatedDynoPoint(
+                    rpm=b.rpm,
+                    p_spec_w_kg=b.p_spec_w_kg,
+                    whp=b.whp,
+                    whp_ci_low=b.whp_ci_low,
+                    whp_ci_high=b.whp_ci_high,
+                    bhp=b.bhp,
+                    wtq_lbft=None,
+                    wtq_ci_low=None,
+                    wtq_ci_high=None,
+                    ctq_lbft=None,
+                    is_nasa_6pt=b.is_nasa_6pt,
+                ))
+
+        scatter_lo = float(rpm_full_lo) - 2.5
+        scatter_hi = float(rpm_top_edge) + 2.5
+        scatter_source = all_wot
+    else:
+        max_wot_rpm = _p99_sorted(all_wot["rpm"].to_numpy())
+        for g_chk in (3, 4):
+            g_rpms = all_wot.loc[all_wot["gear"] == g_chk, "rpm"].to_numpy()
+            if len(g_rpms) >= 25:
+                max_wot_rpm = max(max_wot_rpm, _p99_sorted(g_rpms))
+
+        has_declared_gears = bool(chassis.declared_gear_ratios)
+        if max_wot_rpm < 6100.0:
+            rpm_top_edge = max(3500, int(np.ceil(max_wot_rpm / 250.0) * 250))
+            rpm_full_lo = max(1500, rpm_top_edge - 3000)
+            rpm_cal_lo = max(1750, rpm_top_edge - 2500)
+        elif max_wot_rpm < 6800.0:
+            if has_declared_gears:
+                rpm_top_edge = 6750
+                rpm_full_lo = 3500
+                rpm_cal_lo = 5250
+            else:
+                rpm_top_edge = min(6750, max(6250, int(np.ceil(max_wot_rpm / 250.0) * 250)))
+                rpm_full_lo = 3500
+                rpm_cal_lo = 4500
+        elif not has_declared_gears and max_wot_rpm >= 7850.0:
+            rpm_top_edge = min(9000, max(8000, int(math.floor((max_wot_rpm + 100.0) / 250.0) * 250)))
+            rpm_full_lo = 4750
+            rpm_cal_lo = 5250
+        else:
+            rpm_top_edge = 7750
+            rpm_full_lo = 4750
+            rpm_cal_lo = 5250
+
+        # 5. Simultaneous Multi-Gear OLS Drag & Power Solver across 250-RPM bins
+        cal = all_wot[(all_wot["rpm"] >= float(rpm_cal_lo)) & (all_wot["rpm"] < float(rpm_top_edge))].copy()
+
+        # Prefer Gears 3 & 4 for k_aero regression when both are well-populated across >= 2 shared RPM bins,
+        # avoiding single-chute 5th-gear directional wind bias on road courses; fallback to all gears [3, 4, 5].
+        cal_g34 = cal[cal["gear"].isin([3, 4])].copy()
+        bins_cal = np.arange(rpm_cal_lo, rpm_top_edge + 1, 250)
+        use_g34 = False
+        if len(cal_g34) >= 30 and int((cal_g34["gear"] == 3).sum()) >= 15 and int((cal_g34["gear"] == 4).sum()) >= 15:
+            cal_g34["rbin"] = pd.cut(cal_g34["rpm"], bins=bins_cal, labels=bins_cal[:-1] + 125, right=False).astype(int)
+            shared_bins = [
+                b for b in sorted(cal_g34["rbin"].unique())
+                if int(((cal_g34["rbin"] == b) & (cal_g34["gear"] == 3)).sum()) >= 5
+                and int(((cal_g34["rbin"] == b) & (cal_g34["gear"] == 4)).sum()) >= 5
+            ]
+            if len(shared_bins) >= 2:
+                use_g34 = True
+
+        cal_ols = cal_g34 if use_g34 else cal.copy()
+        if len(cal_ols) >= 20 and cal_ols["gear"].nunique() >= 2:
+            if "rbin" not in cal_ols.columns:
+                cal_ols["rbin"] = pd.cut(cal_ols["rpm"], bins=bins_cal, labels=bins_cal[:-1] + 125, right=False).astype(int)
+            bvals = sorted(cal_ols["rbin"].unique())
+            X_bins = np.column_stack([(cal_ols["rbin"].to_numpy() == b).astype(float) for b in bvals])
+            X = np.column_stack([X_bins, -cal_ols["aero_q"].to_numpy()])
+            y = cal_ols["p_net_roll"].to_numpy()
+            beta, *_ = np.linalg.lstsq(X, y, rcond=None)
+            k_aero_unconstrained = float(beta[-1])
+            n_obs, n_par = X.shape
+            if n_obs > n_par:
+                s2 = float(np.sum((y - X @ beta) ** 2) / (n_obs - n_par))
+                try:
+                    cov = s2 * np.linalg.inv(X.T @ X)
+                    k_aero_se = float(np.sqrt(max(cov[-1, -1], 0.0)))
+                except np.linalg.LinAlgError:
+                    k_aero_se = 0.000010
+            else:
+                k_aero_se = 0.000010
+        else:
+            k_aero_unconstrained = k_aero_prior
+            k_aero_se = 0.000010
+
+        if bound_cda_prior:
+            clamped_k = float(np.clip(k_aero_unconstrained, (1.0 - bound_pct) * k_aero_prior, (1.0 + bound_pct) * k_aero_prior))
+            k_aero_fitted = (
+                float(0.65 * k_aero_prior + 0.35 * clamped_k)
+                if has_vision_override
+                else float(0.35 * k_aero_prior + 0.65 * clamped_k)
+            )
+        else:
+            k_aero_fitted = max(0.0, k_aero_unconstrained)
+
+        fitted_cda_m2 = (k_aero_fitted * m_kg) / (0.5 * rho_air)
+
+        all_wot["p_wheel_fitted"] = all_wot["p_net_roll"] + k_aero_fitted * all_wot["aero_q"]
+        all_wot["p_wheel_prior"] = all_wot["p_net_roll"] + k_aero_prior * all_wot["aero_q"]
+
+        # Harmonize opposing-straight directional wind residual on closed-loop circuits when 5th-gear upshifts
+        # partition low-RPM (5th gear, headwind-depressed) and high-RPM (4th gear, tailwind-inflated) pulls onto opposite headings.
+        _g5_wot_cnt = int((all_wot["gear"] == 5).sum())
+        if is_closed_loop and wind_mph_clean < 6.0 and _g5_wot_cnt >= 15 and len(all_wot) >= 60 and rpm_cal_lo >= 5000:
+            _cal_mask = (all_wot["rpm"] >= float(rpm_cal_lo)) & (all_wot["rpm"] < float(rpm_top_edge))
+            _cal_df = all_wot[_cal_mask].copy()
+            _g5_sub = _cal_df[_cal_df["gear"] == 5]
+            _g4_hi_sub = _cal_df[(_cal_df["gear"] == 4) & (_cal_df["rpm"] >= float(rpm_top_edge - 750))]
+            _g5_headwind_depressed = (
+                len(_g5_sub) >= 15
+                and len(_g4_hi_sub) >= 20
+                and float((_g5_sub["p_wheel_fitted"] / _g5_sub["rpm"]).mean())
+                < 1.10 * float((_g4_hi_sub["p_wheel_fitted"] / _g4_hi_sub["rpm"]).mean())
+            )
+            if len(_cal_df) >= 40 and _g5_headwind_depressed:
+                _edges_h = np.arange(rpm_cal_lo, rpm_top_edge + 1, 250)
+                _cal_df["hbin"] = pd.cut(_cal_df["rpm"], bins=_edges_h, labels=_edges_h[:-1] + 125, right=False).astype(int)
+                _bvals_h = sorted(_cal_df["hbin"].unique())
+                _bin_hdgs = [
+                    (
+                        float(_cal_df.loc[_cal_df["hbin"] == b, "hdg_cos"].mean()),
+                        float(_cal_df.loc[_cal_df["hbin"] == b, "hdg_sin"].mean()),
+                    )
+                    for b in _bvals_h
+                    if int((_cal_df["hbin"] == b).sum()) >= 10
+                ]
+                _min_dot = min(
+                    (
+                        h1[0] * h2[0] + h1[1] * h2[1]
+                        for i, h1 in enumerate(_bin_hdgs)
+                        for h2 in _bin_hdgs[i + 1 :]
+                    ),
+                    default=1.0,
+                )
+                if len(_bvals_h) >= 3 and _min_dot < -0.15:
+                    _k_eff = max(k_aero_fitted, 0.00025)
+                    _v2_cal = _cal_df["v_ms"].to_numpy() ** 2
+                    _zc_cal = -2.0 * _k_eff * _v2_cal * _cal_df["hdg_cos"].to_numpy()
+                    _zs_cal = -2.0 * _k_eff * _v2_cal * _cal_df["hdg_sin"].to_numpy()
+                    _Xb = np.column_stack([(_cal_df["hbin"].to_numpy() == b).astype(float) for b in _bvals_h])
+                    _Xw = np.column_stack([_Xb, _zc_cal, _zs_cal])
+                    _yw = _cal_df["p_wheel_fitted"].to_numpy()
+                    _reg = np.zeros((_Xw.shape[1], _Xw.shape[1]))
+                    _reg[-2, -2] = 60.0
+                    _reg[-1, -1] = 60.0
+                    try:
+                        _bw = np.linalg.solve(_Xw.T @ _Xw + _reg, _Xw.T @ _yw)
+                        _wn = float(_bw[-2])
+                        _we = float(_bw[-1])
+                        _wmag = float(np.hypot(_wn, _we))
+                        if _wmag > 3.5 and _wmag > 0:
+                            _wn *= 3.5 / _wmag
+                            _we *= 3.5 / _wmag
+                        _w_corr = _wn * _zc_cal + _we * _zs_cal
+                        all_wot.loc[_cal_mask, "p_wheel_fitted"] = all_wot.loc[_cal_mask, "p_wheel_fitted"].to_numpy() - _w_corr
+                        all_wot.loc[_cal_mask, "p_wheel_prior"] = all_wot.loc[_cal_mask, "p_wheel_prior"].to_numpy() - _w_corr
+                    except np.linalg.LinAlgError:
+                        pass
+
+        # 6. Reconstruct 250-RPM Bins (4,750–7,750 RPM standard, or adapted low-RPM window)
+        full_edges = np.arange(rpm_full_lo, rpm_top_edge + 1, 250)
+        full_centers = [int(c) for c in (full_edges[:-1] + 125)]
+        all_wot["full_bin"] = pd.cut(all_wot["rpm"], bins=full_edges, labels=full_centers, right=False)
+        wot_binned = all_wot.dropna(subset=["full_bin"]).copy()
+
+        # Spatially-degenerate single-heading top-RPM tail-bin regularization
+        _pop_centers = [c for c in full_centers if int((wot_binned["full_bin"] == c).sum()) >= 10]
+        if len(_pop_centers) >= 3:
+            _top_b = _pop_centers[-1]
+            _prev_b = _pop_centers[-2]
+            _prev2_b = _pop_centers[-3]
+            _sub_top = wot_binned[wot_binned["full_bin"] == _top_b]
+            _sub_prev = wot_binned[wot_binned["full_bin"] == _prev_b]
+            _sub_prev2 = wot_binned[wot_binned["full_bin"] == _prev2_b]
+            _h_top = float(np.hypot(_sub_top["hdg_sin"].mean(), _sub_top["hdg_cos"].mean()))
+            _m_top = float(_sub_top["p_wheel_fitted"].mean())
+            _m_plat = float(
+                (_sub_prev["p_wheel_fitted"].sum() + _sub_prev2["p_wheel_fitted"].sum())
+                / max(len(_sub_prev) + len(_sub_prev2), 1)
+            )
+            if _h_top >= 0.90 and len(_sub_top) < 0.80 * len(_sub_prev) and _m_top > _m_plat:
+                _w_keep = max(0.0, min(1.0, (1.0 - _h_top) / 0.10))
+                _delta_top = (_m_top - _m_plat) * (1.0 - _w_keep)
+                wot_binned.loc[wot_binned["full_bin"] == _top_b, "p_wheel_fitted"] -= _delta_top
+                all_wot.loc[all_wot["full_bin"] == _top_b, "p_wheel_fitted"] -= _delta_top
+
+        grp_all = wot_binned.groupby("full_bin", observed=True)["p_wheel_fitted"].agg(["count", "mean", "std"])
+        grp_gear = wot_binned.pivot_table(
+            index="full_bin", columns="gear", values="p_wheel_fitted", aggfunc=["count", "mean"], observed=True
+        )
+
+        # Determine Peak RPM bin among populated bins (>= 10 samples)
+        pop_bins = grp_all[grp_all["count"] >= 10]
+        if len(pop_bins) == 0:
+            pop_bins = grp_all[grp_all["count"] >= 1]
+        if len(pop_bins) == 0:
+            raise ValueError(
+                "Insufficient full-throttle RPM coverage found to reconstruct a wheel horsepower curve."
+            )
+        peak_rpm_bin = int(pop_bins["mean"].idxmax())
+        peak_spec_w_kg = float(grp_all.loc[peak_rpm_bin, "mean"])
+        peak_spec_se = float(grp_all.loc[peak_rpm_bin, "std"] / np.sqrt(max(grp_all.loc[peak_rpm_bin, "count"], 1)))
+        if np.isnan(peak_spec_se):
+            peak_spec_se = 0.5
+
+        # NASA 6-Point Avg RPMs per Section 4.4 & 7: Peak - 2000, -1500, -1000, -500, Peak, Peak + 500
+        nasa_6pt_rpms = [peak_rpm_bin + offset for offset in (-2000, -1500, -1000, -500, 0, 500)]
+
+        dyno_bins = []
+        valid_x_rpm = []
+        valid_y_spec = []
+        valid_se_spec = []
+
+        for b_rpm in full_centers:
+            if b_rpm not in grp_all.index:
+                continue
+            cnt = int(grp_all.loc[b_rpm, "count"])
+            if cnt == 0:
+                continue
+            mean_spec = float(grp_all.loc[b_rpm, "mean"])
+            std_spec = float(grp_all.loc[b_rpm, "std"]) if cnt > 1 else 4.0
+            se_spec = std_spec / np.sqrt(cnt)
+
+            sub_b = wot_binned[wot_binned["full_bin"] == b_rpm]
+            v_mean_b = float(sub_b["v_ms"].mean())
+            v_cube_b = float((sub_b["v_ms"] ** 3).mean())
+            h_sin_b = float(sub_b["hdg_sin"].mean())
+            h_cos_b = float(sub_b["hdg_cos"].mean())
+
+            whp = mean_spec * w_kg_to_whp
+            ci_half = 1.96 * se_spec * w_kg_to_whp
+
+            def _gear_val(g_num: int) -> Tuple[Optional[float], int, Optional[float], Optional[float]]:
+                if ("count", g_num) in grp_gear.columns and b_rpm in grp_gear.index:
+                    gc = grp_gear.loc[b_rpm, ("count", g_num)]
+                    if pd.notna(gc) and int(gc) >= 3:
+                        gm = float(grp_gear.loc[b_rpm, ("mean", g_num)])
+                        sub_g = sub_b[sub_b["gear"] == g_num]
+                        gs = round(float(sub_g["hdg_sin"].mean()), 4) if len(sub_g) > 0 else None
+                        gco = round(float(sub_g["hdg_cos"].mean()), 4) if len(sub_g) > 0 else None
+                        return round(gm * w_kg_to_whp, 1), int(gc), gs, gco
+                return None, 0, None, None
+
+            g3_w, g3_c, g3_hs, g3_hc = _gear_val(3)
+            g4_w, g4_c, g4_hs, g4_hc = _gear_val(4)
+            g5_w, g5_c, g5_hs, g5_hc = _gear_val(5)
+            tq_factor = 5252.1131 / max(float(b_rpm), 1.0)
+            bhp_val = whp * crank_mult
+
+            dyno_bins.append(DynoBinPoint(
+                rpm=b_rpm,
+                p_spec_w_kg=round(mean_spec, 2),
+                p_spec_se_w_kg=round(se_spec, 2),
+                whp=round(whp, 1),
+                whp_ci_low=round(whp - ci_half, 1),
+                whp_ci_high=round(whp + ci_half, 1),
+                bhp=round(bhp_val, 1),
+                wtq_lbft=round(whp * tq_factor, 1),
+                wtq_ci_low=round((whp - ci_half) * tq_factor, 1),
+                wtq_ci_high=round((whp + ci_half) * tq_factor, 1),
+                ctq_lbft=round(bhp_val * tq_factor, 1),
+                sample_count=cnt,
+                is_nasa_6pt=(b_rpm in nasa_6pt_rpms),
+                v_mean_ms=round(v_mean_b, 3),
+                v_cube_mean=round(v_cube_b, 2),
+                hdg_sin=round(h_sin_b, 4),
+                hdg_cos=round(h_cos_b, 4),
+                gear3_whp=g3_w,
+                gear3_wtq=round(g3_w * tq_factor, 1) if g3_w is not None else None,
+                gear3_count=g3_c,
+                gear3_hdg_sin=g3_hs,
+                gear3_hdg_cos=g3_hc,
+                gear4_whp=g4_w,
+                gear4_wtq=round(g4_w * tq_factor, 1) if g4_w is not None else None,
+                gear4_count=g4_c,
+                gear4_hdg_sin=g4_hs,
+                gear4_hdg_cos=g4_hc,
+                gear5_whp=g5_w,
+                gear5_wtq=round(g5_w * tq_factor, 1) if g5_w is not None else None,
+                gear5_count=g5_c,
+                gear5_hdg_sin=g5_hs,
+                gear5_hdg_cos=g5_hc,
+            ))
+            valid_x_rpm.append(float(b_rpm))
+            valid_y_spec.append(mean_spec)
+            valid_se_spec.append(se_spec)
+
+        # Compute NASA 6-Point Avg strictly from primary flying-lap bins before any midrange torque backfill
+        fly_pchip_y = PchipInterpolator(valid_x_rpm, valid_y_spec) if len(valid_x_rpm) >= 3 else None
+        nasa_6pt_specs = []
+        for r in nasa_6pt_rpms:
+            if r in grp_all.index and int(grp_all.loc[r, "count"]) >= 1:
+                nasa_6pt_specs.append(float(grp_all.loc[r, "mean"]))
+            elif fly_pchip_y is not None:
+                nasa_6pt_specs.append(float(fly_pchip_y(np.clip(r, min(valid_x_rpm), max(valid_x_rpm)))))
+        nasa_6pt_spec_w_kg = float(np.mean(nasa_6pt_specs)) if nasa_6pt_specs else peak_spec_w_kg
+
+        # Midrange Torque Backfill for unlisted ('other') vehicles:
+        # Harvest clean straight-line WOT pulls below the flying-lap RPM floor from traffic/point-by,
+        # warm-up, or cool-down laps (and pre-4,750 RPM flying pulls) using the solved k_aero_fitted & 25m grade spline.
+        scatter_lo = 4750.0 if has_declared_gears else float(rpm_full_lo)
+        scatter_hi = 7750.0 if has_declared_gears else float(rpm_top_edge)
+        scatter_source = all_wot
+        if not has_declared_gears and len(pop_bins) > 0:
+            first_fly_pop_rpm = int(pop_bins.index.min())
+            backfill_lo = min(int(rpm_full_lo), 3750)
+            cand_centers = [
+                c for c in range(backfill_lo + 125, first_fly_pop_rpm, 250)
+                if (c not in grp_all.index or int(grp_all.loc[c, "count"]) < 10)
+            ]
+            if cand_centers:
+                upper_cut = float(first_fly_pop_rpm - 125)
+                mid_parts: List[pd.DataFrame] = []
+                fly_low = all_wot[
+                    (all_wot["rpm"] >= float(backfill_lo))
+                    & (all_wot["rpm"] < upper_cut)
+                    & (all_wot["p_wheel_fitted"] > 40.0)
+                    & (all_wot["p_wheel_fitted"] < 320.0)
+                ]
+                if len(fly_low) > 0:
+                    mid_parts.append(fly_low)
+                if aux_nonfly_wot_rows:
+                    aux_df = pd.concat(aux_nonfly_wot_rows, ignore_index=True)
+                    aux_df["p_wheel_fitted"] = aux_df["p_net_roll"] + k_aero_fitted * aux_df["aero_q"]
+                    aux_low = aux_df[
+                        (aux_df["rpm"] >= float(backfill_lo))
+                        & (aux_df["rpm"] < upper_cut)
+                        & (aux_df["p_wheel_fitted"] > 40.0)
+                        & (aux_df["p_wheel_fitted"] < 320.0)
+                    ]
+                    if len(aux_low) > 0:
+                        mid_parts.append(aux_low)
+                if mid_parts:
+                    mid_pool = pd.concat(mid_parts, ignore_index=True)
+                    min_sweep_pts = max(12, _round_half_up(1.2 * sample_rate_hz))
+                    bins_with_2plus = sum(
+                        1
+                        for c in cand_centers
+                        if int(((mid_pool["rpm"] >= c - 125) & (mid_pool["rpm"] < c + 125)).sum()) >= 2
+                    )
+                    if len(mid_pool) >= min_sweep_pts and bins_with_2plus >= 3:
+                        added_any = False
+                        by_rpm = {b.rpm: b for b in dyno_bins}
+                        exact_spec_by_rpm = {int(r): s for r, s in zip(valid_x_rpm, valid_y_spec)}
+                        exact_se_by_rpm = {int(r): se for r, se in zip(valid_x_rpm, valid_se_spec)}
+                        for b_rpm in cand_centers:
+                            strict_sub = mid_pool[(mid_pool["rpm"] >= b_rpm - 125) & (mid_pool["rpm"] < b_rpm + 125)]
+                            if len(strict_sub) == 0:
+                                continue
+                            eval_sub = (
+                                strict_sub
+                                if len(strict_sub) >= 8
+                                else mid_pool[(mid_pool["rpm"] >= b_rpm - 225) & (mid_pool["rpm"] < b_rpm + 225)]
+                            )
+                            cnt_m = len(eval_sub)
+                            if cnt_m < 5:
+                                continue
+                            mean_spec_m = float(eval_sub["p_wheel_fitted"].mean())
+                            std_spec_m = float(eval_sub["p_wheel_fitted"].std(ddof=1)) if cnt_m > 1 else 4.0
+                            se_spec_m = std_spec_m / np.sqrt(cnt_m)
+                            v_mean_m = float(eval_sub["v_ms"].mean())
+                            v_cube_m = float((eval_sub["v_ms"] ** 3).mean())
+                            h_sin_m = float(eval_sub["hdg_sin"].mean())
+                            h_cos_m = float(eval_sub["hdg_cos"].mean())
+                            whp_m = mean_spec_m * w_kg_to_whp
+                            ci_half_m = 1.96 * se_spec_m * w_kg_to_whp
+                            tq_factor_m = 5252.1131 / max(float(b_rpm), 1.0)
+                            bhp_m = whp_m * crank_mult
+
+                            def _mid_gear_val(g_num: int) -> Tuple[Optional[float], int, Optional[float], Optional[float]]:
+                                sg = eval_sub[eval_sub["gear"] == g_num]
+                                if len(sg) >= 3:
+                                    gm = float(sg["p_wheel_fitted"].mean())
+                                    return (
+                                        round(gm * w_kg_to_whp, 1),
+                                        int(len(sg)),
+                                        round(float(sg["hdg_sin"].mean()), 4),
+                                        round(float(sg["hdg_cos"].mean()), 4),
+                                    )
+                                return None, 0, None, None
+
+                            g3_w, g3_c, g3_hs, g3_hc = _mid_gear_val(3)
+                            g4_w, g4_c, g4_hs, g4_hc = _mid_gear_val(4)
+                            g5_w, g5_c, g5_hs, g5_hc = _mid_gear_val(5)
+                            by_rpm[b_rpm] = DynoBinPoint(
+                                rpm=b_rpm,
+                                p_spec_w_kg=round(mean_spec_m, 2),
+                                p_spec_se_w_kg=round(se_spec_m, 2),
+                                whp=round(whp_m, 1),
+                                whp_ci_low=round(whp_m - ci_half_m, 1),
+                                whp_ci_high=round(whp_m + ci_half_m, 1),
+                                bhp=round(bhp_m, 1),
+                                wtq_lbft=round(whp_m * tq_factor_m, 1),
+                                wtq_ci_low=round((whp_m - ci_half_m) * tq_factor_m, 1),
+                                wtq_ci_high=round((whp_m + ci_half_m) * tq_factor_m, 1),
+                                ctq_lbft=round(bhp_m * tq_factor_m, 1),
+                                sample_count=cnt_m,
+                                is_nasa_6pt=(b_rpm in nasa_6pt_rpms),
+                                v_mean_ms=round(v_mean_m, 3),
+                                v_cube_mean=round(v_cube_m, 2),
+                                hdg_sin=round(h_sin_m, 4),
+                                hdg_cos=round(h_cos_m, 4),
+                                gear3_whp=g3_w,
+                                gear3_wtq=round(g3_w * tq_factor_m, 1) if g3_w is not None else None,
+                                gear3_count=g3_c,
+                                gear3_hdg_sin=g3_hs,
+                                gear3_hdg_cos=g3_hc,
+                                gear4_whp=g4_w,
+                                gear4_wtq=round(g4_w * tq_factor_m, 1) if g4_w is not None else None,
+                                gear4_count=g4_c,
+                                gear4_hdg_sin=g4_hs,
+                                gear4_hdg_cos=g4_hc,
+                                gear5_whp=g5_w,
+                                gear5_wtq=round(g5_w * tq_factor_m, 1) if g5_w is not None else None,
+                                gear5_count=g5_c,
+                                gear5_hdg_sin=g5_hs,
+                                gear5_hdg_cos=g5_hc,
+                            )
+                            exact_spec_by_rpm[b_rpm] = mean_spec_m
+                            exact_se_by_rpm[b_rpm] = se_spec_m
+                            added_any = True
+                        if added_any:
+                            sorted_rpms = sorted(by_rpm.keys())
+                            dyno_bins = [by_rpm[k] for k in sorted_rpms]
+                            valid_x_rpm = [float(k) for k in sorted_rpms]
+                            valid_y_spec = [exact_spec_by_rpm[k] for k in sorted_rpms]
+                            valid_se_spec = [exact_se_by_rpm[k] for k in sorted_rpms]
+                            scatter_lo = float(backfill_lo)
+                            if aux_nonfly_wot_rows:
+                                scatter_source = pd.concat([mid_pool, all_wot], ignore_index=True)
+
+        # 50-RPM PCHIP Interpolated Curve
+        dyno_smooth = []
+        pchip_y = None
+        if len(valid_x_rpm) >= 3:
+            pchip_y = PchipInterpolator(valid_x_rpm, valid_y_spec)
+            pchip_se = PchipInterpolator(valid_x_rpm, valid_se_spec)
+            r_min = int(min(valid_x_rpm))
+            r_max = int(max(valid_x_rpm))
+            r_start = (r_min // 50) * 50
+            for r_50 in range(r_start, r_max + 1, 50):
+                if r_50 < r_min:
+                    continue
+                sp = float(pchip_y(r_50))
+                se = max(0.2, float(pchip_se(r_50)))
+                whp = sp * w_kg_to_whp
+                ci = 1.96 * se * w_kg_to_whp
+                bhp_50 = whp * crank_mult
+                tq_f50 = 5252.1131 / max(float(r_50), 1.0)
+                dyno_smooth.append(InterpolatedDynoPoint(
+                    rpm=r_50,
+                    p_spec_w_kg=round(sp, 2),
+                    whp=round(whp, 1),
+                    whp_ci_low=round(whp - ci, 1),
+                    whp_ci_high=round(whp + ci, 1),
+                    bhp=round(bhp_50, 1),
+                    wtq_lbft=round(whp * tq_f50, 1),
+                    wtq_ci_low=round((whp - ci) * tq_f50, 1),
+                    wtq_ci_high=round((whp + ci) * tq_f50, 1),
+                    ctq_lbft=round(bhp_50 * tq_f50, 1),
+                    is_nasa_6pt=(r_50 in nasa_6pt_rpms),
+                ))
+
+    # Decimated real straightaway WOT pull scatter points (up to ~220 points across RPM/Speed band)
+    scatter_band = scatter_source[
+        (scatter_source["rpm"] >= scatter_lo)
+        & (scatter_source["rpm"] <= scatter_hi)
+        & (scatter_source["p_wheel_fitted"] > 40.0)
+        & (scatter_source["p_wheel_fitted"] < 320.0)
     ]
     scatter_stride = max(1, len(scatter_band) // 220)
     wot_scatter_samples: List[WotScatterSample] = []
@@ -1215,7 +1927,7 @@ def solve_session_telemetry(
         rpm_s = _round_half_up(float(row_s["rpm"]))
         spec_s = float(row_s["p_wheel_fitted"])
         whp_s = spec_s * w_kg_to_whp
-        wtq_s = (whp_s * 5252.1131) / max(float(rpm_s), 1.0)
+        wtq_s = 0.0 if gps_only_mode else (whp_s * 5252.1131) / max(float(rpm_s), 1.0)
         wot_scatter_samples.append(WotScatterSample(
             rpm=rpm_s,
             p_spec_w_kg=round(spec_s, 2),
@@ -1224,14 +1936,6 @@ def solve_session_telemetry(
             gear=int(row_s["gear"]),
             lap=int(row_s["lap"]),
         ))
-
-    nasa_6pt_specs: List[float] = []
-    for r in nasa_6pt_rpms:
-        if r in grp_all.index and int(grp_all.loc[r, "count"]) >= 1:
-            nasa_6pt_specs.append(float(grp_all.loc[r, "mean"]))
-        elif pchip_y is not None:
-            nasa_6pt_specs.append(float(pchip_y(np.clip(r, min(valid_x_rpm), max(valid_x_rpm)))))
-    nasa_6pt_spec_w_kg = float(np.mean(nasa_6pt_specs)) if nasa_6pt_specs else peak_spec_w_kg
 
     peak_whp_exact = peak_spec_w_kg * w_kg_to_whp
     nasa_6pt_whp_exact = nasa_6pt_spec_w_kg * w_kg_to_whp
@@ -1270,6 +1974,11 @@ def solve_session_telemetry(
         lap_window_mode=resolved_win_mode,
         rpm_cal_lo=float(rpm_cal_lo),
         rpm_top_edge=float(rpm_top_edge),
+        sample_rate_hz=sample_rate_hz,
+        min_req_sats=min_req_sats,
+        gps_only_mode=gps_only_mode,
+        tps_is_fallback=tps_is_fallback,
+        obd_speed_fused=obd_speed_fused,
     )
     tamper_flagged = any(g.status == "FAIL" for g in gates)
 
@@ -1335,8 +2044,9 @@ def solve_session_telemetry(
     wot_med_dev = med_loop_err
     high_rpm_med_dev = med_loop_err
     if len(all_session_wot) > 0 and "gps_v_dev_pct" in all_session_wot.columns:
+        hr_thresh = 70.0 if gps_only_mode else 5750.0
         ws_sub = all_session_wot[(all_session_wot["v_ms"] >= 18.0) & (np.abs(all_session_wot["lat_g"]) <= 0.18)]["gps_v_dev_pct"].to_numpy()
-        hr_sub = all_session_wot[(all_session_wot["v_ms"] >= 22.0) & (all_session_wot["rpm"] >= 5750) & (np.abs(all_session_wot["lat_g"]) <= 0.18)]["gps_v_dev_pct"].to_numpy()
+        hr_sub = all_session_wot[(all_session_wot["v_ms"] >= 22.0) & (all_session_wot["rpm"] >= hr_thresh) & (np.abs(all_session_wot["lat_g"]) <= 0.18)]["gps_v_dev_pct"].to_numpy()
         if len(ws_sub) >= 15:
             wot_med_dev = float(np.median(ws_sub))
         if len(hr_sub) >= 12:
@@ -1351,9 +2061,13 @@ def solve_session_telemetry(
     solve_ms = (time.perf_counter() - t0) * 1000.0
 
     pop_dyno_bins = [b for b in dyno_bins if b.sample_count >= 5] or dyno_bins
-    peak_tq_bin = max(pop_dyno_bins, key=lambda b: b.wtq_lbft or 0.0) if pop_dyno_bins else None
-    mid_tq_bins = [b for b in pop_dyno_bins if 5250 <= b.rpm <= 7000] or pop_dyno_bins
-    avg_wtq = float(np.mean([b.wtq_lbft or 0.0 for b in mid_tq_bins])) if mid_tq_bins else 0.0
+    if gps_only_mode:
+        peak_tq_bin = None
+        avg_wtq_opt: Optional[float] = None
+    else:
+        peak_tq_bin = max(pop_dyno_bins, key=lambda b: b.wtq_lbft or 0.0) if pop_dyno_bins else None
+        mid_tq_bins = [b for b in pop_dyno_bins if 5250 <= b.rpm <= 7000] or pop_dyno_bins
+        avg_wtq_opt = round(float(np.mean([b.wtq_lbft or 0.0 for b in mid_tq_bins])), 1) if mid_tq_bins else 0.0
     norm_wind_dir = round(float(wind_dir_deg % 360.0), 1) if wind_dir_deg is not None else None
 
     compliance = ComplianceMetrics(
@@ -1379,7 +2093,7 @@ def solve_session_telemetry(
         peak_bhp_rounded=_round_half_up(peak_whp_exact * crank_mult),
         peak_wtq_lbft=round(peak_tq_bin.wtq_lbft or 0.0, 1) if peak_tq_bin else None,
         peak_wtq_rpm=peak_tq_bin.rpm if peak_tq_bin else None,
-        avg_wtq_lbft=round(avg_wtq, 1),
+        avg_wtq_lbft=avg_wtq_opt,
         nasa_6pt_rpms=nasa_6pt_rpms,
         nasa_6pt_spec_w_kg=round(nasa_6pt_spec_w_kg, 2),
         nasa_6pt_whp=round(nasa_6pt_whp_exact, 1),
@@ -1419,6 +2133,7 @@ def solve_session_telemetry(
         wot_samples=int(len(all_wot)),
         solve_time_ms=round(solve_ms, 1),
         chassis=chassis,
+        gps_only_mode=gps_only_mode,
         effective_cda_ref_m2=round(effective_cda_m2, 3),
         cda_bound_pct=round(bound_pct, 4),
         vision_override_active=has_vision_override,

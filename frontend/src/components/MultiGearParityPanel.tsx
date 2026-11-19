@@ -62,8 +62,41 @@ export const MultiGearParityPanel: React.FC<MultiGearParityPanelProps> = ({
   const g4Gamma = gear_clusters.find((c) => c.gear === 4)?.inertia_gamma;
   const g5Gamma = gear_clusters.find((c) => c.gear === 5)?.inertia_gamma;
 
+  const isGpsOnly = Boolean(data.gps_only_mode);
   const unitLabel =
     activeMetric === 'tq' ? `lb-ft (${modeMeta.shortLabel})` : `WHP (${modeMeta.shortLabel})`;
+
+  if (isGpsOnly) {
+    return (
+      <div className="impound-panel p-5 flex flex-col justify-between">
+        <div>
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+            <h3 className="text-sm font-semibold text-[#F1F5F9]">
+              Multi-Gear Power Check (3rd / 4th / 5th Gear)
+            </h3>
+            <span className="text-xs font-mono px-2.5 py-0.5 rounded-full bg-sky-500/15 border border-sky-500/35 text-sky-300">
+              GPS-Only WHP Mode
+            </span>
+          </div>
+          <p className="text-xs sm:text-sm text-[#94A3B8] leading-relaxed">
+            Multi-gear RPM overlap parity requires an OBD-II or CAN <strong className="text-[#E2E8F0]">Engine Speed (RPM)</strong> channel to separate 3rd, 4th, and 5th gear pulls at matched RPM.
+          </p>
+          <div className="mt-3 rounded-lg border border-[#1E293B] bg-[#0B0F17] p-3.5 text-xs text-[#CBD5E1] space-y-1.5">
+            <div>
+              <span className="text-[#94A3B8]">Aero Drag Anchor:</span>{' '}
+              <strong className="font-mono text-emerald-300">
+                Locked to {data.fitted_cda_m2.toFixed(3)} m² Cd·A Prior
+              </strong>{' '}
+              {data.vision_override_active ? '(Photo Vision Refined)' : `(${data.chassis.name})`}
+            </div>
+            <div className="text-[#94A3B8]">
+              Pair a Bluetooth/Wi-Fi OBD-II adapter (OBDLink MX+/CX, Veepeak) or Porsche Track Precision Wi-Fi on your next session to unlock 3rd/4th/5th gear parity &amp; Wheel Torque curves.
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="impound-panel p-4 flex flex-col">

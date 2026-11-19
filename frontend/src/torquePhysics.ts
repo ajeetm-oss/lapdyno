@@ -56,6 +56,8 @@ export interface TeamTorqueSummary {
   maxHeadroomLbFt: number;
   maxHeadroomRpm: number;
   overCapBinsCount: number;
+  minWotRpmFloor: number;
+  isHighRpmTrackBandOnly: boolean;
 }
 
 export function enrichInterpolatedDynoPoints(
@@ -63,13 +65,14 @@ export function enrichInterpolatedDynoPoints(
   acceptedWhpLimit: number
 ): EnrichedDynoPoint[] {
   return points.map((pt) => {
-    const wtq = pt.wtq_lbft ?? Number(hpToTorqueLbFt(pt.whp, pt.rpm).toFixed(1));
-    const wtqLow = pt.wtq_ci_low ?? Number(hpToTorqueLbFt(pt.whp_ci_low, pt.rpm).toFixed(1));
-    const wtqHigh = pt.wtq_ci_high ?? Number(hpToTorqueLbFt(pt.whp_ci_high, pt.rpm).toFixed(1));
-    const ctq = pt.ctq_lbft ?? Number(hpToTorqueLbFt(pt.bhp, pt.rpm).toFixed(1));
-    const capWtq = Number(hpToTorqueLbFt(acceptedWhpLimit, pt.rpm).toFixed(1));
+    const isSpeedMode = pt.wtq_lbft === undefined && pt.rpm < 300;
+    const wtq = isSpeedMode ? 0 : pt.wtq_lbft ?? Number(hpToTorqueLbFt(pt.whp, pt.rpm).toFixed(1));
+    const wtqLow = isSpeedMode ? 0 : pt.wtq_ci_low ?? Number(hpToTorqueLbFt(pt.whp_ci_low, pt.rpm).toFixed(1));
+    const wtqHigh = isSpeedMode ? 0 : pt.wtq_ci_high ?? Number(hpToTorqueLbFt(pt.whp_ci_high, pt.rpm).toFixed(1));
+    const ctq = isSpeedMode ? 0 : pt.ctq_lbft ?? Number(hpToTorqueLbFt(pt.bhp, pt.rpm).toFixed(1));
+    const capWtq = isSpeedMode ? 0 : Number(hpToTorqueLbFt(acceptedWhpLimit, pt.rpm).toFixed(1));
     const deltaWhp = Number((acceptedWhpLimit - pt.whp).toFixed(1));
-    const deltaWtq = Number((capWtq - wtq).toFixed(1));
+    const deltaWtq = isSpeedMode ? 0 : Number((capWtq - wtq).toFixed(1));
 
     return {
       rpm: pt.rpm,
@@ -87,7 +90,7 @@ export function enrichInterpolatedDynoPoints(
       delta_whp_to_cap: deltaWhp,
       delta_wtq_to_cap: deltaWtq,
       headroomBand: [wtq, Math.max(wtq, capWtq)],
-      overCapBand: wtq > capWtq ? [capWtq, wtq] : null,
+      overCapBand: !isSpeedMode && wtq > capWtq ? [capWtq, wtq] : null,
     };
   });
 }
@@ -97,29 +100,33 @@ export function enrichDynoBins(
   acceptedWhpLimit: number
 ): EnrichedBinPoint[] {
   return bins.map((b) => {
-    const wtq = b.wtq_lbft ?? Number(hpToTorqueLbFt(b.whp, b.rpm).toFixed(1));
-    const wtqLow = b.wtq_ci_low ?? Number(hpToTorqueLbFt(b.whp_ci_low, b.rpm).toFixed(1));
-    const wtqHigh = b.wtq_ci_high ?? Number(hpToTorqueLbFt(b.whp_ci_high, b.rpm).toFixed(1));
-    const ctq = b.ctq_lbft ?? Number(hpToTorqueLbFt(b.bhp, b.rpm).toFixed(1));
-    const g3Tq =
-      b.gear3_wtq !== undefined
-        ? b.gear3_wtq
-        : b.gear3_whp !== null
-        ? Number(hpToTorqueLbFt(b.gear3_whp, b.rpm).toFixed(1))
-        : null;
-    const g4Tq =
-      b.gear4_wtq !== undefined
-        ? b.gear4_wtq
-        : b.gear4_whp !== null
-        ? Number(hpToTorqueLbFt(b.gear4_whp, b.rpm).toFixed(1))
-        : null;
-    const g5Tq =
-      b.gear5_wtq !== undefined
-        ? b.gear5_wtq
-        : b.gear5_whp !== null
-        ? Number(hpToTorqueLbFt(b.gear5_whp, b.rpm).toFixed(1))
-        : null;
-    const capWtq = Number(hpToTorqueLbFt(acceptedWhpLimit, b.rpm).toFixed(1));
+    const isSpeedMode = b.wtq_lbft === undefined && b.rpm < 300;
+    const wtq = isSpeedMode ? 0 : b.wtq_lbft ?? Number(hpToTorqueLbFt(b.whp, b.rpm).toFixed(1));
+    const wtqLow = isSpeedMode ? 0 : b.wtq_ci_low ?? Number(hpToTorqueLbFt(b.whp_ci_low, b.rpm).toFixed(1));
+    const wtqHigh = isSpeedMode ? 0 : b.wtq_ci_high ?? Number(hpToTorqueLbFt(b.whp_ci_high, b.rpm).toFixed(1));
+    const ctq = isSpeedMode ? 0 : b.ctq_lbft ?? Number(hpToTorqueLbFt(b.bhp, b.rpm).toFixed(1));
+    const g3Tq = isSpeedMode
+      ? null
+      : b.gear3_wtq !== undefined
+      ? b.gear3_wtq
+      : b.gear3_whp !== null
+      ? Number(hpToTorqueLbFt(b.gear3_whp, b.rpm).toFixed(1))
+      : null;
+    const g4Tq = isSpeedMode
+      ? null
+      : b.gear4_wtq !== undefined
+      ? b.gear4_wtq
+      : b.gear4_whp !== null
+      ? Number(hpToTorqueLbFt(b.gear4_whp, b.rpm).toFixed(1))
+      : null;
+    const g5Tq = isSpeedMode
+      ? null
+      : b.gear5_wtq !== undefined
+      ? b.gear5_wtq
+      : b.gear5_whp !== null
+      ? Number(hpToTorqueLbFt(b.gear5_whp, b.rpm).toFixed(1))
+      : null;
+    const capWtq = isSpeedMode ? 0 : Number(hpToTorqueLbFt(acceptedWhpLimit, b.rpm).toFixed(1));
 
     return {
       ...b,
@@ -133,7 +140,7 @@ export function enrichDynoBins(
       cap_whp: acceptedWhpLimit,
       cap_wtq_lbft: capWtq,
       delta_whp_to_cap: Number((acceptedWhpLimit - b.whp).toFixed(1)),
-      delta_wtq_to_cap: Number((capWtq - wtq).toFixed(1)),
+      delta_wtq_to_cap: isSpeedMode ? 0 : Number((capWtq - wtq).toFixed(1)),
     };
   });
 }
@@ -214,8 +221,12 @@ export function computeTeamTorqueSummary(
   const peakWhp = Number((data.compliance.peak_whp * corrScale).toFixed(1));
   const whpMargin = Number((acceptedWhpLimit - peakWhp).toFixed(1));
 
-  const minMidRpm = evalPool[0]?.rpm ?? 5250;
-  const maxMidRpm = evalPool[evalPool.length - 1]?.rpm ?? 7000;
+  const isGpsOnly = Boolean(data.gps_only_mode);
+  const minMidRpm = evalPool[0]?.rpm ?? (isGpsOnly ? 65 : 5250);
+  const maxMidRpm = evalPool[evalPool.length - 1]?.rpm ?? (isGpsOnly ? 105 : 7000);
+  const minWotRpmFloor = pool[0] ? (isGpsOnly ? pool[0].rpm : Math.max(1000, pool[0].rpm - 125)) : 4750;
+  const resolvedPeakWtqRpm = peakTqBin ? peakTqBin.rpm : data.compliance.peak_rpm;
+  const isHighRpmTrackBandOnly = !isGpsOnly && (minWotRpmFloor >= 5500 || resolvedPeakWtqRpm >= 6250);
 
   return {
     acceptedWhpLimit,
@@ -223,19 +234,24 @@ export function computeTeamTorqueSummary(
     peakWhpRpm: data.compliance.peak_rpm,
     whpMarginToLimit: whpMargin,
     isWithinLimit: whpMargin >= -0.4,
-    peakWtqLbFt: peakTqBin ? peakTqBin.wtq_lbft : 0,
-    peakWtqCiHalf: peakTqBin
-      ? Number(((peakTqBin.wtq_ci_high - peakTqBin.wtq_lbft) || 0).toFixed(1))
-      : 0,
-    peakWtqRpm: peakTqBin ? peakTqBin.rpm : data.compliance.peak_rpm,
-    peakCrankTqLbFt: peakTqBin ? peakTqBin.ctq_lbft : 0,
-    midrangeAvgWtqLbFt: Number(avgWtq.toFixed(1)),
-    midrangeSpanLabel: `${minMidRpm.toLocaleString()}–${maxMidRpm.toLocaleString()} RPM`,
-    torqueEnvelopeUtilizationPct: Number(
-      Math.min(100, Math.max(0, (avgWtq / Math.max(avgCapWtq, 1)) * 100)).toFixed(1)
-    ),
+    peakWtqLbFt: !isGpsOnly && peakTqBin ? peakTqBin.wtq_lbft : 0,
+    peakWtqCiHalf:
+      !isGpsOnly && peakTqBin
+        ? Number(((peakTqBin.wtq_ci_high - peakTqBin.wtq_lbft) || 0).toFixed(1))
+        : 0,
+    peakWtqRpm: resolvedPeakWtqRpm,
+    peakCrankTqLbFt: !isGpsOnly && peakTqBin ? peakTqBin.ctq_lbft : 0,
+    midrangeAvgWtqLbFt: isGpsOnly ? 0 : Number(avgWtq.toFixed(1)),
+    midrangeSpanLabel: isGpsOnly
+      ? `${minMidRpm}–${maxMidRpm} mph`
+      : `${minMidRpm.toLocaleString()}–${maxMidRpm.toLocaleString()} RPM`,
+    torqueEnvelopeUtilizationPct: isGpsOnly
+      ? 0
+      : Number(Math.min(100, Math.max(0, (avgWtq / Math.max(avgCapWtq, 1)) * 100)).toFixed(1)),
     maxHeadroomLbFt: bestHeadroomBin ? Math.max(0, bestHeadroomBin.delta_wtq_to_cap) : 0,
     maxHeadroomRpm: bestHeadroomBin ? bestHeadroomBin.rpm : minMidRpm,
     overCapBinsCount,
+    minWotRpmFloor,
+    isHighRpmTrackBandOnly,
   };
 }

@@ -503,6 +503,8 @@ def test_round2_all_chassis_gate05_gear_normalization():
     e46_rel4 = e46.declared_gear_ratios["4"] / e46.declared_gear_ratios["5"]
 
     for cid, ch in CHASSIS_DB.items():
+        if not ch.declared_gear_ratios:
+            continue
         r5 = ch.declared_gear_ratios["5"]
         rel3 = ch.declared_gear_ratios["3"] / r5
         rel4 = ch.declared_gear_ratios["4"] / r5
@@ -1155,6 +1157,669 @@ def test_vbox_sentinel_steer_bridge_multipath_and_three_vbox_convergence():
             solved_peaks.append(res.compliance.peak_whp)
     if len(solved_peaks) == 3:
         assert max(solved_peaks) - min(solved_peaks) <= 5.0
+
+
+def test_other_unlisted_chassis_profile_and_empirical_gears():
+    """Verify 'other' chassis option in catalog, custom make/model + vehicle category resolution,
+    empirical gear clustering without declared_gear_ratios, and clean GATE-01..06 audit."""
+    client = TestClient(app)
+    cat_resp = client.get("/api/catalog")
+    assert cat_resp.status_code == 200
+    chassis_ids = [c["id"] for c in cat_resp.json()["chassis_list"]]
+    assert "other" in chassis_ids
+
+    res_resp = client.post(
+        "/api/analyze/preset",
+        json={
+            "preset_id": "vbox_native_vbo",
+            "chassis_id": "other",
+            "target_class": "ST4",
+            "scale_weight_lbs": 2040.0,
+            "mod_factor": 0.0,
+            "ambient_temp_f": 61.0,
+            "baro_inhg": 29.95,
+            "humidity_pct": 45.0,
+            "tire_compound": "r_comp_200tw",
+            "cda_override_m2": 0.835,
+            "cda_bound_pct": 0.16,
+            "vision_override_label": "Lotus Elise/Exige (Series 2) (1 aero item)",
+            "custom_make_model": "Lotus Elise/Exige (Series 2)",
+            "custom_vehicle_category": "mid_engine_compact",
+        },
+    )
+    assert res_resp.status_code == 200
+    body = res_resp.json()
+    assert body["chassis"]["id"] == "other"
+    assert body["chassis"]["make_model"] == "Lotus Elise/Exige (Series 2)"
+    assert body["chassis"]["name"] == "Lotus Elise/Exige (Series 2)"
+    assert body["chassis"]["declared_gear_ratios"] == {}
+    assert body["chassis"]["drivetrain_loss_pct"] == 13.0
+    assert body["effective_cda_ref_m2"] == 0.835
+    assert len(body["gear_clusters"]) >= 2
+    assert body["compliance"]["peak_whp"] > 120.0
+    assert all(g["status"] == "PASS" for g in body["anticheat_gates"]), [
+        (g["gate_id"], g["status"], g["detail"]) for g in body["anticheat_gates"]
+    ]
+
+
+def test_zf8_8speed_turbo_m240i_four_wot_gears_and_mid_rpm_plateau():
+    """Verify unlisted ('other') 8-speed ZF8 turbo cars (e.g. ST4 BMW M240i shifting at 6,250 RPM
+    across Gears 3, 4, 5, and 6) cluster all 4 road-course gears, calibrate from 4,500 RPM upward,
+    recover true flat-plateau turbo WHP within 2%, and pass all 6 anti-cheat gates."""
+    import numpy as np
+    from copy import copy
+    from scipy.ndimage import gaussian_filter1d
+    from app.physics import CRR_VREF_MS, _compute_gear_inertia_gamma, compute_all_correction_factors
+
+    base_sess = load_directory_session(SONOMA_DIR)
+    zf8_ratios = [
+        (3, 59.6, _compute_gear_inertia_gamma(59.6)),
+        (4, 47.2, _compute_gear_inertia_gamma(47.2)),
+        (5, 36.5, _compute_gear_inertia_gamma(36.5)),
+        (6, 28.3, _compute_gear_inertia_gamma(28.3)),
+    ]
+
+    # Ground-truth ST4 B58 flat turbo plateau: ~285 SAE WHP from 4,500 to 6,250 RPM at 3,420 lbs, CdA = 1.08 m^2
+    true_whp_sae = 285.0
+    m_kg = 3420.0 * 0.45359237
+    sae_cf, _, _, rho_air = compute_all_correction_factors(77.0, 29.53, 31.0)
+    true_p_spec = (true_whp_sae / sae_cf) * 745.7 / m_kg
+    k_aero_true = (0.5 * rho_air * 1.08) / m_kg
+
+    remapped_laps = {}
+    for ln, df_lap in base_sess.laps.items():
+        d_copy = df_lap.copy()
+        t_arr = d_copy["time_s"].to_numpy()
+        vel_orig = d_copy["velocity_kmh"].to_numpy()
+        tps_arr = d_copy["tps_pct"].to_numpy()
+        brk_arr = d_copy["brake_bar"].to_numpy()
+        alt_smooth = gaussian_filter1d(d_copy["alt_m"].to_numpy().astype(float), sigma=2.5)
+        lat_g_arr = d_copy["lat_g"].to_numpy()
+
+        v_sim = vel_orig.copy() / 3.6
+        for idx in range(1, len(v_sim)):
+            dt = max(0.02, min(0.25, float(t_arr[idx] - t_arr[idx - 1])))
+            if tps_arr[idx] >= 95.0 and brk_arr[idx] < 0.4 and v_sim[idx - 1] > 12.0:
+                v_prev = v_sim[idx - 1]
+                v_kmh_prev = v_prev * 3.6
+                gamma = zf8_ratios[-1][2]
+                for _, r_g, gam_g in zf8_ratios:
+                    if v_kmh_prev * r_g <= 6250.0:
+                        gamma = gam_g
+                        break
+                ds = max(0.5, v_prev * dt)
+                sin_th = np.clip((alt_smooth[idx] - alt_smooth[idx - 1]) / ds, -0.12, 0.12)
+                crr_eff = 0.0195 + 0.0028 * ((v_prev / CRR_VREF_MS) ** 2)
+                a_resist = 9.80665 * sin_th + 0.08 * (lat_g_arr[idx] ** 2) * 9.80665 + crr_eff * 9.80665
+                dv_dt = ((true_p_spec / v_prev) - k_aero_true * (v_prev ** 2) - a_resist) / (1.0 + gamma)
+                v_sim[idx] = max(5.0, v_prev + dv_dt * dt)
+            else:
+                v_sim[idx] = vel_orig[idx] / 3.6
+
+        vel_kmh_sim = v_sim * 3.6
+        new_rpm = np.zeros_like(vel_kmh_sim)
+        for idx, v_kmh in enumerate(vel_kmh_sim):
+            if v_kmh < 25.0:
+                new_rpm[idx] = max(1400.0, v_kmh * 84.0)
+                continue
+            chosen_r = zf8_ratios[-1][1]
+            for _, r_g, _ in zf8_ratios:
+                if v_kmh * r_g <= 6250.0:
+                    chosen_r = r_g
+                    break
+            new_rpm[idx] = v_kmh * chosen_r
+
+        d_copy["velocity_kmh"] = vel_kmh_sim
+        d_copy["rpm"] = new_rpm
+        # Disable synthetic fuel sensor offset so pure 3,420 lbs mass matches ground truth
+        if "fuel_pct" in d_copy.columns:
+            d_copy["fuel_pct"] = np.nan
+        remapped_laps[ln] = d_copy
+
+    zf8_sess = copy(base_sess)
+    zf8_sess.laps = remapped_laps
+
+    res = solve_session_telemetry(
+        zf8_sess,
+        chassis_id="other",
+        target_class="ST4",
+        scale_weight_lbs=3420.0,
+        mod_factor=-0.4,
+        tire_compound="r_comp_200tw",
+        ambient_temp_f=77.0,
+        baro_inhg=29.53,
+        humidity_pct=31.0,
+        cda_override_m2=1.08,
+        cda_bound_pct=0.16,
+        use_dynamic_fuel_mass=False,
+        custom_make_model="BMW M240i (F22 Widebody)",
+        custom_vehicle_category="sports_coupe",
+    )
+
+    detected_gears = [c.gear for c in res.gear_clusters]
+    assert {3, 4, 5, 6}.issubset(set(detected_gears)), f"Expected gears 3..6 in {detected_gears}"
+    assert max(b.rpm for b in res.dyno_bins) <= 6500
+    assert any(4500 <= b.rpm <= 5000 and b.sample_count >= 10 for b in res.dyno_bins)
+    assert abs(res.compliance.peak_whp - true_whp_sae) / true_whp_sae <= 0.02, (
+        f"Expected ~{true_whp_sae} WHP, got peak={res.compliance.peak_whp:.2f} WHP"
+    )
+    assert abs(res.compliance.nasa_6pt_whp - true_whp_sae) / true_whp_sae <= 0.02, (
+        f"Expected ~{true_whp_sae} NASA 6-pt WHP, got {res.compliance.nasa_6pt_whp:.2f} WHP"
+    )
+    assert all(g.status == "PASS" for g in res.anticheat_gates), [
+        (g.gate_id, g.status, g.detail) for g in res.anticheat_gates
+    ]
+
+
+def test_unlisted_high_rpm_exige_top_edge_extension():
+    """Verify unlisted ('other') 8,250+ RPM cars extend rpm_top_edge above 7,750 RPM cleanly
+    without affecting any declared catalog cars."""
+    from copy import copy
+
+    base_sess = load_directory_session(SONOMA_DIR)
+    scaled_laps = {}
+    for ln, df_lap in base_sess.laps.items():
+        d_copy = df_lap.copy()
+        # Scale RPM by 1.10x (~8,350 RPM redline, e.g. 2ZZ-GE Lotus Exige / E92 M3 / GT3)
+        d_copy["rpm"] = d_copy["rpm"].to_numpy() * 1.10
+        scaled_laps[ln] = d_copy
+
+    hi_sess = copy(base_sess)
+    hi_sess.laps = scaled_laps
+
+    res = solve_session_telemetry(
+        hi_sess,
+        chassis_id="other",
+        target_class="ST3",
+        scale_weight_lbs=2050.0,
+        tire_compound="r_comp_200tw",
+        cda_override_m2=0.975,
+        custom_make_model="2006 Lotus Exige",
+        custom_vehicle_category="sports_coupe",
+    )
+
+    max_bin = max(b.rpm for b in res.dyno_bins)
+    assert max_bin >= 7875, f"Expected extended high-RPM bin >= 7875, got {max_bin}"
+    assert max_bin <= 8875
+    assert res.compliance.peak_rpm >= 7625
+
+
+def test_lotus_exige_midrange_torque_backfill_and_noise_guard():
+    """Simulate Nick's 2,050 lb Lotus Exige (241 WHP STD @ 7,375 RPM, 196 lb-ft STD @ 5,000 RPM)
+    with close-ratio C64 6-speed shifting 6,350..7,800 RPM on hot laps:
+      1) Hot laps only (+ isolated 4-sample out-lap blip) -> ~176 lb-ft @ ~6,625 RPM, blip rejected.
+      2) Adding ONE 4th-gear roll-on pull from 4,000 RPM on a slower warm-up/traffic lap ->
+         recovers ~196 lb-ft STD peak torque while keeping Peak WHP & NASA 6-pt WHP 100% unchanged."""
+    import numpy as np
+    from copy import copy
+    from scipy.ndimage import gaussian_filter1d
+    from app.physics import CRR_VREF_MS, _compute_gear_inertia_gamma, compute_all_correction_factors
+
+    base_sess = load_directory_session(SONOMA_DIR)
+    # Toyota C64 6-speed ratios (rpm / km/h): 3rd=56.1, 4th=44.1, 5th=34.7
+    c64_ratios = [
+        (3, 56.1, _compute_gear_inertia_gamma(56.1)),
+        (4, 44.1, _compute_gear_inertia_gamma(44.1)),
+        (5, 34.7, _compute_gear_inertia_gamma(34.7)),
+    ]
+    m_kg = 2050.0 * 0.45359237
+    sae_cf, std_cf, _, rho_air = compute_all_correction_factors(77.0, 29.53, 31.0)
+    k_aero_true = (0.5 * rho_air * 0.977) / m_kg
+
+    def lotus_std_whp_curve(rpm_val: float) -> float:
+        # 196 lb-ft STD plateau from 4,400..5,250 RPM, tapering smoothly to 241 WHP STD @ 7,375 RPM
+        if rpm_val <= 5250.0:
+            tq_std = 196.0
+            return (tq_std * rpm_val) / 5252.1131
+        if rpm_val <= 7400.0:
+            # Smoothly interpolate WHP from 196.0 @ 5,250 to 241.0 @ 7,400 (passes ~222.3 WHP / 176.2 lb-ft @ 6,625)
+            alpha = (rpm_val - 5250.0) / (7400.0 - 5250.0)
+            return 196.0 + alpha * (241.0 - 196.0)
+        return max(232.0, 241.0 - 0.012 * (rpm_val - 7400.0))
+
+    def build_lotus_session(include_warmup_sweep: bool):
+        laps_out = {}
+        sorted_lns = sorted(base_sess.laps.keys())
+        out_lap_ln = sorted_lns[0]  # First lap (excluded from session_flying_set!)
+        for ln in sorted_lns:
+            d_copy = base_sess.laps[ln].copy()
+            t_arr = d_copy["time_s"].to_numpy()
+            vel_orig = d_copy["velocity_kmh"].to_numpy()
+            tps_arr = d_copy["tps_pct"].to_numpy().copy()
+            brk_arr = d_copy["brake_bar"].to_numpy().copy()
+            alt_smooth = gaussian_filter1d(d_copy["alt_m"].to_numpy().astype(float), sigma=2.5)
+            lat_g_arr = d_copy["lat_g"].to_numpy()
+
+            is_warmup_sweep_lap = include_warmup_sweep and (ln == out_lap_ln)
+            v_sim = vel_orig.copy() / 3.6
+            new_rpm = np.zeros_like(v_sim)
+
+            # Find longest clean straightaway segment on out_lap_ln for a 4th-gear 4,000->7,200 RPM sweep
+            straight_mask = (np.abs(lat_g_arr) <= 0.14) & (d_copy["satellites"].to_numpy() >= 10)
+            sweep_start = -1
+            if ln == out_lap_ln:
+                best_len, cur_len, cur_s = 0, 0, 0
+                for ii, ok_s in enumerate(straight_mask):
+                    if ok_s:
+                        if cur_len == 0:
+                            cur_s = ii
+                        cur_len += 1
+                        if cur_len > best_len:
+                            best_len, sweep_start = cur_len, cur_s
+                    else:
+                        cur_len = 0
+
+            for idx in range(len(v_sim)):
+                if idx == 0:
+                    new_rpm[0] = 6600.0
+                    continue
+                dt = max(0.02, min(0.25, float(t_arr[idx] - t_arr[idx - 1])))
+                if is_warmup_sweep_lap and sweep_start >= 0 and sweep_start <= idx < sweep_start + 55:
+                    # Clean 4th-gear roll-on pull starting at 4,000 RPM (~90.7 km/h = 25.2 m/s)
+                    if idx == sweep_start:
+                        v_sim[idx] = (3950.0 / 44.1) / 3.6
+                    else:
+                        v_prev = v_sim[idx - 1]
+                        rpm_prev = v_prev * 3.6 * 44.1
+                        p_std = lotus_std_whp_curve(rpm_prev)
+                        p_spec = (p_std / std_cf) * 745.7 / m_kg
+                        ds = max(0.5, v_prev * dt)
+                        sin_th = np.clip((alt_smooth[idx] - alt_smooth[idx - 1]) / ds, -0.12, 0.12)
+                        crr_eff = 0.0195 + 0.0028 * ((v_prev / CRR_VREF_MS) ** 2)
+                        a_resist = 9.80665 * sin_th + 0.08 * (lat_g_arr[idx] ** 2) * 9.80665 + crr_eff * 9.80665
+                        dv_dt = ((p_spec / v_prev) - k_aero_true * (v_prev ** 2) - a_resist) / (1.0 + c64_ratios[1][2])
+                        v_sim[idx] = v_prev + dv_dt * dt
+                    tps_arr[idx] = 99.5
+                    brk_arr[idx] = 0.0
+                    new_rpm[idx] = v_sim[idx] * 3.6 * 44.1
+                    continue
+
+                if (not include_warmup_sweep) and ln == out_lap_ln and sweep_start >= 0 and sweep_start <= idx < sweep_start + 9:
+                    # Isolated 0.9s single-bin blip at ~4,500 RPM with artificially inflated dv/dt (noise guard test!)
+                    v_sim[idx] = (4500.0 / 44.1) / 3.6 + 0.8 * (idx - sweep_start) * dt
+                    tps_arr[idx] = 99.0
+                    brk_arr[idx] = 0.0
+                    new_rpm[idx] = v_sim[idx] * 3.6 * 44.1
+                    continue
+
+                if tps_arr[idx] >= 95.0 and brk_arr[idx] < 0.4 and v_sim[idx - 1] > 18.0:
+                    v_prev = v_sim[idx - 1]
+                    v_kmh_prev = max(117.0, v_prev * 3.6)  # Keep hot-lap WOT strictly >= 6,550 RPM in C64 gears
+                    v_prev = v_kmh_prev / 3.6
+                    chosen_r, gamma = c64_ratios[1][1], c64_ratios[1][2]
+                    for _, r_g, gam_g in c64_ratios:
+                        if 6550.0 <= v_kmh_prev * r_g <= 7950.0:
+                            chosen_r, gamma = r_g, gam_g
+                            break
+                    rpm_prev = max(6550.0, min(7950.0, v_kmh_prev * chosen_r))
+                    p_std = lotus_std_whp_curve(rpm_prev)
+                    p_spec = (p_std / std_cf) * 745.7 / m_kg
+                    ds = max(0.5, v_prev * dt)
+                    sin_th = np.clip((alt_smooth[idx] - alt_smooth[idx - 1]) / ds, -0.12, 0.12)
+                    crr_eff = 0.0195 + 0.0028 * ((v_prev / CRR_VREF_MS) ** 2)
+                    a_resist = 9.80665 * sin_th + 0.08 * (lat_g_arr[idx] ** 2) * 9.80665 + crr_eff * 9.80665
+                    dv_dt = ((p_spec / v_prev) - k_aero_true * (v_prev ** 2) - a_resist) / (1.0 + gamma)
+                    v_sim[idx] = v_prev + dv_dt * dt
+                    new_rpm[idx] = v_sim[idx] * 3.6 * chosen_r
+                else:
+                    v_sim[idx] = max(20.0, vel_orig[idx] / 3.6)
+                    v_kmh = v_sim[idx] * 3.6
+                    chosen_r = c64_ratios[0][1] if v_kmh < 135.0 else (c64_ratios[1][1] if v_kmh < 172.0 else c64_ratios[2][1])
+                    new_rpm[idx] = np.clip(v_kmh * chosen_r, 4200.0, 7700.0)
+
+            d_copy["velocity_kmh"] = v_sim * 3.6
+            d_copy["rpm"] = new_rpm
+            d_copy["tps_pct"] = tps_arr
+            d_copy["brake_bar"] = brk_arr
+            if "fuel_pct" in d_copy.columns:
+                d_copy["fuel_pct"] = np.nan
+            laps_out[ln] = d_copy
+
+        s_out = copy(base_sess)
+        s_out.laps = laps_out
+        return s_out
+
+    # 1. Hot laps only (+ noisy 0.9s single-bin blip on out-lap): blip rejected, torque stays in upper band
+    res_hot_only = solve_session_telemetry(
+        build_lotus_session(include_warmup_sweep=False),
+        chassis_id="other",
+        target_class="ST3",
+        scale_weight_lbs=2050.0,
+        tire_compound="r_comp_200tw",
+        ambient_temp_f=77.0,
+        baro_inhg=29.53,
+        humidity_pct=31.0,
+        cda_override_m2=0.977,
+        use_dynamic_fuel_mass=False,
+        custom_make_model="Lotus Elise/Exige (Series 2)",
+        custom_vehicle_category="mid_engine_compact",
+    )
+    std_scale = res_hot_only.compliance.std_factor / res_hot_only.compliance.sae_j1349_factor
+    hot_peak_whp_std = res_hot_only.compliance.peak_whp * std_scale
+    hot_peak_wtq_std = (res_hot_only.compliance.peak_wtq_lbft or 0.0) * std_scale
+    assert abs(hot_peak_whp_std - 241.0) / 241.0 <= 0.025, f"Got {hot_peak_whp_std:.1f} STD WHP"
+    assert min(b.rpm for b in res_hot_only.dyno_bins) >= 6000, "Out-lap single-bin 4,500 RPM blip must be rejected"
+    assert 170.0 <= hot_peak_wtq_std <= 185.0, f"Expected ~176 lb-ft in-band, got {hot_peak_wtq_std:.1f}"
+
+    # 2. With ONE 4th-gear warm-up lap sweep from 4,000 RPM: Peak WHP unchanged, Peak Torque recovers ~196 lb-ft STD!
+    res_with_sweep = solve_session_telemetry(
+        build_lotus_session(include_warmup_sweep=True),
+        chassis_id="other",
+        target_class="ST3",
+        scale_weight_lbs=2050.0,
+        tire_compound="r_comp_200tw",
+        ambient_temp_f=77.0,
+        baro_inhg=29.53,
+        humidity_pct=31.0,
+        cda_override_m2=0.977,
+        use_dynamic_fuel_mass=False,
+        custom_make_model="Lotus Elise/Exige (Series 2)",
+        custom_vehicle_category="mid_engine_compact",
+    )
+    assert res_with_sweep.compliance.peak_whp == res_hot_only.compliance.peak_whp
+    assert res_with_sweep.compliance.nasa_6pt_whp == res_hot_only.compliance.nasa_6pt_whp
+    sweep_peak_wtq_std = (res_with_sweep.compliance.peak_wtq_lbft or 0.0) * std_scale
+    assert abs(sweep_peak_wtq_std - 196.0) / 196.0 <= 0.03, (
+        f"Expected ~196 lb-ft STD after warm-up sweep backfill, got {sweep_peak_wtq_std:.1f} lb-ft"
+    )
+    assert (res_with_sweep.compliance.peak_wtq_rpm or 9999) <= 5375
+
+
+def test_dead_tps_wire_and_4hz_gps_only_lotus_xrk():
+    """Verify:
+    1) Dead/unconnected analog TPS wire ('Throttle' = -4.9%) is automatically skipped in favor of
+       live 'ECU_ThrottlePos' (0..100%), while 0..91% TPS spoofing still triggers GATE-01.
+    2) Real 4 Hz GPS-only Lotus Elise/Exige .XRK (if present) includes all 6 flying laps,
+       selects ECU_ThrottlePos, passes all 6 anti-cheat gates, and recovers post-shift 6,375 RPM torque."""
+    from pathlib import Path
+    import pandas as pd
+    from app.parsers import _map_and_normalize_dataframe
+
+    # 1. Always-on CI check: dead 'Throttle' (-4.9%) vs live 'ECU_ThrottlePos' (0..100%)
+    df_dual = pd.DataFrame({
+        "Time": [i * 0.25 for i in range(60)],
+        "GPS Speed": [80.0 + i * 1.2 for i in range(60)],
+        "GPS Latitude": [39.538 + i * 0.0001 for i in range(60)],
+        "GPS Longitude": [-122.331 + i * 0.0001 for i in range(60)],
+        "ECU_RPM": [5000.0 + i * 45.0 for i in range(60)],
+        "Throttle_": [-4.89 for _ in range(60)],
+        "ECU_ThrottlePos": [0.0 if i < 10 else 99.5 for i in range(60)],
+    })
+    norm_dual, maps_dual = _map_and_normalize_dataframe(df_dual, {})
+    tps_map = next(m for m in maps_dual if m.canonical_name == "Throttle Position")
+    assert tps_map.source_column == "ECU_ThrottlePos"
+    assert float(norm_dual["tps_pct"].max()) >= 99.0
+
+    # 2. Real uploaded Lotus Elise/Exige Thunderhill 4 Hz .XRK verification
+    lotus_zip = Path(
+        "/Users/ajeet/.gemini/antigravity/brain/9dfa7302-09d5-4df4-a81d-4c04b6de6986/.user_uploaded/media_1795044832848_a3ffd71b.zip"
+    )
+    if lotus_zip.is_file():
+        sess = load_uploaded_bytes(lotus_zip.read_bytes(), "Lotus_Elise_THill_EST_BY_c_1251.xrk.zip")
+        res = solve_session_telemetry(
+            sess,
+            chassis_id="other",
+            target_class="ST4",
+            scale_weight_lbs=2040.0,
+            tire_compound="r_comp_200tw",
+            cda_override_m2=0.977,
+            cda_bound_pct=0.18,
+            custom_make_model="Lotus Elise/Exige (Series 2)",
+            custom_vehicle_category="mid_engine_compact",
+        )
+        assert res.flying_laps_count == 6
+        assert res.wot_samples >= 115
+        assert res.compliance.tamper_flagged is False
+        assert all(g.status == "PASS" for g in res.anticheat_gates), [
+            (g.gate_id, g.status, g.detail) for g in res.anticheat_gates
+        ]
+        std_scale = res.compliance.std_factor / res.compliance.sae_j1349_factor
+        assert (res.compliance.peak_wtq_lbft or 0.0) * std_scale >= 185.0
+
+
+def test_enthusiast_ptpa_trackaddict_harrys_trackattack_formats():
+    """Verify Porsche Track Precision App, TrackAddict, Harry's LapTimer (.zip w/ summary DB),
+    Track Attack, and OBD-II PID 0x11 clamped throttle (14..84% -> 0..100%) auto-normalization."""
+    import io
+    import zipfile
+    import numpy as np
+    import pandas as pd
+
+    rb_path = os.path.join(SAMPLE_DIR, "RaceBox_Pro_Sonoma.csv")
+    df_rb = pd.read_csv(rb_path, skiprows=[0, 2])
+
+    # 1. Porsche Track Precision App semicolon CSV (camelCase OEM CAN headers)
+    ptpa_df = pd.DataFrame({
+        "sessionTime": df_rb["Time"],
+        "velocity": df_rb["Speed"],
+        "gpsLatitude": df_rb["Latitude"],
+        "gpsLongitude": df_rb["Longitude"],
+        "gpsAltitude": df_rb["Altitude"],
+        "satellites": df_rb["Satellites"],
+        "engineSpeed": df_rb["RPM"],
+        "pedalForce": df_rb["Throttle"],
+        "brakePressure": df_rb["Brake_Pressure"],
+        "steeringAngle": df_rb["Steering_Angle"],
+    })
+    ptpa_bytes = ("# Porsche Track Precision App Export\n" + ptpa_df.to_csv(sep=";", index=False)).encode("utf-8")
+    sess_ptpa = load_uploaded_bytes(ptpa_bytes, "PTPA_992_GT3_Sonoma.csv")
+    assert sess_ptpa.detected_platform == "Porsche Track Precision (CSV)"
+    res_ptpa = solve_session_telemetry(sess_ptpa, chassis_id="bmw_e36_e46_m3", target_class="ST3", scale_weight_lbs=3095.0)
+    assert res_ptpa.gps_only_mode is False
+    assert abs(res_ptpa.compliance.peak_whp - 297.37) <= 2.5
+    assert all(g.status == "PASS" for g in res_ptpa.anticheat_gates)
+
+    # 2. TrackAddict .VBO with OBD-II PID 0x11 Absolute Throttle clamped 14%..84%
+    vbo_path = os.path.join(SAMPLE_DIR, "Sonoma_VBOX0036_Native.vbo")
+    with open(vbo_path, "r", encoding="utf-8") as vf:
+        vbo_text = vf.read()
+    vbo_mod = (
+        vbo_text.replace("[header]", "[comments]\nRecorded by TrackAddict iOS v4.9\n\n[header]", 1)
+        .replace("Engine_Speed", "obdrpm")
+        .replace("Throttle_Position", "abs_tps")
+    )
+    lines = vbo_mod.splitlines()
+    out_vbo = []
+    in_data = False
+    tps_col_idx = 8  # 0-based index of abs_tps in Sonoma_VBOX0036_Native.vbo
+    for ln in lines:
+        s = ln.strip()
+        if s.lower() == "[data]":
+            in_data = True
+            out_vbo.append(ln)
+            continue
+        if in_data and s:
+            parts = s.split()
+            if len(parts) > tps_col_idx:
+                raw_tps = float(parts[tps_col_idx])
+                clamped_tps = 14.0 + 0.70 * np.clip(raw_tps, 0.0, 100.0)  # 14.0% idle .. 84.0% WOT
+                parts[tps_col_idx] = f"{clamped_tps:.2f}"
+                out_vbo.append(" ".join(parts))
+                continue
+        out_vbo.append(ln)
+
+    sess_ta = load_uploaded_bytes("\n".join(out_vbo).encode("utf-8"), "TrackAddict_Sonoma.vbo")
+    assert sess_ta.detected_platform == "TrackAddict (.VBO)"
+    tps_mapping = next(m for m in sess_ta.channel_mappings if m.canonical_name == "Throttle Position")
+    assert "OBD Abs TPS -> 0-100%" in tps_mapping.source_column
+    res_ta = solve_session_telemetry(sess_ta, chassis_id="bmw_e36_e46_m3", target_class="ST3", scale_weight_lbs=3095.0)
+    assert abs(res_ta.compliance.peak_whp - 298.0) <= 2.0
+    assert all(g.status == "PASS" for g in res_ta.anticheat_gates)
+
+    # 3. Harry's LapTimer multi-CSV .zip (filters LapTimerDB.csv summary table and loads LapTimerGPSRecDB.csv)
+    zbuf = io.BytesIO()
+    with zipfile.ZipFile(zbuf, "w") as zf:
+        zf.writestr("LapTimerDB.csv", "Index,Date,Track,BestLap\n1,2026-11-08,Sonoma,1:46.30\n")
+        hlt_csv = df_rb.rename(columns={"Time": "TIME_LAP", "Speed": "SPEED_KPH", "RPM": "OBD_RPM", "Throttle": "OBD_TPS"}).to_csv(index=False)
+        zf.writestr("LapTimerGPSRecDB.csv", hlt_csv)
+    sess_hlt = load_uploaded_bytes(zbuf.getvalue(), "HarrysLapTimer_Export.zip")
+    assert "Harry's LapTimer" in sess_hlt.detected_platform
+    res_hlt = solve_session_telemetry(sess_hlt, chassis_id="bmw_e36_e46_m3", target_class="ST3", scale_weight_lbs=3095.0)
+    assert abs(res_hlt.compliance.peak_whp - 296.5) <= 1.5
+
+    # 4. Track Attack .VBO platform detection
+    ta_attack_vbo = vbo_text.replace("[header]", "[comments]\nTrack Attack App Export\n\n[header]", 1)
+    sess_atk = load_uploaded_bytes(ta_attack_vbo.encode("utf-8"), "TrackAttack_Session.vbo")
+    assert sess_atk.detected_platform == "Track Attack (.VBO)"
+
+
+def test_slow_bluetooth_elm327_stepped_rpm_and_latency_compensation():
+    """Simulate a 4 Hz stepped Bluetooth ELM327 OBD-II RPM stream with 250 ms lag on 20 Hz GPS."""
+    import numpy as np
+
+    motec_path = os.path.join(SAMPLE_DIR, "MoTeC_i2Pro_Sonoma_ST4_M3.csv")
+    with open(motec_path, "rb") as f:
+        sess = load_uploaded_bytes(f.read(), "MoTeC_i2Pro_Sonoma_ST4_M3.csv")
+    assert sess.sample_rate_hz == 20.0
+
+    # Inject 250 ms lag (5 samples at 20 Hz) + 4 Hz zero-order-hold staircase on RPM
+    for ln, d in sess.laps.items():
+        rpm_orig = d["rpm"].to_numpy().copy()
+        rpm_lagged = np.concatenate([np.full(5, rpm_orig[0]), rpm_orig[:-5]])
+        idx_hold = (np.arange(len(rpm_lagged)) // 5) * 5
+        d["rpm"] = rpm_lagged[idx_hold]
+
+    res = solve_session_telemetry(
+        sess,
+        chassis_id="bmw_e36_e46_m3",
+        target_class="ST3",
+        scale_weight_lbs=3095.0,
+    )
+    assert res.gps_only_mode is False
+    assert abs(res.compliance.peak_whp - 292.8) / 292.8 <= 0.025
+    assert all(g.status == "PASS" for g in res.anticheat_gates), [
+        (g.gate_id, g.status, g.detail) for g in res.anticheat_gates
+    ]
+
+
+def test_gps_only_whp_mode_no_obd_and_blank_rpm_template():
+    """Verify >= 8 Hz GPS-Only WHP Mode reconstructs Peak WHP within 2% of Dynojet with zero OBD channels."""
+    import pandas as pd
+
+    rb_path = os.path.join(SAMPLE_DIR, "RaceBox_Pro_Sonoma.csv")
+    df_rb = pd.read_csv(rb_path, skiprows=[0, 2])
+
+    # Pure GPS-only CSV (Time, Speed, Latitude, Longitude, Altitude, Satellites — plus blank OBD_RPM template column)
+    gps_df = pd.DataFrame({
+        "Time": df_rb["Time"],
+        "Speed": df_rb["Speed"],
+        "Latitude": df_rb["Latitude"],
+        "Longitude": df_rb["Longitude"],
+        "Altitude": df_rb["Altitude"],
+        "Satellites": df_rb["Satellites"],
+        "OBD_RPM": ["" for _ in range(len(df_rb))],
+    })
+    sess_gps = load_uploaded_bytes(gps_df.to_csv(index=False).encode("utf-8"), "TrackAddict_GPS_Only_10Hz.csv")
+    rpm_map = next(m for m in sess_gps.channel_mappings if m.canonical_name == "Engine Speed")
+    assert rpm_map.status == "fallback"
+
+    res_gps = solve_session_telemetry(
+        sess_gps,
+        chassis_id="bmw_e36_e46_m3",
+        target_class="ST3",
+        scale_weight_lbs=3095.0,
+    )
+    assert res_gps.gps_only_mode is True
+    assert res_gps.compliance.peak_wtq_lbft is None
+    assert res_gps.compliance.peak_wtq_rpm is None
+    assert 60 <= res_gps.compliance.peak_rpm <= 125  # Road speed (mph) in GPS-Only Mode
+    assert abs(res_gps.compliance.peak_whp - 297.37) / 297.37 <= 0.02
+    assert all(b.wtq_lbft is None for b in res_gps.dyno_bins)
+    assert all(p.wtq_lbft is None for p in res_gps.dyno_smooth_50rpm)
+    assert len(res_gps.dyno_smooth_50rpm) >= 20
+    assert res_gps.dyno_smooth_50rpm[1].rpm - res_gps.dyno_smooth_50rpm[0].rpm == 1
+    assert all(g.status == "PASS" for g in res_gps.anticheat_gates), [
+        (g.gate_id, g.status, g.detail) for g in res_gps.anticheat_gates
+    ]
+
+
+def test_low_hz_bare_phone_and_sub_8hz_gps_only_guards():
+    """Verify <3 Hz bare-phone GPS and <8 Hz GPS-Only sessions fail with clear hardware guidance."""
+    import pandas as pd
+
+    rb_path = os.path.join(SAMPLE_DIR, "RaceBox_Pro_Sonoma.csv")
+    df_rb = pd.read_csv(rb_path, skiprows=[0, 2])
+
+    # 1. 1.0 Hz bare-phone GPS (every 10th row of 10 Hz log)
+    df_1hz = df_rb.iloc[::10].reset_index(drop=True)
+    sess_1hz = load_uploaded_bytes(df_1hz.to_csv(index=False).encode("utf-8"), "BarePhone_1Hz.csv")
+    with pytest.raises(ValueError, match=r"GPS update rate is too low.*1\.0 Hz"):
+        solve_session_telemetry(sess_1hz, chassis_id="bmw_e36_e46_m3", target_class="ST3", scale_weight_lbs=3095.0)
+
+    # 2. 5.0 Hz GPS-Only (every 2nd row of 10 Hz log, stripped of RPM)
+    df_5hz_gps = df_rb.iloc[::2][["Time", "Speed", "Latitude", "Longitude", "Altitude", "Satellites"]].reset_index(drop=True)
+    sess_5hz_gps = load_uploaded_bytes(df_5hz_gps.to_csv(index=False).encode("utf-8"), "Sub8Hz_GPS_Only.csv")
+    with pytest.raises(ValueError, match=r"GPS-Only WHP Mode.*requires at least 8–10 Hz GPS"):
+        solve_session_telemetry(sess_5hz_gps, chassis_id="bmw_e36_e46_m3", target_class="ST3", scale_weight_lbs=3095.0)
+
+
+def test_trackaddict_imu_clocked_1hz_gps_and_obd_speed_fusion():
+    """Verify TrackAddict 20 Hz IMU + 1 Hz GPS_Update logs: bare-phone fails <3 Hz, while OBD speed+RPM fuses cleanly."""
+    import numpy as np
+    import pandas as pd
+
+    rb_path = os.path.join(SAMPLE_DIR, "RaceBox_Pro_Sonoma.csv")
+    df_10 = pd.read_csv(rb_path, skiprows=[0, 2])
+
+    # Upsample 10 Hz Sonoma baseline to 20 Hz IMU clock, holding GPS at 1 Hz (every 20th row) & OBD at 5 Hz (every 4th row)
+    n20 = len(df_10) * 2
+    idx10 = np.arange(n20) // 2
+    t20 = df_10["Time"].to_numpy()[0] + np.arange(n20) * 0.05
+    gps_upd = (np.arange(n20) % 20 == 0).astype(int)
+    gps_hold_idx = (np.arange(n20) // 20) * 10
+    gps_hold_idx = np.clip(gps_hold_idx, 0, len(df_10) - 1)
+    obd_hold_idx = (np.arange(n20) // 4) * 2
+    obd_hold_idx = np.clip(obd_hold_idx, 0, len(df_10) - 1)
+
+    # 1. Bare-phone 20 Hz IMU + 1 Hz GPS_Update with NO OBD -> must collapse to 1.0 Hz and trigger <3 Hz guard
+    df_bare = pd.DataFrame({
+        "Time": np.round(t20, 3),
+        "GPS_Update": gps_upd,
+        "Latitude": df_10["Latitude"].to_numpy()[gps_hold_idx],
+        "Longitude": df_10["Longitude"].to_numpy()[gps_hold_idx],
+        "Altitude (m)": df_10["Altitude"].to_numpy()[gps_hold_idx],
+        "Speed (MPH)": np.round(df_10["Speed"].to_numpy()[gps_hold_idx] / 1.609344, 2),
+        "Accel Y": df_10["GForceY"].to_numpy()[idx10],
+        "Brake (calculated)": (df_10["Brake_Pressure"].to_numpy()[idx10] >= 0.5).astype(int),
+    })
+    bare_bytes = ("# RaceRender Data: TrackAddict 4.8.2 on iOS\n" + df_bare.to_csv(index=False)).encode("utf-8")
+    sess_bare = load_uploaded_bytes(bare_bytes, "TrackAddict_iPhone_NoOBD.csv")
+    assert sess_bare.sample_rate_hz < 3.0
+    with pytest.raises(ValueError, match=r"GPS update rate is too low.*1\.0 Hz"):
+        solve_session_telemetry(sess_bare, chassis_id="bmw_e36_e46_m3", target_class="ST3", scale_weight_lbs=3095.0)
+
+    # 2. 20 Hz IMU + 1 Hz GPS_Update + 5 Hz OBDLink Vehicle Speed (0.985 tire factor) + RPM + PID 0x11 TPS (12..85.1%)
+    df_obd = df_bare.copy()
+    df_obd["OBD_Update"] = (np.arange(n20) % 4 == 0).astype(int)
+    df_obd["Engine Speed (RPM) *OBD"] = df_10["RPM"].to_numpy()[obd_hold_idx]
+    df_obd["Vehicle Speed (mph) *OBD"] = np.round((df_10["Speed"].to_numpy()[obd_hold_idx] / 1.609344) / 1.015, 3)
+    df_obd["Throttle Position (%) *OBD"] = np.round(12.0 + 0.731 * df_10["Throttle"].to_numpy()[obd_hold_idx], 2)
+    obd_bytes = ("# RaceRender Data: TrackAddict 4.8.2 on Android\n# Vehicle: #036 E46 M3\n" + df_obd.to_csv(index=False)).encode("utf-8")
+
+    sess_obd = load_uploaded_bytes(obd_bytes, "TrackAddict_OBDLink_Sonoma.csv")
+    assert sess_obd.sample_rate_hz == 10.0
+    assert any("GPS-Calibrated OBD" in m.source_column for m in sess_obd.channel_mappings)
+    res_obd = solve_session_telemetry(sess_obd, chassis_id="bmw_e36_e46_m3", target_class="ST3", scale_weight_lbs=3095.0)
+    assert res_obd.wot_samples >= 300
+    assert abs(res_obd.compliance.peak_whp - 297.37) / 297.37 <= 0.035
+    assert res_obd.compliance.tamper_flagged is False
+
+    # 3. Real RS3 TrackAddict logs if present in data/RS3
+    rs3_dir = os.path.join(REPO_ROOT, "data", "RS3")
+    thill_fp = os.path.join(rs3_dir, "Log-20240311-105846 Thunderhill - East - 2.03.743.csv")
+    vbo_fp = os.path.join(rs3_dir, "Log-20240309-221409 Laguna Seca - 1.42.304.vbo")
+    if os.path.isfile(thill_fp) and os.path.isfile(vbo_fp):
+        for r_fp in (thill_fp, vbo_fp):
+            with open(r_fp, "rb") as f:
+                s_rs3 = load_uploaded_bytes(f.read(), os.path.basename(r_fp))
+            r_rs3 = solve_session_telemetry(s_rs3, chassis_id="other", scale_weight_lbs=3750.0, target_class="ST2")
+            assert r_rs3.wot_samples >= 800
+            assert 300.0 <= r_rs3.compliance.peak_whp <= 365.0
+            assert r_rs3.compliance.tamper_flagged is False
+
+
+
+
 
 
 

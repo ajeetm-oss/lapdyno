@@ -234,12 +234,14 @@ export function computeDisputeSensitivityAudit(
   }
   maxSpreadWhp = Number(maxSpreadWhp.toFixed(1));
 
-  const gearSummary =
-    overlapBins > 0
-      ? `Gears ${gearsUsed.map((g) => `${g}${g === 3 ? 'rd' : 'th'}`).join(', ')} agree within ${maxSpreadWhp.toFixed(1)} WHP across ${overlapBins} shared RPM zones — confirming the aero drag model matches real on-track speed.`
-      : gearsUsed.length === 1
-      ? `Pulls were recorded primarily in ${gearsUsed[0]}${gearsUsed[0] === 3 ? 'rd' : 'th'} gear across ${analysis.wot_samples.toLocaleString()} full-throttle samples.`
-      : `Analyzed ${analysis.wot_samples.toLocaleString()} full-throttle samples across gears ${gearsUsed.join(', ')}.`;
+  const isGpsOnly = Boolean(analysis.gps_only_mode);
+  const gearSummary = isGpsOnly
+    ? `GPS-Only WHP Mode (${analysis.wot_samples.toLocaleString()} straightaway upper-envelope samples); aerodynamic drag locked to ${analysis.fitted_cda_m2.toFixed(3)} m² Cd·A prior.`
+    : overlapBins > 0
+    ? `Gears ${gearsUsed.map((g) => `${g}${g === 3 ? 'rd' : 'th'}`).join(', ')} agree within ${maxSpreadWhp.toFixed(1)} WHP across ${overlapBins} shared RPM zones — confirming the aero drag model matches real on-track speed.`
+    : gearsUsed.length === 1
+    ? `Pulls were recorded primarily in ${gearsUsed[0]}${gearsUsed[0] === 3 ? 'rd' : 'th'} gear across ${analysis.wot_samples.toLocaleString()} full-throttle samples.`
+    : `Analyzed ${analysis.wot_samples.toLocaleString()} full-throttle samples across gears ${gearsUsed.join(', ')}.`;
 
   const peakBin =
     analysis.dyno_bins.reduce(
@@ -281,10 +283,14 @@ export function computeDisputeSensitivityAudit(
     `Car & Setup: ${analysis.chassis.name} • ${baseWeight.toLocaleString()} lbs • ${baseTire?.shortLabel || 'Track Tire'}`,
     `Track & Weather: ${weatherLine}`,
     `--------------------------------------------------`,
-    `SAE J1349 WHEEL POWER & TORQUE (CF ${saeFactor.toFixed(3)}x):`,
-    `• Peak Wheel HP: ${analysis.compliance.peak_whp.toFixed(1)} WHP @ ${analysis.compliance.peak_rpm} RPM (±${confidenceHalfWidthWhp} HP repeatability)`,
-    `• Peak Wheel Torque: ${peakWtqLbFt.toFixed(1)} lb-ft @ ${peakWtqRpm} RPM (±${confidenceHalfWidthWtq} lb-ft repeatability)`,
-    `• Powerband Averages: ${analysis.compliance.nasa_6pt_whp.toFixed(1)} Avg WHP (${Math.min(...analysis.compliance.nasa_6pt_rpms)}–${Math.max(...analysis.compliance.nasa_6pt_rpms)} RPM) | ${midrangeAvgWtqLbFt.toFixed(1)} Midrange Avg lb-ft`,
+    `SAE J1349 WHEEL POWER${isGpsOnly ? ' (GPS-ONLY MODE)' : ' & TORQUE'} (CF ${saeFactor.toFixed(3)}x):`,
+    `• Peak Wheel HP: ${analysis.compliance.peak_whp.toFixed(1)} WHP @ ${analysis.compliance.peak_rpm} ${isGpsOnly ? 'mph' : 'RPM'} (±${confidenceHalfWidthWhp} HP repeatability)`,
+    isGpsOnly
+      ? `• Peak Wheel Torque: N/A (OBD-II/CAN Engine RPM required to compute Torque)`
+      : `• Peak Wheel Torque: ${peakWtqLbFt.toFixed(1)} lb-ft @ ${peakWtqRpm} RPM (±${confidenceHalfWidthWtq} lb-ft repeatability)`,
+    isGpsOnly
+      ? `• Powerband Average: ${analysis.compliance.nasa_6pt_whp.toFixed(1)} Avg WHP (${Math.min(...analysis.compliance.nasa_6pt_rpms)}–${Math.max(...analysis.compliance.nasa_6pt_rpms)} mph)`
+      : `• Powerband Averages: ${analysis.compliance.nasa_6pt_whp.toFixed(1)} Avg WHP (${Math.min(...analysis.compliance.nasa_6pt_rpms)}–${Math.max(...analysis.compliance.nasa_6pt_rpms)} RPM) | ${midrangeAvgWtqLbFt.toFixed(1)} Midrange Avg lb-ft`,
     `• Raw Uncorrected Track-Day Peak: ${standardsComparison[1].peak_whp} WHP | STD Shop Equivalent: ${standardsComparison[2].peak_whp} WHP`,
     `--------------------------------------------------`,
     `LOG INTEGRITY & SIGNAL VERIFICATION:`,
@@ -341,11 +347,15 @@ export function buildPresetExplanation(
       ? `warm or thin air (${analysis.compliance.ambient_temp_f.toFixed(0)}°F), so SAE J1349 scaled raw track power (${audit.standardsComparison[1].peak_whp} WHP) up to **${analysis.compliance.peak_whp.toFixed(1)} WHP** for a standard-day comparison`
       : `near-standard air (${analysis.compliance.ambient_temp_f.toFixed(0)}°F), so SAE J1349 (**${analysis.compliance.peak_whp.toFixed(1)} WHP**) and raw track power (${audit.standardsComparison[1].peak_whp} WHP) are nearly identical`;
 
+  const isGpsOnly = Boolean(analysis.gps_only_mode);
+  const xUnit = isGpsOnly ? 'mph' : 'RPM';
   if (preset === 'summary') {
     return [
       `### Plain-English Session Summary`,
-      `- **Headline Output:** **${analysis.compliance.peak_whp.toFixed(1)} Peak WHP** (@ ${analysis.compliance.peak_rpm.toLocaleString()} RPM) and **${audit.peakWtqLbFt.toFixed(1)} lb-ft Peak Wheel Torque** (@ ${audit.peakWtqRpm.toLocaleString()} RPM), with **${analysis.compliance.nasa_6pt_whp.toFixed(1)} Powerband Avg WHP** (${rpmMin.toLocaleString()}–${rpmMax.toLocaleString()} RPM) and **${audit.midrangeAvgWtqLbFt.toFixed(1)} lb-ft Midrange Avg Torque**.`,
-      `- **Sample Size & Repeatability:** Measured across **${analysis.flying_laps_count} full flying laps** and **${analysis.wot_samples.toLocaleString()} full-throttle data points** at **${analysis.track_name}**, giving a tight repeatability margin of **±${audit.confidenceHalfWidthWhp} HP** and **±${audit.confidenceHalfWidthWtq} lb-ft**.`,
+      isGpsOnly
+        ? `- **Headline Output (GPS-Only WHP Mode):** **${analysis.compliance.peak_whp.toFixed(1)} Peak WHP** (@ ${analysis.compliance.peak_rpm} mph) with **${analysis.compliance.nasa_6pt_whp.toFixed(1)} Powerband Avg WHP** (${rpmMin}–${rpmMax} mph). Pair an OBD-II adapter or OEM CAN Wi-Fi to unlock Wheel Torque & RPM curves.`
+        : `- **Headline Output:** **${analysis.compliance.peak_whp.toFixed(1)} Peak WHP** (@ ${analysis.compliance.peak_rpm.toLocaleString()} RPM) and **${audit.peakWtqLbFt.toFixed(1)} lb-ft Peak Wheel Torque** (@ ${audit.peakWtqRpm.toLocaleString()} RPM), with **${analysis.compliance.nasa_6pt_whp.toFixed(1)} Powerband Avg WHP** (${rpmMin.toLocaleString()}–${rpmMax.toLocaleString()} RPM) and **${audit.midrangeAvgWtqLbFt.toFixed(1)} lb-ft Midrange Avg Torque**.`,
+      `- **Sample Size & Repeatability:** Measured across **${analysis.flying_laps_count} full flying laps** and **${analysis.wot_samples.toLocaleString()} full-throttle data points** at **${analysis.track_name}**, giving a tight repeatability margin of **±${audit.confidenceHalfWidthWhp} HP**${isGpsOnly ? '' : ` and **±${audit.confidenceHalfWidthWtq} lb-ft**`}.`,
       `- **Setup Used:** **${analysis.chassis.name}** at **${weightLbs.toLocaleString()} lbs** (car + driver${analysis.use_dynamic_fuel_mass ? ', with automatic lap-by-lap fuel burn adjustment' : ''}) on **${tireOpt?.shortLabel || 'track tires'}**.`,
       `- **Weather Adjustment:** Run in ${weatherDesc}.`,
       `- **Log Integrity:** **${audit.passedGatesCount} of ${audit.totalGatesCount} automated verification gates passed**${audit.failedOrWarnGates.length > 0 ? ` — review note on: ${audit.failedOrWarnGates.map((g) => g.name).join(', ')}` : ' with verified GPS loop lock, full throttle, and multi-lap consistency'}.`,
@@ -360,20 +370,24 @@ export function buildPresetExplanation(
 
     return [
       `### Measurement Accuracy & Sensitivity Review`,
-      `When comparing **${analysis.compliance.peak_whp.toFixed(1)} Peak WHP / ${audit.peakWtqLbFt.toFixed(1)} lb-ft Peak Torque** against a roller dyno or another session, here are the four primary variables tested directly against this file:`,
+      `When comparing **${analysis.compliance.peak_whp.toFixed(1)} Peak WHP${isGpsOnly ? ' (GPS-Only Mode)' : ` / ${audit.peakWtqLbFt.toFixed(1)} lb-ft Peak Torque`}** against a roller dyno or another session, here are the four primary variables tested directly against this file:`,
       `1. **Shop Dyno Standard ("STD" vs "SAE J1349"):** Many tuning shops print **STD** numbers, which read **${audit.standardsComparison[2].peak_whp} WHP** on this exact run (vs **${analysis.compliance.peak_whp.toFixed(1)} WHP** in **SAE J1349**, or **${audit.standardsComparison[1].peak_whp} WHP** raw uncorrected on track).`,
       `2. **Test Weight Sensitivity (±50 lbs):** Every 50 lbs of car + driver weight changes this car's reading by about **${Math.abs(wtPlus.delta_peak_whp).toFixed(1)} HP** (${wtMinus.peak_whp.toFixed(1)} WHP at ${weightLbs - 50} lbs vs ${wtPlus.peak_whp.toFixed(1)} WHP at ${weightLbs + 50} lbs). Confirming post-session scale weight locks in exact force-balance accuracy.`,
       `3. **Aero Drag Sensitivity (±10%):** A 10% swing in aerodynamic drag shifts Peak WHP between **${aeroMinus.peak_whp.toFixed(1)} WHP** and **${aeroPlus.peak_whp.toFixed(1)} WHP**. ${audit.gearAgreement.summary}`,
-      `4. **Hills, Wind & Sample Count:** Track slopes are mapped every 16 feet from multi-lap GPS elevation so downhill straights cannot inflate WHP or Torque, and **${analysis.wot_samples.toLocaleString()} full-throttle points** keep lap-to-lap noise within **±${audit.confidenceHalfWidthWhp} HP**.`,
+      `4. **Hills, Wind & Sample Count:** Track slopes are mapped every 16 feet from multi-lap GPS elevation so downhill straights cannot inflate WHP, and **${analysis.wot_samples.toLocaleString()} full-throttle points** keep lap-to-lap noise within **±${audit.confidenceHalfWidthWhp} HP**.`,
     ].join('\n');
   }
 
   return [
     `### What Each Reading Means`,
-    `- **Peak Wheel HP (${analysis.compliance.peak_whp.toFixed(1)} WHP @ ${analysis.compliance.peak_rpm.toLocaleString()} RPM):** The maximum horsepower delivered to the driven tires during full-throttle straightaway acceleration.`,
-    `- **Peak Wheel Torque (${audit.peakWtqLbFt.toFixed(1)} lb-ft @ ${audit.peakWtqRpm.toLocaleString()} RPM):** The peak rotational twisting force at the driven wheels (derived directly via Torque = WHP × 5,252 ÷ RPM, crossing the WHP curve at 5,252 RPM).`,
-    `- **Powerband Averages (${analysis.compliance.nasa_6pt_whp.toFixed(1)} WHP / ${audit.midrangeAvgWtqLbFt.toFixed(1)} lb-ft):** Usable average wheel power and torque across the **${rpmMin.toLocaleString()}–${rpmMax.toLocaleString()} RPM** pull range rather than a single-RPM spike.`,
-    `- **Repeatability Margin (±${audit.confidenceHalfWidthWhp} HP / ±${audit.confidenceHalfWidthWtq} lb-ft):** How tightly the car's acceleration agreed across all **${analysis.flying_laps_count} flying laps**.`,
+    `- **Peak Wheel HP (${analysis.compliance.peak_whp.toFixed(1)} WHP @ ${analysis.compliance.peak_rpm.toLocaleString()} ${xUnit}):** The maximum horsepower delivered to the driven tires during full-throttle straightaway acceleration.`,
+    isGpsOnly
+      ? `- **Peak Wheel Torque (OBD-II RPM Required):** Wheel Torque requires engine speed (Torque = WHP × 5,252 ÷ RPM). Connect an OBD-II dongle or OEM CAN Wi-Fi on your next session to unlock Torque & RPM curves.`
+      : `- **Peak Wheel Torque (${audit.peakWtqLbFt.toFixed(1)} lb-ft @ ${audit.peakWtqRpm.toLocaleString()} RPM):** The peak rotational twisting force at the driven wheels (derived directly via Torque = WHP × 5,252 ÷ RPM, crossing the WHP curve at 5,252 RPM).`,
+    isGpsOnly
+      ? `- **Powerband Average (${analysis.compliance.nasa_6pt_whp.toFixed(1)} WHP):** Usable average wheel power across the **${rpmMin}–${rpmMax} mph** straightaway pull range rather than a single speed spike.`
+      : `- **Powerband Averages (${analysis.compliance.nasa_6pt_whp.toFixed(1)} WHP / ${audit.midrangeAvgWtqLbFt.toFixed(1)} lb-ft):** Usable average wheel power and torque across the **${rpmMin.toLocaleString()}–${rpmMax.toLocaleString()} RPM** pull range rather than a single-RPM spike.`,
+    `- **Repeatability Margin (±${audit.confidenceHalfWidthWhp} HP${isGpsOnly ? '' : ` / ±${audit.confidenceHalfWidthWtq} lb-ft`}):** How tightly the car's acceleration agreed across all **${analysis.flying_laps_count} flying laps**.`,
     `- **SAE J1349 (${saeCf.toFixed(3)}x):** The industry-standard atmospheric correction (77°F / 29.23 inHg dry) adjusting for air temperature, barometric pressure, and humidity so cold morning and hot afternoon runs compare apples-to-apples.`,
   ].join('\n');
 }

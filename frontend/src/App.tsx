@@ -40,7 +40,10 @@ import {
 } from './components/FrontierAiCopilotPanel';
 import { HeroComplianceBanner } from './components/HeroComplianceBanner';
 import { MultiGearParityPanel } from './components/MultiGearParityPanel';
-import { PreRunPhotoAeroCard } from './components/PreRunPhotoAeroCard';
+import {
+  PreRunPhotoAeroCard,
+  type ApplyVisionPriorOptions,
+} from './components/PreRunPhotoAeroCard';
 import { SessionDateControl } from './components/SessionDateControl';
 import { SessionInspectorBar } from './components/SessionInspectorBar';
 import {
@@ -80,8 +83,10 @@ import type {
   ZeroShotSchemaResult,
 } from './types';
 import {
+  buildCustomChassisProfile,
   canStillBecomeValidScaleWeight,
   getTireCompoundOption,
+  getVehicleCategoryOption,
   parseScaleWeightLbs,
   SCALE_WEIGHT_MAX_LBS,
   SCALE_WEIGHT_MIN_LBS,
@@ -791,16 +796,79 @@ export function App() {
         setVisionAssessment(null);
         setParams((prev) => ({
           ...prev,
+          chassis_id: FALLBACK_CHASSIS.id,
           cda_override_m2: null,
           vision_override_label: null,
+          custom_make_model: null,
+          custom_vehicle_category: null,
         }));
         return;
       }
       const chassis = chassisList.find((c) => c.id === chassisId);
       if (!chassis) return;
+      userPinnedWhpLimitRef.current = false;
+
+      if (chassis.id === 'other') {
+        if (
+          visionAssessment &&
+          visionAssessment.same_vehicle_verified !== false &&
+          visionAssessment.make_model_identified &&
+          visionAssessment.detected_make_model
+        ) {
+          const cleanDetected = visionAssessment.detected_make_model.trim();
+          const cat = visionAssessment.inferred_vehicle_category || 'sports_coupe';
+          const catOpt = getVehicleCategoryOption(cat);
+          setAeroConfirmed(true);
+          setAeroAutoDetectedReason('Auto-detected make, model & aero from photos');
+          const merged: SolveParams = {
+            ...paramsRef.current,
+            chassis_id: 'other',
+            target_class: catOpt?.defaultClass || chassis.default_class,
+            mod_factor: catOpt?.defaultModFactor ?? chassis.default_mod_factor,
+            cda_override_m2: visionAssessment.overwritten_cda_m2,
+            cda_bound_pct: visionAssessment.recommended_bound_pct || 0.16,
+            bound_cda_prior: true,
+            use_dynamic_fuel_mass: true,
+            vision_override_label: `${cleanDetected} (Photo Aero)`,
+            custom_make_model: cleanDetected,
+            custom_vehicle_category: cat,
+          };
+          setParams(merged);
+          if (
+            analysis !== null &&
+            !stagedFile &&
+            (merged.use_last_upload || merged.preset_id) &&
+            tireConfirmed &&
+            weightConfirmed
+          ) {
+            scheduleParameterRecompute(merged);
+          }
+          return;
+        }
+
+        setAeroConfirmed(false);
+        setVisionAssessment(null);
+        setParams((prev) => ({
+          ...prev,
+          chassis_id: 'other',
+          cda_override_m2: null,
+          cda_bound_pct: 0.18,
+          vision_override_label: null,
+          custom_make_model: null,
+          custom_vehicle_category: null,
+        }));
+        if (typeof document !== 'undefined') {
+          setTimeout(() => {
+            document
+              .getElementById('pre-run-photo-aero-card')
+              ?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+          }, 60);
+        }
+        return;
+      }
+
       setAeroConfirmed(true);
       setVisionAssessment(null);
-      userPinnedWhpLimitRef.current = false;
       const merged: SolveParams = {
         ...paramsRef.current,
         chassis_id: chassis.id,
@@ -810,6 +878,8 @@ export function App() {
         cda_bound_pct: chassis.default_cda_bound_pct ?? 0.14,
         use_dynamic_fuel_mass: true,
         vision_override_label: null,
+        custom_make_model: null,
+        custom_vehicle_category: null,
       };
       setParams(merged);
       if (
@@ -822,7 +892,16 @@ export function App() {
         scheduleParameterRecompute(merged);
       }
     },
-    [chassisList, setParams, analysis, stagedFile, tireConfirmed, weightConfirmed, scheduleParameterRecompute]
+    [
+      chassisList,
+      visionAssessment,
+      setParams,
+      analysis,
+      stagedFile,
+      tireConfirmed,
+      weightConfirmed,
+      scheduleParameterRecompute,
+    ]
   );
 
   const handleSelectTireCompound = useCallback(
@@ -841,16 +920,42 @@ export function App() {
   );
 
   const handleApplyVisionPrior = useCallback(
-    (opts: { cdaOverrideM2: number; cdaBoundPct: number; label: string }) => {
+    (opts: ApplyVisionPriorOptions) => {
       userEditedAeroRef.current = true;
       setAeroConfirmed(true);
-      setAeroAutoDetectedReason('Photo Aero Inspection applied');
+      setAeroAutoDetectedReason(opts.autoDetectedReason || 'Photo Aero Inspection applied');
       usabilityLogger.trackFunnel(
         'photo_aero_applied',
         `cda=${opts.cdaOverrideM2.toFixed(2)};label=${opts.label.slice(0, 60)}`
       );
+
+      const cur = paramsRef.current;
+      let chassisPatch: Partial<SolveParams> = {};
+      if (opts.chassisIdOverride === 'other') {
+        const catOpt = getVehicleCategoryOption(opts.customVehicleCategory);
+        chassisPatch = {
+          chassis_id: 'other',
+          target_class: catOpt?.defaultClass || cur.target_class,
+          mod_factor: catOpt?.defaultModFactor ?? cur.mod_factor,
+          custom_make_model: opts.customMakeModel || cur.custom_make_model || null,
+          custom_vehicle_category: opts.customVehicleCategory || cur.custom_vehicle_category || 'sports_coupe',
+        };
+      } else if (opts.chassisIdOverride) {
+        const matched = chassisList.find((c) => c.id === opts.chassisIdOverride);
+        if (matched) {
+          chassisPatch = {
+            chassis_id: matched.id,
+            target_class: matched.default_class,
+            mod_factor: matched.default_mod_factor,
+            custom_make_model: null,
+            custom_vehicle_category: null,
+          };
+        }
+      }
+
       const merged: SolveParams = {
-        ...params,
+        ...cur,
+        ...chassisPatch,
         cda_override_m2: opts.cdaOverrideM2,
         cda_bound_pct: opts.cdaBoundPct,
         bound_cda_prior: true,
@@ -861,24 +966,37 @@ export function App() {
         scheduleParameterRecompute(merged);
       }
     },
-    [params, analysis, stagedFile, scheduleParameterRecompute, setParams]
+    [chassisList, analysis, stagedFile, scheduleParameterRecompute, setParams]
   );
 
   const handleClearVisionPrior = useCallback(
     () => {
-      const activeChassis = chassisList.find((c) => c.id === params.chassis_id);
+      const cur = paramsRef.current;
+      if (cur.chassis_id === 'other') {
+        setAeroConfirmed(false);
+        setAeroAutoDetectedReason(null);
+      }
+      const activeChassis = chassisList.find((c) => c.id === cur.chassis_id);
       const merged: SolveParams = {
-        ...params,
+        ...cur,
         cda_override_m2: null,
         cda_bound_pct: activeChassis?.default_cda_bound_pct ?? 0.14,
         vision_override_label: null,
+        ...(cur.chassis_id === 'other'
+          ? { custom_make_model: null, custom_vehicle_category: null }
+          : {}),
       };
       setParams(merged);
-      if (analysis !== null && !stagedFile && (merged.use_last_upload || merged.preset_id)) {
+      if (
+        cur.chassis_id !== 'other' &&
+        analysis !== null &&
+        !stagedFile &&
+        (merged.use_last_upload || merged.preset_id)
+      ) {
         scheduleParameterRecompute(merged);
       }
     },
-    [chassisList, params, analysis, stagedFile, scheduleParameterRecompute, setParams]
+    [chassisList, analysis, stagedFile, scheduleParameterRecompute, setParams]
   );
 
   const handleStageFile = useCallback(
@@ -1188,6 +1306,8 @@ export function App() {
             cda_override_m2: effective.cda_override_m2,
             cda_bound_pct: effective.cda_bound_pct,
             vision_override_label: effective.vision_override_label,
+            custom_make_model: effective.custom_make_model,
+            custom_vehicle_category: effective.custom_vehicle_category,
             channel_overrides: effective.channel_overrides,
           });
         },
@@ -1531,8 +1651,16 @@ export function App() {
     prevChecklistReadyRef.current = true;
   }, [allPrepConfirmed, activeUsabilityScreen]);
 
-  const selectedChassisObj =
+  const rawSelectedChassis =
     chassisList.find((c) => c.id === params.chassis_id) || FALLBACK_CHASSIS;
+  const selectedChassisObj =
+    rawSelectedChassis.id === 'other'
+      ? buildCustomChassisProfile(
+          rawSelectedChassis,
+          params.custom_make_model,
+          params.custom_vehicle_category
+        )
+      : rawSelectedChassis;
   const liveFactors = computeAllCorrectionFactors(
     params.ambient_temp_f,
     params.baro_inhg,
@@ -2219,15 +2347,21 @@ export function App() {
 
                       <div className="p-3 rounded-lg bg-[#101620] border border-[#1D283A]">
                         <div className="text-xs font-medium text-[#94A3B8]">
-                          Gears &amp; Peak RPM
+                          {activeInspection.gpsOnlyMode ? 'Mode & Top Speed' : 'Gears & Peak RPM'}
                         </div>
                         <div className="text-sm sm:text-base font-mono font-semibold text-[#F8FAFC] mt-0.5 truncate">
-                          {activeInspection.maxWotRpm
+                          {activeInspection.gpsOnlyMode
+                            ? activeInspection.maxWotRpm
+                              ? `Top ${activeInspection.maxWotRpm} mph`
+                              : 'GPS-Only Mode'
+                            : activeInspection.maxWotRpm
                             ? `Peak ${activeInspection.maxWotRpm.toLocaleString()} RPM`
                             : 'Auto-detecting'}
                         </div>
                         <div
-                          className="text-xs text-[#94A3B8] mt-0.5 truncate"
+                          className={`text-xs mt-0.5 truncate ${
+                            activeInspection.gpsOnlyMode ? 'text-sky-300 font-medium' : 'text-[#94A3B8]'
+                          }`}
                           title={activeInspection.detectedGearSummary || undefined}
                         >
                           {activeInspection.detectedGearSummary || 'Automatic gear detection'}
@@ -2235,36 +2369,78 @@ export function App() {
                       </div>
                     </div>
 
+                    {activeInspection.gpsOnlyMode && !activeInspection.sampleRateTooLowError && (
+                      <div
+                        id="staged-gps-only-banner"
+                        className="p-3.5 rounded-lg bg-sky-950/35 border border-sky-500/40 flex flex-wrap items-center justify-between gap-3 text-sm text-sky-100"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <strong className="text-sky-200">GPS-Only WHP Mode (No OBD-II RPM in file):</strong>{' '}
+                          TrackDyno will measure <strong>Peak &amp; Powerband Wheel HP vs. Road Speed</strong> from{' '}
+                          <span className="font-mono">{activeInspection.sampleRateHz} Hz</span> GPS acceleration &amp;
+                          track grade. Pair an OBD-II adapter or OEM Wi-Fi on future runs to also unlock{' '}
+                          <strong>Wheel Torque (lb-ft)</strong> &amp; RPM curves.
+                        </div>
+                        {stagedFile && (
+                          <button
+                            type="button"
+                            onClick={handleOpenColumnMapper}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-[#131C2A] hover:bg-[#1B273A] border border-sky-500/40 text-sky-200 shrink-0 cursor-pointer"
+                          >
+                            <FileCode2 className="w-3.5 h-3.5" />
+                            Map Custom RPM Column
+                          </button>
+                        )}
+                      </div>
+                    )}
+
                     {stagedWotInsufficient && (
                       <div
                         id="staged-wot-insufficient-banner"
                         role="alert"
-                        className="p-3.5 rounded-lg bg-red-950/45 border border-red-500/50 flex items-start gap-3 text-sm text-red-100"
+                        className="p-3.5 rounded-lg bg-red-950/45 border border-red-500/50 flex flex-wrap items-start justify-between gap-3 text-sm text-red-100"
                       >
-                        <AlertCircle className="w-5 h-5 text-red-400 shrink-0 mt-0.5" />
-                        <div>
-                          {stagedWeakGpsNoWot ? (
-                            <span>
-                              <strong>Weak GPS signal prevented clean straightaway readings:</strong> GPS satellite
-                              reception dropped below the minimum accuracy threshold during acceleration zones. Please
-                              upload a session recorded with a clear view of the sky.
-                            </span>
-                          ) : (
-                            <span>
-                              <strong>Not enough clean full-throttle straightaway data:</strong> found{' '}
-                              <span className="font-mono font-bold text-red-200">
-                                {(activeInspection.wotSamplesCount ?? 0).toLocaleString()}
-                              </span>{' '}
-                              readings, which is less than the{' '}
-                              <span className="font-mono font-bold text-red-200">
-                                {(activeInspection.minWotSamplesRequired ?? 150).toLocaleString()}
-                              </span>{' '}
-                              readings ({MIN_WOT_DURATION_S.toFixed(0)} seconds of clean full-throttle acceleration)
-                              needed for an accurate wheel horsepower reading. Please upload a longer session with more
-                              laps.
-                            </span>
-                          )}
+                        <div className="flex items-start gap-3 flex-1 min-w-[240px]">
+                          <AlertCircle className="w-5 h-5 text-red-400 shrink-0 mt-0.5" />
+                          <div>
+                            {activeInspection.sampleRateTooLowError ? (
+                              <span>
+                                <strong>GPS sample rate too low:</strong>{' '}
+                                {activeInspection.sampleRateTooLowError}
+                              </span>
+                            ) : stagedWeakGpsNoWot ? (
+                              <span>
+                                <strong>Weak GPS signal prevented clean straightaway readings:</strong> GPS satellite
+                                reception dropped below the minimum accuracy threshold during acceleration zones. Please
+                                upload a session recorded with a clear view of the sky.
+                              </span>
+                            ) : (
+                              <span>
+                                <strong>Not enough clean full-throttle straightaway data:</strong> found{' '}
+                                <span className="font-mono font-bold text-red-200">
+                                  {(activeInspection.wotSamplesCount ?? 0).toLocaleString()}
+                                </span>{' '}
+                                readings, which is less than the{' '}
+                                <span className="font-mono font-bold text-red-200">
+                                  {(activeInspection.minWotSamplesRequired ?? 150).toLocaleString()}
+                                </span>{' '}
+                                readings ({MIN_WOT_DURATION_S.toFixed(0)} seconds of clean full-throttle acceleration)
+                                needed for an accurate wheel horsepower reading. Please upload a longer session with more
+                                laps.
+                              </span>
+                            )}
+                          </div>
                         </div>
+                        {stagedFile && activeInspection.gpsOnlyMode && (
+                          <button
+                            type="button"
+                            onClick={handleOpenColumnMapper}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-amber-500 hover:bg-amber-400 text-[#0A0D12] border border-amber-300 shrink-0 cursor-pointer"
+                          >
+                            <FileCode2 className="w-3.5 h-3.5" />
+                            Map Custom RPM Column
+                          </button>
+                        )}
                       </div>
                     )}
                   </div>
@@ -2628,7 +2804,7 @@ export function App() {
                         </div>
                         <select
                           id="prep-chassis-selector"
-                          value={aeroConfirmed ? params.chassis_id : ''}
+                          value={aeroConfirmed || params.chassis_id === 'other' ? params.chassis_id : ''}
                           onChange={(e) => handleSelectChassisById(e.target.value)}
                           className="impound-input px-3 py-2 text-sm font-medium w-full"
                         >
@@ -2643,10 +2819,12 @@ export function App() {
                       <div id="prep-aero-summary" className="pt-2 border-t border-[#1A2434]/80 space-y-1">
                         {aeroConfirmed ? (
                           <>
-                            <div className="text-xs font-medium text-emerald-200">
-                              {params.cda_override_m2 != null
-                                ? 'Photo Aero Check Applied'
-                                : `${selectedChassisObj.make_model} Bodywork`}
+                            <div className="text-xs font-medium text-emerald-200 truncate">
+                              {params.chassis_id === 'other' && params.custom_make_model
+                                ? params.custom_make_model
+                                : params.cda_override_m2 != null
+                                  ? 'Photo Aero Check Applied'
+                                  : `${selectedChassisObj.make_model} Bodywork`}
                             </div>
                             <div
                               className="text-xs text-[#94A3B8] truncate"
@@ -2655,6 +2833,10 @@ export function App() {
                               {aeroAutoDetectedReason || 'Standard high-speed air drag profile'}
                             </div>
                           </>
+                        ) : params.chassis_id === 'other' ? (
+                          <div className="text-xs text-amber-200/90">
+                            Upload 1&ndash;4 car photos below to auto-detect make &amp; model
+                          </div>
                         ) : (
                           <div className="text-xs text-amber-200/90">
                             Choose the car model &amp; bodywork style
@@ -2907,7 +3089,9 @@ export function App() {
                     }`}
                   >
                     {stagedWotInsufficient
-                      ? `Not enough full-throttle straightaway data (${activeInspection?.wotSamplesCount ?? 0} / ${activeInspection?.minWotSamplesRequired ?? 150} readings needed).`
+                      ? activeInspection?.sampleRateTooLowError
+                        ? activeInspection.sampleRateTooLowError
+                        : `Not enough full-throttle straightaway data (${activeInspection?.wotSamplesCount ?? 0} / ${activeInspection?.minWotSamplesRequired ?? 150} readings needed).`
                       : allPrepConfirmed
                         ? '✓ Setup confirmed — ready to run Virtual Dyno.'
                         : `Complete ${missingPrepLabels.join(', ')} above to unlock Run Virtual Dyno.`}
@@ -3001,8 +3185,9 @@ export function App() {
                   <code className="font-mono text-amber-300">.csv</code>,{' '}
                   <code className="font-mono text-amber-300">.vbo</code>,{' '}
                   <code className="font-mono text-amber-300">.xrz</code>,{' '}
-                  <code className="font-mono text-amber-300">.msl</code>). Track, weather, gears, and car setup will
-                  auto-detect on the next screen.
+                  <code className="font-mono text-amber-300">.msl</code>). Supports Porsche Track Precision, TrackAddict,
+                  Harry&apos;s LapTimer, Track Attack, RaceBox, RaceChrono, VBOX, AiM &amp; MoTeC (with OBD/CAN RPM or
+                  10+ Hz GPS-Only WHP).
                 </p>
 
                 <div className="mt-7">

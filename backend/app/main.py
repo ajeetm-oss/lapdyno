@@ -80,14 +80,6 @@ PRESET_CATALOG: List[SamplePresetInfo] = [
         filename="MoTeC_i2Pro_Sonoma_ST4_M3.csv",
     ),
     SamplePresetInfo(
-        id="garmin_catalyst_csv",
-        label="Garmin Catalyst + OBDII/CAN Bridge",
-        platform="Garmin Catalyst (OBD/CSV)",
-        category="logger_platform",
-        description="Garmin Catalyst track export paired with NASA Deutsch DTM06-4S CAN bridge (mph speed, feet elevation, psi brake).",
-        filename="Garmin_Catalyst_OBD_Sonoma.csv",
-    ),
-    SamplePresetInfo(
         id="racebox_pro_csv",
         label="RaceBox Pro + CAN Telemetry",
         platform="RaceBox Pro (CSV)",
@@ -175,6 +167,8 @@ class SolveParameters(BaseModel):
     cda_override_m2: Optional[float] = None
     cda_bound_pct: Optional[float] = None
     vision_override_label: Optional[str] = None
+    custom_make_model: Optional[str] = None
+    custom_vehicle_category: Optional[str] = None
     lap_window_mode: Literal["all", "first_5", "last_5_scale", "custom"] = "all"
     lap_range_start: Optional[int] = None
     lap_range_end: Optional[int] = None
@@ -236,6 +230,8 @@ def analyze_preset(params: SolveParameters):
             cda_override_m2=params.cda_override_m2,
             cda_bound_pct=params.cda_bound_pct,
             vision_override_label=params.vision_override_label,
+            custom_make_model=params.custom_make_model,
+            custom_vehicle_category=params.custom_vehicle_category,
             lap_window_mode=params.lap_window_mode,
             lap_range_start=params.lap_range_start,
             lap_range_end=params.lap_range_end,
@@ -263,6 +259,8 @@ async def analyze_upload(
     cda_override_m2: Optional[float] = Form(None),
     cda_bound_pct: Optional[float] = Form(None),
     vision_override_label: Optional[str] = Form(None),
+    custom_make_model: Optional[str] = Form(None),
+    custom_vehicle_category: Optional[str] = Form(None),
     lap_window_mode: Literal["all", "first_5", "last_5_scale", "custom"] = Form("all"),
     lap_range_start: Optional[int] = Form(None),
     lap_range_end: Optional[int] = Form(None),
@@ -302,6 +300,8 @@ async def analyze_upload(
             cda_override_m2=cda_override_m2,
             cda_bound_pct=cda_bound_pct,
             vision_override_label=vision_override_label,
+            custom_make_model=custom_make_model,
+            custom_vehicle_category=custom_vehicle_category,
             lap_window_mode=lap_window_mode,
             lap_range_start=lap_range_start,
             lap_range_end=lap_range_end,

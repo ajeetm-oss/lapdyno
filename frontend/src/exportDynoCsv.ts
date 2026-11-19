@@ -276,8 +276,12 @@ export function downloadDyno50RpmCsv(
     `# Active Display Mode,"${modeMeta.fullName} (${modeMeta.refAtmosphere})"`,
   ];
 
+  const isGpsOnly = Boolean(data.gps_only_mode);
+  if (isGpsOnly) {
+    lines.push('# Dyno Mode,GPS-Only WHP vs. Road Speed (OBD-II Engine RPM required for Wheel Torque)');
+  }
   const baseHeaders = [
-    'RPM',
+    isGpsOnly ? 'Speed_MPH' : 'RPM',
     `WHP_Active_${modeMeta.shortLabel}`,
     `Wheel_Torque_Active_${modeMeta.shortLabel}_lbft`,
     'WHP_SAE_J1349',
@@ -296,7 +300,7 @@ export function downloadDyno50RpmCsv(
     `Est_Crank_Torque_${modeMeta.shortLabel}_lbft`,
   ];
 
-  if (opts.teamTorqueMode) {
+  if (opts.teamTorqueMode && !isGpsOnly) {
     lines.push(`# Target WHP Cap (${modeMeta.shortLabel} Calibration Setup),${opts.acceptedWhpLimit}`);
     lines.push(
       [
@@ -308,7 +312,7 @@ export function downloadDyno50RpmCsv(
       ].join(',')
     );
   } else {
-    lines.push([...baseHeaders, 'Specific_Power_W_kg', 'Est_4thGear_MPH'].join(','));
+    lines.push([...baseHeaders, 'Specific_Power_W_kg', isGpsOnly ? 'Road_Speed_MPH' : 'Est_4thGear_MPH'].join(','));
   }
 
   for (const pt of dyno_smooth_50rpm) {
@@ -318,38 +322,38 @@ export function downloadDyno50RpmCsv(
     const whpUncorr = pt.whp * uncorrScale;
     const whpActive = pt.whp * activeScale;
 
-    const wtqSae = pt.wtq_lbft ?? hpToTorqueLbFt(whpSae, pt.rpm);
+    const wtqSae = isGpsOnly ? 0 : pt.wtq_lbft ?? hpToTorqueLbFt(whpSae, pt.rpm);
     const wtqStd = wtqSae * stdScale;
     const wtqDin = wtqSae * dinScale;
     const wtqUncorr = wtqSae * uncorrScale;
     const wtqActive = wtqSae * activeScale;
 
-    const wtqCiLowSae = pt.wtq_ci_low ?? hpToTorqueLbFt(pt.whp_ci_low, pt.rpm);
-    const wtqCiHighSae = pt.wtq_ci_high ?? hpToTorqueLbFt(pt.whp_ci_high, pt.rpm);
-    const ctqSae = pt.ctq_lbft ?? hpToTorqueLbFt(pt.bhp, pt.rpm);
-    const mph4 = estimate4thGearMph(pt.rpm, data);
+    const wtqCiLowSae = isGpsOnly ? 0 : pt.wtq_ci_low ?? hpToTorqueLbFt(pt.whp_ci_low, pt.rpm);
+    const wtqCiHighSae = isGpsOnly ? 0 : pt.wtq_ci_high ?? hpToTorqueLbFt(pt.whp_ci_high, pt.rpm);
+    const ctqSae = isGpsOnly ? 0 : pt.ctq_lbft ?? hpToTorqueLbFt(pt.bhp, pt.rpm);
+    const mph4 = isGpsOnly ? pt.rpm : estimate4thGearMph(pt.rpm, data);
 
     const commonRow = [
       pt.rpm,
       whpActive.toFixed(2),
-      wtqActive.toFixed(2),
+      isGpsOnly ? '' : wtqActive.toFixed(2),
       whpSae.toFixed(2),
       whpStd.toFixed(2),
       whpDin.toFixed(2),
       whpUncorr.toFixed(2),
       (pt.whp_ci_low * activeScale).toFixed(2),
       (pt.whp_ci_high * activeScale).toFixed(2),
-      wtqSae.toFixed(2),
-      wtqStd.toFixed(2),
-      wtqDin.toFixed(2),
-      wtqUncorr.toFixed(2),
-      (wtqCiLowSae * activeScale).toFixed(2),
-      (wtqCiHighSae * activeScale).toFixed(2),
+      isGpsOnly ? '' : wtqSae.toFixed(2),
+      isGpsOnly ? '' : wtqStd.toFixed(2),
+      isGpsOnly ? '' : wtqDin.toFixed(2),
+      isGpsOnly ? '' : wtqUncorr.toFixed(2),
+      isGpsOnly ? '' : (wtqCiLowSae * activeScale).toFixed(2),
+      isGpsOnly ? '' : (wtqCiHighSae * activeScale).toFixed(2),
       (pt.bhp * activeScale).toFixed(2),
-      (ctqSae * activeScale).toFixed(2),
+      isGpsOnly ? '' : (ctqSae * activeScale).toFixed(2),
     ];
 
-    if (opts.teamTorqueMode) {
+    if (opts.teamTorqueMode && !isGpsOnly) {
       const capWtq = hpToTorqueLbFt(opts.acceptedWhpLimit, pt.rpm);
       const deltaWtq = capWtq - wtqActive;
       lines.push(
@@ -370,7 +374,7 @@ export function downloadDyno50RpmCsv(
   const url = URL.createObjectURL(csvBlob);
   const a = document.createElement('a');
   a.href = url;
-  a.download = `TrackDyno_${opts.teamTorqueMode ? 'CapSetup_' : 'WHP_WTQ_'}${modeMeta.shortLabel}_${data.session_id}_50RPM.csv`;
+  a.download = `TrackDyno_${isGpsOnly ? 'GPS_WHP_' : opts.teamTorqueMode ? 'CapSetup_' : 'WHP_WTQ_'}${modeMeta.shortLabel}_${data.session_id}_${isGpsOnly ? '1MPH' : '50RPM'}.csv`;
   document.body.appendChild(a);
   a.click();
   a.remove();
@@ -385,14 +389,19 @@ export function buildDynojetWinpepCsv(
   data: AnalysisResponse,
   correctionMode: CorrectionDisplayMode = 'sae_j1349'
 ): string {
+  const isGpsOnly = Boolean(data.gps_only_mode);
   const activeScale = getCorrectionScale(data.compliance, correctionMode);
-  const lines: string[] = ['Engine Speed (RPM),Power (hp),Torque (ft-lbs)'];
+  const lines: string[] = [
+    isGpsOnly
+      ? 'Road Speed (mph),Power (hp),Torque (ft-lbs)'
+      : 'Engine Speed (RPM),Power (hp),Torque (ft-lbs)',
+  ];
 
   for (const pt of data.dyno_smooth_50rpm) {
     const whpActive = pt.whp * activeScale;
-    const wtqSae = pt.wtq_lbft ?? hpToTorqueLbFt(pt.whp, pt.rpm);
+    const wtqSae = isGpsOnly ? 0 : pt.wtq_lbft ?? hpToTorqueLbFt(pt.whp, pt.rpm);
     const wtqActive = wtqSae * activeScale;
-    lines.push(`${pt.rpm},${whpActive.toFixed(2)},${wtqActive.toFixed(2)}`);
+    lines.push(`${pt.rpm},${whpActive.toFixed(2)},${isGpsOnly ? '' : wtqActive.toFixed(2)}`);
   }
 
   return lines.join('\r\n');

@@ -26,6 +26,7 @@ import {
   recomputeAssessmentFromFeatures,
   runZeroShotChannelMapper,
 } from '../frontierAi';
+import { archiveVehiclePhotoSubmission } from '../photoArchiveTelemetry';
 import { createObfuscatedCustomEcuDemoFile } from '../offlineEngine';
 import { SAMPLE_IMPOUND_PHOTOS, type SampleImpoundPhoto } from '../sampleImpoundPhotos';
 import type {
@@ -205,19 +206,43 @@ export const FrontierAiCopilotPanel: React.FC<FrontierAiCopilotPanelProps> = ({
     }
     setIsBusyVision(true);
     try {
+      const photoInputs = nextPhotos.map((p) => ({
+        name: p.label,
+        dataUrl: p.dataUrl,
+        presetTags: p.presetTags,
+        presetChassisId: p.presetChassisId,
+      }));
       const res = await analyzeVehiclePhotosForPriors(
-        nextPhotos.map((p) => ({
-          name: p.label,
-          dataUrl: p.dataUrl,
-          presetTags: p.presetTags,
-          presetChassisId: p.presetChassisId,
-        })),
+        photoInputs,
         selectedChassis,
         selectedChassis.default_mod_factor,
-        providerConfig
+        providerConfig,
+        { openIdentificationMode: selectedChassis.id === 'other' }
       );
       lastAnalyzedChassisIdRef.current = selectedChassis.id;
       onChangeVisionAssessment(res);
+      if (res.same_vehicle_verified !== false) {
+        const isUnlisted =
+          selectedChassis.id === 'other' ||
+          (res.chassis_match_verified === false && !res.matched_catalog_chassis_id);
+        void archiveVehiclePhotoSubmission({
+          photos: photoInputs,
+          assessment: res,
+          isUnlistedCar: isUnlisted,
+          catalogChassisId: isUnlisted ? 'other' : selectedChassis.id,
+          identificationSource:
+            selectedChassis.id === 'other' || res.chassis_match_verified === false
+              ? 'vision_ai'
+              : 'catalog_selected',
+          resolvedMakeModel:
+            (res.detected_make_model || '').trim() || selectedChassis.make_model,
+          vehicleCategory: isUnlisted
+            ? res.inferred_vehicle_category || 'sports_coupe'
+            : 'catalog_preset',
+          scaleWeightLbs: params.scale_weight_lbs,
+          overwrittenCdaM2: res.overwritten_cda_m2,
+        });
+      }
     } catch (err) {
       setLocalError(err instanceof Error ? err.message : 'Vision prior analysis failed');
     } finally {

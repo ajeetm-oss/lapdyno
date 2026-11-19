@@ -90,11 +90,13 @@ export const HeroComplianceBanner: React.FC<HeroComplianceBannerProps> = ({
     return basePeakWtq > 0 ? tqSummary.peakWtqLbFt - basePeakWtq : null;
   }, [pinnedBaseline, baselineScale, tqSummary.peakWtqLbFt]);
 
+  const isGpsOnly = Boolean(data.gps_only_mode);
   const ratioPctOfPeak =
     c.peak_spec_w_kg > 0 ? ((c.nasa_6pt_spec_w_kg / c.peak_spec_w_kg) * 100).toFixed(1) : '0.0';
 
-  const spanLowRpm = c.nasa_6pt_rpms[0] ?? c.peak_rpm - 2000;
-  const spanHighRpm = c.nasa_6pt_rpms[c.nasa_6pt_rpms.length - 1] ?? c.peak_rpm + 500;
+  const spanLowRpm = c.nasa_6pt_rpms[0] ?? (isGpsOnly ? c.peak_rpm - 20 : c.peak_rpm - 2000);
+  const spanHighRpm =
+    c.nasa_6pt_rpms[c.nasa_6pt_rpms.length - 1] ?? (isGpsOnly ? c.peak_rpm + 5 : c.peak_rpm + 500);
 
   const lapWindowShort = data.lap_window_label || `${data.flying_laps_count} Flying Laps`;
   const windShort =
@@ -190,7 +192,7 @@ export const HeroComplianceBanner: React.FC<HeroComplianceBannerProps> = ({
                   Peak Wheel HP
                 </span>
                 <span className="text-xs font-mono font-semibold px-2.5 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/30 text-amber-300">
-                  @ {c.peak_rpm.toLocaleString()} RPM
+                  @ {c.peak_rpm.toLocaleString()} {isGpsOnly ? 'mph' : 'RPM'}
                 </span>
               </div>
               <div className="mt-2.5 flex items-baseline gap-2 flex-wrap">
@@ -199,6 +201,11 @@ export const HeroComplianceBanner: React.FC<HeroComplianceBannerProps> = ({
                 </span>
                 <span className="text-base font-mono font-semibold text-amber-400">WHP</span>
                 <span className="text-xs font-mono text-[#94A3B8]">({modeMeta.shortLabel})</span>
+                {isGpsOnly && (
+                  <span className="text-[11px] font-mono font-semibold px-2 py-0.5 rounded bg-sky-500/15 border border-sky-500/35 text-sky-300">
+                    GPS-ONLY MODE
+                  </span>
+                )}
                 {deltaPeakWhp !== null && (
                   <span
                     className={`text-xs font-mono font-semibold px-2 py-0.5 rounded ${
@@ -220,41 +227,66 @@ export const HeroComplianceBanner: React.FC<HeroComplianceBannerProps> = ({
               </div>
             </div>
 
-            {/* Card 2: Peak Wheel Torque (Equal Co-Star) */}
+            {/* Card 2: Peak Wheel Torque (Equal Co-Star, or OBD-II Guidance in GPS-Only Mode) */}
             <div className="impound-panel p-5 flex flex-col justify-between border-sky-500/30">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-xs sm:text-sm font-semibold uppercase tracking-wide text-sky-200">
                   Peak Wheel Torque
                 </span>
                 <span className="text-xs font-mono font-semibold px-2.5 py-0.5 rounded-full bg-sky-500/15 border border-sky-500/30 text-sky-300">
-                  @ {tqSummary.peakWtqRpm.toLocaleString()} RPM
+                  {isGpsOnly ? 'OBD-II RPM NEEDED' : `@ ${tqSummary.peakWtqRpm.toLocaleString()} RPM`}
                 </span>
               </div>
-              <div className="mt-2.5 flex items-baseline gap-2 flex-wrap">
-                <span className="text-3xl sm:text-4xl font-mono font-bold text-sky-300 tracking-tight">
-                  {tqSummary.peakWtqLbFt.toFixed(1)}
-                </span>
-                <span className="text-base font-mono font-semibold text-sky-400">lb-ft</span>
-                <span className="text-xs font-mono text-[#94A3B8]">({modeMeta.shortLabel})</span>
-                {deltaPeakWtq !== null && (
-                  <span
-                    className={`text-xs font-mono font-semibold px-2 py-0.5 rounded ${
-                      deltaPeakWtq >= 0
-                        ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
-                        : 'bg-rose-500/15 text-rose-300 border border-rose-500/30'
-                    }`}
-                  >
-                    {deltaPeakWtq >= 0 ? '+' : ''}
-                    {deltaPeakWtq.toFixed(1)} vs Base
-                  </span>
-                )}
-              </div>
-              <div className="mt-3 pt-2.5 border-t border-[#1A2434] text-xs sm:text-sm font-mono text-[#94A3B8]">
-                <strong className="text-[#E2E8F0]">
-                  {(c.scale_weight_lbs / Math.max(tqSummary.peakWtqLbFt, 1)).toFixed(2)} lbs/lb-ft
-                </strong>{' '}
-                &bull; &plusmn;{tqSummary.peakWtqCiHalf.toFixed(1)} lb-ft (95% CI)
-              </div>
+              {isGpsOnly ? (
+                <>
+                  <div className="mt-2.5 flex items-baseline gap-2 flex-wrap">
+                    <span className="text-3xl sm:text-4xl font-mono font-bold text-[#64748B] tracking-tight">
+                      &mdash;
+                    </span>
+                    <span className="text-base font-mono font-semibold text-[#64748B]">lb-ft</span>
+                    <span className="text-xs font-mono text-sky-300">No RPM in Log</span>
+                  </div>
+                  <div className="mt-3 pt-2.5 border-t border-[#1A2434] text-xs text-[#94A3B8] leading-snug">
+                    Connect an OBD-II adapter or Porsche/OEM Wi-Fi to log Engine RPM &amp; unlock Wheel Torque.
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div className="mt-2.5 flex items-baseline gap-2 flex-wrap">
+                    <span className="text-3xl sm:text-4xl font-mono font-bold text-sky-300 tracking-tight">
+                      {tqSummary.peakWtqLbFt.toFixed(1)}
+                    </span>
+                    <span className="text-base font-mono font-semibold text-sky-400">lb-ft</span>
+                    <span className="text-xs font-mono text-[#94A3B8]">({modeMeta.shortLabel})</span>
+                    {deltaPeakWtq !== null && (
+                      <span
+                        className={`text-xs font-mono font-semibold px-2 py-0.5 rounded ${
+                          deltaPeakWtq >= 0
+                            ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                            : 'bg-rose-500/15 text-rose-300 border border-rose-500/30'
+                        }`}
+                      >
+                        {deltaPeakWtq >= 0 ? '+' : ''}
+                        {deltaPeakWtq.toFixed(1)} vs Base
+                      </span>
+                    )}
+                  </div>
+                  <div className="mt-3 pt-2.5 border-t border-[#1A2434] text-xs sm:text-sm font-mono text-[#94A3B8]">
+                    <strong className="text-[#E2E8F0]">
+                      {(c.scale_weight_lbs / Math.max(tqSummary.peakWtqLbFt, 1)).toFixed(2)} lbs/lb-ft
+                    </strong>{' '}
+                    &bull; &plusmn;{tqSummary.peakWtqCiHalf.toFixed(1)} lb-ft (95% CI)
+                    {tqSummary.isHighRpmTrackBandOnly && (
+                      <div
+                        className="mt-1.5 text-[11px] font-sans text-sky-300/85 leading-snug"
+                        title="No full-throttle straightaway pulls below this RPM were found in any lap (including warm-up/cool-down). Shop dynos sweep from ~2,500 RPM where midrange peak torque typically sits."
+                      >
+                        Measured &ge;{tqSummary.minWotRpmFloor.toLocaleString()} RPM &bull; Tip: one 5s 3rd/4th-gear pull from ~4,000 RPM (warm-up or cool-down straight) captures midrange peak torque.
+                      </div>
+                    )}
+                  </div>
+                </>
+              )}
             </div>
 
             {/* Card 3: Powerband Average WHP & Torque */}
@@ -272,15 +304,19 @@ export const HeroComplianceBanner: React.FC<HeroComplianceBannerProps> = ({
                   {dispAvgWhp.toFixed(1)}
                 </span>
                 <span className="text-sm font-mono font-semibold text-amber-300">WHP</span>
-                <span className="text-[#64748B]">&bull;</span>
-                <span className="text-xl sm:text-2xl font-mono font-bold text-sky-300">
-                  {tqSummary.midrangeAvgWtqLbFt.toFixed(1)}
-                </span>
-                <span className="text-xs font-mono font-semibold text-sky-400">lb-ft</span>
+                {!isGpsOnly && (
+                  <>
+                    <span className="text-[#64748B]">&bull;</span>
+                    <span className="text-xl sm:text-2xl font-mono font-bold text-sky-300">
+                      {tqSummary.midrangeAvgWtqLbFt.toFixed(1)}
+                    </span>
+                    <span className="text-xs font-mono font-semibold text-sky-400">lb-ft</span>
+                  </>
+                )}
               </div>
               <div className="mt-3 pt-2.5 border-t border-[#1A2434] text-xs sm:text-sm font-mono text-[#94A3B8]">
-                {spanLowRpm.toLocaleString()}&ndash;{spanHighRpm.toLocaleString()} RPM &bull;{' '}
-                {data.flying_laps_count} Flying Laps
+                {spanLowRpm.toLocaleString()}&ndash;{spanHighRpm.toLocaleString()}{' '}
+                {isGpsOnly ? 'mph' : 'RPM'} &bull; {data.flying_laps_count} Flying Laps
               </div>
             </div>
 

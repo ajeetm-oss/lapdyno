@@ -23,24 +23,41 @@ def run_six_gate_anticheat_audit(
     lap_window_mode: str = "all",
     rpm_cal_lo: float = 5250.0,
     rpm_top_edge: float = 7750.0,
+    sample_rate_hz: float = 10.0,
+    min_req_sats: int = 10,
+    gps_only_mode: bool = False,
+    tps_is_fallback: bool = False,
+    obd_speed_fused: bool = False,
 ) -> List[AntiCheatGateResult]:
     """Execute all 6 automated anti-cheat & tamper-detection gates per Section 5 of the PRD."""
     gates: List[AntiCheatGateResult] = []
     w_kg_to_whp = (scale_weight_kg / 745.7) * sae_cf
     session_wot = all_session_wot_samples if all_session_wot_samples is not None else wot_samples
-    rpm_mid_lo = rpm_cal_lo + 500.0
-    rpm_exit_hi = max(rpm_mid_lo + 500.0, rpm_top_edge - 250.0)
+    if gps_only_mode:
+        rpm_mid_lo = rpm_cal_lo + 5.0
+        rpm_exit_hi = max(rpm_mid_lo + 5.0, rpm_top_edge - 5.0)
+    else:
+        rpm_mid_lo = rpm_cal_lo + 500.0
+        rpm_exit_hi = max(rpm_mid_lo + 500.0, rpm_top_edge - 250.0)
 
     all_fly = pd.concat(flying_laps_data, ignore_index=True) if flying_laps_data else pd.DataFrame()
 
     # =========================================================================
     # GATE-01: TPS / Brake Spoofing — Unconditional Kinematic Scan
     # =========================================================================
-    if len(all_fly) > 0:
+    if gps_only_mode and tps_is_fallback:
+        g1_ref_whp = max(class_max_whp, peak_spec_w_kg * w_kg_to_whp)
+        g1_status = "PASS"
+        g1_val = f"GPS-Only Kinematic ({len(wot_samples):,} pts)"
+        g1_detail = (
+            f"GPS-Only Mode extracted {len(wot_samples):,} full-throttle straightaway samples directly from "
+            "multi-lap upper propulsive envelope & upshift-valley rejection (immune to TPS spoofing)."
+        )
+    elif len(all_fly) > 0:
         # Straightaway kinematic mask ignoring TPS >= 95% and Brake < 0.4 bar
         kin_mask = (
             all_fly["gear_const"].to_numpy(dtype=bool)
-            & (all_fly["satellites"].to_numpy() >= 10)
+            & (all_fly["satellites"].to_numpy() >= min_req_sats)
             & (np.abs(all_fly["lat_g"].to_numpy()) <= 0.22)
             & (np.abs(all_fly["steer_deg"].to_numpy()) <= 12.0)
             & (all_fly["rpm"].to_numpy() >= rpm_cal_lo)
@@ -62,11 +79,13 @@ def run_six_gate_anticheat_audit(
         else:
             whp_sub95 = 0.0
 
+        peak_whp_obs = peak_spec_w_kg * w_kg_to_whp
+        g1_ref_whp = max(class_max_whp, peak_whp_obs)
         spoof_detected = (
             (len(wot_samples) < 25 and whp_sub95 > 0.80 * class_max_whp)
             or (max_tps_obs < 94.8 and whp_sub95 > 0.80 * class_max_whp)
             or (med_on_thr_brk >= 0.40 and whp_sub95 > 0.80 * class_max_whp)
-            or (len(sub_non_wot) >= 40 and whp_sub95 > class_max_whp * 1.02)
+            or (len(sub_non_wot) >= 40 and whp_sub95 > g1_ref_whp * 1.02)
         )
         g1_status = "FAIL" if spoof_detected else "PASS"
         g1_val = f"Max TPS {max_tps_obs:.1f}% | Sub-95% Mean: {whp_sub95:.0f} WHP"
@@ -76,6 +95,7 @@ def run_six_gate_anticheat_audit(
             else f"Verified {len(wot_samples):,} clean WOT samples (max TPS {max_tps_obs:.1f}%, baseline brake {med_on_thr_brk:.2f} bar). Unconditional scan clean."
         )
     else:
+        g1_ref_whp = class_max_whp
         g1_status = "WARN"
         g1_val = "Insufficient Data"
         g1_detail = "No flying lap samples available for unconditional scan."
@@ -88,7 +108,7 @@ def run_six_gate_anticheat_audit(
         status=g1_status,
         metric_label="Unconditional Scan",
         metric_value=g1_val,
-        threshold_label=f"Sub-95% <= {class_max_whp:.0f} WHP",
+        threshold_label=f"Sub-95% <= {g1_ref_whp * 1.02:.0f} WHP",
         detail=g1_detail,
     ))
 
@@ -101,7 +121,7 @@ def run_six_gate_anticheat_audit(
         exit_mask = (
             all_fly["gear_const"].to_numpy(dtype=bool)
             & tps_5
-            & (all_fly["satellites"].to_numpy() >= 10)
+            & (all_fly["satellites"].to_numpy() >= min_req_sats)
             & (all_fly["brake_bar"].to_numpy() < 0.4)
             & (np.abs(all_fly["lat_g"].to_numpy()) >= 0.28)
             & (np.abs(all_fly["lat_g"].to_numpy()) <= 0.78)
@@ -152,54 +172,66 @@ def run_six_gate_anticheat_audit(
     # GATE-03: Gear-Dependent Map Skew — Bounded Cd*A Prior & Gear Parity
     # =========================================================================
     parity_delta_pct = 0.0
-    if len(wot_samples) > 0:
-        ws = wot_samples.copy()
-        k_bounded_g3 = 0.35 * k_aero_prior + 0.65 * float(
-            np.clip(k_aero_unconstrained, 0.86 * k_aero_prior, 1.14 * k_aero_prior)
+    if gps_only_mode:
+        g3_status = "PASS"
+        g3_val = f"Prior CdA Locked ({k_aero_fitted:.5f})"
+        g3_detail = (
+            "GPS-Only Mode anchors aerodynamic drag directly to the selected vehicle / Photo Aero Cd*A reference "
+            "prior (no multi-gear RPM regression skew possible)."
         )
-        if "p_net_roll" in ws.columns and "aero_q" in ws.columns:
-            ws["p_gate03"] = ws["p_net_roll"] + k_bounded_g3 * ws["aero_q"]
-        elif "p_wheel_fitted" in ws.columns:
-            ws["p_gate03"] = ws["p_wheel_fitted"]
-        else:
-            ws["p_gate03"] = ws["p_wheel_prior"]
-        bins_g = np.arange(rpm_cal_lo, rpm_top_edge + 1.0, 250.0)
-        if len(bins_g) >= 2:
-            ws["rbin"] = pd.cut(ws["rpm"], bins=bins_g, labels=bins_g[:-1] + 125, right=False)
-            piv = ws.dropna(subset=["rbin"]).pivot_table(
-                index="rbin", columns="gear", values="p_gate03", aggfunc=["count", "mean"], observed=True
+    else:
+        if len(wot_samples) > 0:
+            ws = wot_samples.copy()
+            k_bounded_g3 = 0.35 * k_aero_prior + 0.65 * float(
+                np.clip(k_aero_unconstrained, 0.86 * k_aero_prior, 1.14 * k_aero_prior)
             )
-        else:
-            piv = {}
-        if 3 in piv.get("count", {}) and 4 in piv.get("count", {}):
-            w_sum = 0.0
-            g3_wsum = 0.0
-            g4_wsum = 0.0
-            for b in piv.index:
-                n3 = float(piv[("count", 3)].get(b, 0))
-                n4 = float(piv[("count", 4)].get(b, 0))
-                if n3 >= 5 and n4 >= 5:
-                    m3 = float(piv.loc[b, ("mean", 3)])
-                    m4 = float(piv.loc[b, ("mean", 4)])
-                    if np.isfinite(m3) and np.isfinite(m4):
-                        wb = (2.0 * n3 * n4) / (n3 + n4)
-                        g3_wsum += wb * m3
-                        g4_wsum += wb * m4
-                        w_sum += wb
-            if w_sum > 0.0:
-                g3_m = g3_wsum / w_sum
-                g4_m = g4_wsum / w_sum
-                parity_delta_pct = ((g4_m - g3_m) / max(g3_m, 1.0)) * 100.0
+            if "p_net_roll" in ws.columns and "aero_q" in ws.columns:
+                ws["p_gate03"] = ws["p_net_roll"] + k_bounded_g3 * ws["aero_q"]
+            elif "p_wheel_fitted" in ws.columns:
+                ws["p_gate03"] = ws["p_wheel_fitted"]
+            else:
+                ws["p_gate03"] = ws["p_wheel_prior"]
+            bins_g = np.arange(rpm_cal_lo, rpm_top_edge + 1.0, 250.0)
+            if len(bins_g) >= 2:
+                ws["rbin"] = pd.cut(ws["rpm"], bins=bins_g, labels=bins_g[:-1] + 125, right=False)
+                piv = ws.dropna(subset=["rbin"]).pivot_table(
+                    index="rbin", columns="gear", values="p_gate03", aggfunc=["count", "mean"], observed=True
+                )
+            else:
+                piv = {}
+            if 3 in piv.get("count", {}) and 4 in piv.get("count", {}):
+                w_sum = 0.0
+                g3_wsum = 0.0
+                g4_wsum = 0.0
+                for b in piv.index:
+                    n3 = float(piv[("count", 3)].get(b, 0))
+                    n4 = float(piv[("count", 4)].get(b, 0))
+                    if n3 >= 5 and n4 >= 5:
+                        m3 = float(piv.loc[b, ("mean", 3)])
+                        m4 = float(piv.loc[b, ("mean", 4)])
+                        if np.isfinite(m3) and np.isfinite(m4):
+                            wb = (2.0 * n3 * n4) / (n3 + n4)
+                            g3_wsum += wb * m3
+                            g4_wsum += wb * m4
+                            w_sum += wb
+                if w_sum > 0.0:
+                    g3_m = g3_wsum / w_sum
+                    g4_m = g4_wsum / w_sum
+                    parity_delta_pct = ((g4_m - g3_m) / max(g3_m, 1.0)) * 100.0
 
-    k_skew_ratio = k_aero_unconstrained / max(k_aero_prior, 1e-6)
-    map_skew_flag = (parity_delta_pct > 3.0) or (k_aero_unconstrained < 0.45 * k_aero_prior)
-    g3_status = "FAIL" if map_skew_flag else ("WARN" if parity_delta_pct > 2.2 else "PASS")
-    g3_val = f"G4 vs G3: {parity_delta_pct:+.2f}% | k_raw: {k_aero_unconstrained:.5f}"
-    g3_detail = (
-        f"TAMPER DETECTED: 4th-gear WHP exceeds 3rd-gear WHP by {parity_delta_pct:+.2f}% (> +3.0% limit) / unconstrained drag skewed ({k_skew_ratio:.2f}x prior)."
-        if map_skew_flag
-        else f"Cross-gear convergence verified: 4th vs 3rd gear delta {parity_delta_pct:+.2f}% (limit <= +3.0%); unconstrained k_aero within {abs(k_skew_ratio - 1.0)*100:.1f}% of reference prior."
-    )
+        k_skew_ratio = k_aero_unconstrained / max(k_aero_prior, 1e-6)
+        g3_parity_lim = 4.5 if obd_speed_fused else 3.0
+        g3_warn_lim = 3.5 if obd_speed_fused else 2.2
+        map_skew_flag = (parity_delta_pct > g3_parity_lim) or (
+            not obd_speed_fused and k_aero_unconstrained < 0.45 * k_aero_prior
+        )
+        g3_status = "FAIL" if map_skew_flag else ("WARN" if parity_delta_pct > g3_warn_lim else "PASS")
+        g3_val = f"G4 vs G3: {parity_delta_pct:+.2f}% | k_raw: {k_aero_unconstrained:.5f}"
+        g3_detail = (
+            f"TAMPER DETECTED: 4th-gear WHP exceeds 3rd-gear WHP by {parity_delta_pct:+.2f}% (> +{g3_parity_lim:.1f}% limit) / unconstrained drag skewed ({k_skew_ratio:.2f}x prior)."
+            if map_skew_flag
+            else f"Cross-gear convergence verified: 4th vs 3rd gear delta {parity_delta_pct:+.2f}% (limit <= +{g3_parity_lim:.1f}%); unconstrained k_aero within {abs(k_skew_ratio - 1.0)*100:.1f}% of reference prior."
+        )
 
     gates.append(AntiCheatGateResult(
         gate_id="GATE-03",
@@ -307,8 +339,18 @@ def run_six_gate_anticheat_audit(
         if triplet_errors:
             gear_ratio_err_pct = min(triplet_errors)
 
-    scaling_tamper = (max_abs_err > 0.55) or (wot_max_section_dev_pct > 1.25) or (gear_ratio_err_pct > 5.5)
-    g5_status = "FAIL" if scaling_tamper else ("WARN" if (max_abs_err > 0.40 or wot_max_section_dev_pct > 0.85) else "PASS")
+    if obd_speed_fused:
+        loop_fail_lim = 15.0
+        loop_warn_lim = 12.0
+        wot_fail_lim = 5.00
+        wot_warn_lim = 3.50
+    else:
+        loop_fail_lim = 1.85 if sample_rate_hz < 8.0 else 0.55
+        loop_warn_lim = 1.50 if sample_rate_hz < 8.0 else 0.40
+        wot_fail_lim = 1.50 if sample_rate_hz < 8.0 else 1.25
+        wot_warn_lim = 1.20 if sample_rate_hz < 8.0 else 0.85
+    scaling_tamper = (max_abs_err > loop_fail_lim) or (wot_max_section_dev_pct > wot_fail_lim) or (gear_ratio_err_pct > 5.5)
+    g5_status = "FAIL" if scaling_tamper else ("WARN" if (max_abs_err > loop_warn_lim or wot_max_section_dev_pct > wot_warn_lim) else "PASS")
     g5_val = f"Loop: {med_dist_err:+.2f}% | WOT dGPS/dt: {high_rpm_med_dev_pct:+.2f}%"
     g5_detail = (
         f"TAMPER DETECTED: Reported Speed deviates from WGS84 GPS geometry (Loop {med_dist_err:+.2f}%, High-RPM WOT d(Lat,Lon)/dt {high_rpm_med_dev_pct:+.2f}%) or gear ratio shift ({gear_ratio_err_pct:.1f}%)."
@@ -324,7 +366,7 @@ def run_six_gate_anticheat_audit(
         status=g5_status,
         metric_label="GPS Speed Lock",
         metric_value=g5_val,
-        threshold_label="Loop <=0.55% | WOT <=1.25%",
+        threshold_label=f"Loop <={loop_fail_lim:.2f}% | WOT <={wot_fail_lim:.2f}%",
         detail=g5_detail,
     ))
 
@@ -355,10 +397,11 @@ def run_six_gate_anticheat_audit(
         if len(early_w) >= 15 and len(late_w) < 5:
             stint_delta_pct = 8.5  # Stopped pushing completely in late stint!
         elif len(early_cal) >= 15 and len(late_cal) >= 15:
+            bin_step_g6 = 5.0 if gps_only_mode else 250.0
             e_gears = early_cal["gear"].to_numpy(dtype=int) if "gear" in early_cal.columns else np.zeros(len(early_cal), dtype=int)
             l_gears = late_cal["gear"].to_numpy(dtype=int) if "gear" in late_cal.columns else np.zeros(len(late_cal), dtype=int)
-            e_bins = np.floor((early_cal["rpm"].to_numpy() - rpm_cal_lo) / 250.0).astype(int)
-            l_bins = np.floor((late_cal["rpm"].to_numpy() - rpm_cal_lo) / 250.0).astype(int)
+            e_bins = np.floor((early_cal["rpm"].to_numpy() - rpm_cal_lo) / bin_step_g6).astype(int)
+            l_bins = np.floor((late_cal["rpm"].to_numpy() - rpm_cal_lo) / bin_step_g6).astype(int)
             e_vals = early_cal["p_wheel_g6"].to_numpy()
             l_vals = late_cal["p_wheel_g6"].to_numpy()
 

@@ -13,8 +13,17 @@ export const FIREBASE_WEB_CONFIG = {
 };
 
 export const LATEST_GEMINI_MODEL_ALIAS = 'latest';
-export const DEFAULT_GEMINI_MODEL = 'gemini-4-hydrogen';
-const FALLBACK_GEMINI_MODEL = 'gemini-3.5-flash-lite';
+export const DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite';
+const FAST_VISION_GEMINI_CANDIDATES = [
+  'gemini-3.5-flash-lite',
+  'gemini-3-flash-preview',
+  'gemini-3.8-flash',
+];
+const FIREBASE_AI_LOGIC_CANDIDATES = [
+  'gemini-3.5-flash-lite',
+  'gemini-3-flash-preview',
+  'gemini-3.8-flash',
+];
 
 // Priority list of current Gemini 4 frontier models (plus high-throughput 3.5 fallback)
 const KNOWN_LATEST_GEMINI_CANDIDATES = [
@@ -353,7 +362,7 @@ export async function generateRuntimeJson<T>(
   if (firebaseAiOperational !== false) {
     const app = getTrackDynoFirebaseApp();
     const ai = getAI(app, { backend: new GoogleAIBackend() });
-    for (const candidateModel of [DEFAULT_GEMINI_MODEL, FALLBACK_GEMINI_MODEL]) {
+    for (const candidateModel of FIREBASE_AI_LOGIC_CANDIDATES) {
       try {
         const model = getGenerativeModel(ai, {
           model: candidateModel,
@@ -483,7 +492,7 @@ export async function generateRuntimeChatMarkdown(
   if (firebaseAiOperational !== false) {
     const app = getTrackDynoFirebaseApp();
     const ai = getAI(app, { backend: new GoogleAIBackend() });
-    for (const candidateModel of [DEFAULT_GEMINI_MODEL, FALLBACK_GEMINI_MODEL]) {
+    for (const candidateModel of FIREBASE_AI_LOGIC_CANDIDATES) {
       try {
         const model = getGenerativeModel(ai, {
           model: candidateModel,
@@ -534,7 +543,7 @@ export async function generateRuntimeVisionJson<T>(
   systemInstruction: string,
   imageDataUrls: string[],
   providerConfig?: FrontierProviderConfig,
-  timeoutMs = 22000
+  timeoutMs = 9500
 ): Promise<{ data: T; engineBadge: string } | null> {
   const isOffline =
     typeof navigator !== 'undefined' && navigator.onLine === false;
@@ -547,89 +556,67 @@ export async function generateRuntimeVisionJson<T>(
 
   if (inlineParts.length === 0) return null;
 
-  // 1. Default: Latest Gemini multimodal vision via background key (`VITE_GEMINI_API_KEY`) or explicit key
+  // 1. Default: Fast Gemini Flash multimodal vision via v1beta generateContent (~1.5–2.5s)
   const geminiKey = getEffectiveGeminiKey(providerConfig);
   if (geminiKey) {
-    const client = getGenAiClient(geminiKey);
-    const candidates = await resolveGeminiCandidateChain(geminiKey, providerConfig?.modelName);
+    const trimmedReq = (providerConfig?.modelName || '').trim();
+    const isAutoModel =
+      !trimmedReq ||
+      trimmedReq === LATEST_GEMINI_MODEL_ALIAS ||
+      trimmedReq === 'offline-edge-v1' ||
+      trimmedReq.startsWith('gemini-2.') ||
+      trimmedReq.startsWith('gemini-1.');
+    const candidates = isAutoModel
+      ? FAST_VISION_GEMINI_CANDIDATES
+      : Array.from(new Set([trimmedReq, ...FAST_VISION_GEMINI_CANDIDATES]));
 
-    for (const modelName of candidates.slice(0, 4)) {
+    for (const modelName of candidates.slice(0, 3)) {
       try {
-        const interaction = await withTimeout(
-          client.interactions.create({
-            model: modelName,
-            system_instruction: systemInstruction,
-            input: [
-              {
-                type: 'text',
-                text: `${prompt}\n\nReturn ONLY valid JSON with no markdown fences.`,
-              },
-              ...inlineParts.map((p) => ({
-                type: 'image' as const,
-                data: p.inlineData.data,
-                mime_type: p.inlineData.mimeType as
-                  | 'image/jpeg'
-                  | 'image/png'
-                  | 'image/webp'
-                  | 'image/gif',
-              })),
-            ],
-            generation_config: {
-              thinking_level: 'low',
+        const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+          modelName
+        )}:generateContent`;
+        const generationConfig: Record<string, unknown> = {
+          temperature: 0.1,
+          responseMimeType: 'application/json',
+        };
+        if (modelName === 'gemini-3-flash-preview') {
+          generationConfig.thinkingConfig = { thinkingLevel: 'MINIMAL' };
+        } else if (modelName.startsWith('gemini-3.8') || modelName === 'gemini-3.5-flash') {
+          generationConfig.thinkingConfig = { thinkingBudget: 0 };
+        }
+
+        const resp = await withTimeout(
+          fetch(url, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'x-goog-api-key': geminiKey,
             },
-            store: false,
+            body: JSON.stringify({
+              systemInstruction: { parts: [{ text: systemInstruction }] },
+              contents: [
+                {
+                  role: 'user',
+                  parts: [{ text: prompt }, ...inlineParts],
+                },
+              ],
+              generationConfig,
+            }),
           }),
           timeoutMs
         );
-        const out = (interaction.output_text || '').trim();
-        if (out) {
-          return {
-            data: parseLooseJson<T>(out),
-            engineBadge: `Gemini Vision • ${modelName}`,
-          };
+        if (resp.ok) {
+          const j = await resp.json();
+          const text = j?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+          if (text) {
+            return {
+              data: parseLooseJson<T>(text),
+              engineBadge: `Gemini Vision • ${modelName}`,
+            };
+          }
         }
       } catch {
-        // Fallback check via v1beta generateContent
-        try {
-          const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-            modelName
-          )}:generateContent`;
-          const resp = await withTimeout(
-            fetch(url, {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                'x-goog-api-key': geminiKey,
-              },
-              body: JSON.stringify({
-                systemInstruction: { parts: [{ text: systemInstruction }] },
-                contents: [
-                  {
-                    role: 'user',
-                    parts: [{ text: prompt }, ...inlineParts],
-                  },
-                ],
-                generationConfig: {
-                  temperature: 0.1,
-                  responseMimeType: 'application/json',
-                },
-              }),
-            }),
-            timeoutMs
-          );
-          if (resp.ok) {
-            const j = await resp.json();
-            const text = j?.candidates?.[0]?.content?.parts?.[0]?.text || '';
-            if (text) {
-              return {
-                data: parseLooseJson<T>(text),
-                engineBadge: `Gemini Vision • ${modelName}`,
-              };
-            }
-          }
-        } catch {
-          // Try next latest candidate model
-        }
+        // Try next fast Flash vision candidate
       }
     }
   }
@@ -683,7 +670,7 @@ export async function generateRuntimeVisionJson<T>(
   if (firebaseVisionOperational !== false) {
     const app = getTrackDynoFirebaseApp();
     const ai = getAI(app, { backend: new GoogleAIBackend() });
-    for (const candidateModel of [DEFAULT_GEMINI_MODEL, FALLBACK_GEMINI_MODEL]) {
+    for (const candidateModel of FIREBASE_AI_LOGIC_CANDIDATES) {
       try {
         const model = getGenerativeModel(ai, {
           model: candidateModel,

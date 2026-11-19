@@ -3,25 +3,26 @@ import rawEmbedded from './embeddedCatalogData.json';
 import { computeAllCorrectionFactors } from './exportDynoCsv';
 import { degreesToCompassCardinal, recognizeCircuitByCoords } from './weatherCircuitEngine';
 import { isXrkOrXrzBytes, parseXrkBytes, type XrkParseOutput } from './xrkParser';
-import type {
-  AnalysisResponse,
-  AntiCheatGateResult,
-  ChannelMappingInfo,
-  ChannelOverrideSpec,
-  ChassisProfile,
-  ComplianceMetrics,
-  DetectedGearCluster,
-  DynoBinPoint,
-  InterpolatedDynoPoint,
-  LapSummary,
-  LapWindowMode,
-  MetadataCatalogResponse,
-  NasaClassRule,
-  SolveParams,
-  TireCompound,
-  TrackMapStation,
-  TransponderVerificationSummary,
-  WotScatterSample,
+import {
+  buildCustomChassisProfile,
+  type AnalysisResponse,
+  type AntiCheatGateResult,
+  type ChannelMappingInfo,
+  type ChannelOverrideSpec,
+  type ChassisProfile,
+  type ComplianceMetrics,
+  type DetectedGearCluster,
+  type DynoBinPoint,
+  type InterpolatedDynoPoint,
+  type LapSummary,
+  type LapWindowMode,
+  type MetadataCatalogResponse,
+  type NasaClassRule,
+  type SolveParams,
+  type TireCompound,
+  type TrackMapStation,
+  type TransponderVerificationSummary,
+  type WotScatterSample,
 } from './types';
 
 interface EmbeddedBundle {
@@ -87,7 +88,10 @@ export function clearLastUploadedSession(): void {
 }
 
 export function getOfflineCatalog(): MetadataCatalogResponse {
-  return EMBEDDED.catalog;
+  return {
+    ...EMBEDDED.catalog,
+    presets: EMBEDDED.catalog.presets.filter((p) => p.id !== 'garmin_catalyst_csv'),
+  };
 }
 
 export function computeSaeJ1349(
@@ -105,11 +109,18 @@ function resolveClassRule(targetClass: string): NasaClassRule {
   );
 }
 
-function resolveChassis(chassisId: string): ChassisProfile {
-  return (
+function resolveChassis(
+  chassisId: string,
+  customMakeModel?: string | null,
+  customVehicleCategory?: string | null
+): ChassisProfile {
+  const found =
     EMBEDDED.catalog.chassis_list.find((c) => c.id === chassisId) ||
-    EMBEDDED.catalog.chassis_list[0]
-  );
+    EMBEDDED.catalog.chassis_list[0];
+  if (found.id !== 'other') {
+    return found;
+  }
+  return buildCustomChassisProfile(found, customMakeModel, customVehicleCategory);
 }
 
 function hydratePreset(key: string): AnalysisResponse {
@@ -334,7 +345,11 @@ function buildTransponderAuditFromSummaries(
 export function recomputeSessionWithParams(base: AnalysisResponse, params: SolveParams): AnalysisResponse {
   const t0 = performance.now();
   const res: AnalysisResponse = JSON.parse(JSON.stringify(base));
-  const chassis = resolveChassis(params.chassis_id);
+  const chassis = resolveChassis(
+    params.chassis_id,
+    params.custom_make_model,
+    params.custom_vehicle_category
+  );
   const classRule = resolveClassRule(params.target_class);
 
   const { saeCf, stdCf, dinCf, rhoAir } = computeSaeJ1349(
@@ -577,9 +592,10 @@ export function recomputeSessionWithParams(base: AnalysisResponse, params: Solve
       );
     };
 
-    const g3Whp = rescaleGear(b.gear3_whp, r3, b.gear3_hdg_sin, b.gear3_hdg_cos);
-    const g4Whp = rescaleGear(b.gear4_whp, r4, b.gear4_hdg_sin, b.gear4_hdg_cos);
-    const g5Whp = rescaleGear(b.gear5_whp, r5, b.gear5_hdg_sin, b.gear5_hdg_cos);
+    const isGpsOnly = Boolean(base.gps_only_mode);
+    const g3Whp = isGpsOnly ? null : rescaleGear(b.gear3_whp, r3, b.gear3_hdg_sin, b.gear3_hdg_cos);
+    const g4Whp = isGpsOnly ? null : rescaleGear(b.gear4_whp, r4, b.gear4_hdg_sin, b.gear4_hdg_cos);
+    const g5Whp = isGpsOnly ? null : rescaleGear(b.gear5_whp, r5, b.gear5_hdg_sin, b.gear5_hdg_cos);
     const tqFactor = 5252.1131 / Math.max(b.rpm, 1);
     const bhp = whp * crankMult;
 
@@ -590,26 +606,31 @@ export function recomputeSessionWithParams(base: AnalysisResponse, params: Solve
       whp_ci_low: Number((whp - ciHalf).toFixed(1)),
       whp_ci_high: Number((whp + ciHalf).toFixed(1)),
       bhp: Number(bhp.toFixed(1)),
-      wtq_lbft: Number((whp * tqFactor).toFixed(1)),
-      wtq_ci_low: Number(((whp - ciHalf) * tqFactor).toFixed(1)),
-      wtq_ci_high: Number(((whp + ciHalf) * tqFactor).toFixed(1)),
-      ctq_lbft: Number((bhp * tqFactor).toFixed(1)),
+      wtq_lbft: isGpsOnly ? undefined : Number((whp * tqFactor).toFixed(1)),
+      wtq_ci_low: isGpsOnly ? undefined : Number(((whp - ciHalf) * tqFactor).toFixed(1)),
+      wtq_ci_high: isGpsOnly ? undefined : Number(((whp + ciHalf) * tqFactor).toFixed(1)),
+      ctq_lbft: isGpsOnly ? undefined : Number((bhp * tqFactor).toFixed(1)),
       gear3_whp: g3Whp,
-      gear3_wtq: g3Whp !== null ? Number((g3Whp * tqFactor).toFixed(1)) : null,
+      gear3_wtq: !isGpsOnly && g3Whp !== null ? Number((g3Whp * tqFactor).toFixed(1)) : null,
       gear4_whp: g4Whp,
-      gear4_wtq: g4Whp !== null ? Number((g4Whp * tqFactor).toFixed(1)) : null,
+      gear4_wtq: !isGpsOnly && g4Whp !== null ? Number((g4Whp * tqFactor).toFixed(1)) : null,
       gear5_whp: g5Whp,
-      gear5_wtq: g5Whp !== null ? Number((g5Whp * tqFactor).toFixed(1)) : null,
+      gear5_wtq: !isGpsOnly && g5Whp !== null ? Number((g5Whp * tqFactor).toFixed(1)) : null,
     };
   });
 
-  const nasa6ptRpms = [-2000, -1500, -1000, -500, 0, 500].map((off) => peakRpm + off);
+  const isGpsOnly = Boolean(base.gps_only_mode);
+  res.gps_only_mode = isGpsOnly;
+  const nasa6ptRpms = (isGpsOnly
+    ? [-20, -15, -10, -5, 0, 5]
+    : [-2000, -1500, -1000, -500, 0, 500]
+  ).map((off) => peakRpm + off);
   res.dyno_bins = res.dyno_bins.map((b) => ({
     ...b,
     is_nasa_6pt: nasa6ptRpms.includes(b.rpm),
   }));
 
-  // Re-evaluate 50-RPM PCHIP smooth curve directly from updated dyno_bins so curve passes cleanly through bins
+  // Re-evaluate PCHIP smooth curve directly from updated dyno_bins so curve passes cleanly through bins
   if (res.dyno_bins.length >= 3) {
     const validXRpm = res.dyno_bins.map((b) => b.rpm);
     const validYSpec = res.dyno_bins.map((b) => b.p_spec_w_kg);
@@ -618,9 +639,10 @@ export function recomputeSessionWithParams(base: AnalysisResponse, params: Solve
     const pchipSe = createPchipEvaluator(validXRpm, validSeSpec);
     const rMin = validXRpm[0];
     const rMax = validXRpm[validXRpm.length - 1];
-    const rStart = Math.floor(rMin / 50) * 50;
+    const rStep = isGpsOnly ? 1 : 50;
+    const rStart = isGpsOnly ? Math.round(rMin) : Math.floor(rMin / 50) * 50;
     const rebuiltSmooth: InterpolatedDynoPoint[] = [];
-    for (let r50 = rStart; r50 <= rMax; r50 += 50) {
+    for (let r50 = rStart; r50 <= rMax; r50 += rStep) {
       if (r50 < rMin) continue;
       const sp = pchipY(r50);
       const se = Math.max(0.2, pchipSe(r50));
@@ -635,10 +657,10 @@ export function recomputeSessionWithParams(base: AnalysisResponse, params: Solve
         whp_ci_low: Number((whp - ci).toFixed(1)),
         whp_ci_high: Number((whp + ci).toFixed(1)),
         bhp: Number(bhp.toFixed(1)),
-        wtq_lbft: Number((whp * tqFactor).toFixed(1)),
-        wtq_ci_low: Number(((whp - ci) * tqFactor).toFixed(1)),
-        wtq_ci_high: Number(((whp + ci) * tqFactor).toFixed(1)),
-        ctq_lbft: Number((bhp * tqFactor).toFixed(1)),
+        wtq_lbft: isGpsOnly ? undefined : Number((whp * tqFactor).toFixed(1)),
+        wtq_ci_low: isGpsOnly ? undefined : Number(((whp - ci) * tqFactor).toFixed(1)),
+        wtq_ci_high: isGpsOnly ? undefined : Number(((whp + ci) * tqFactor).toFixed(1)),
+        ctq_lbft: isGpsOnly ? undefined : Number((bhp * tqFactor).toFixed(1)),
         is_nasa_6pt: nasa6ptRpms.includes(r50),
       });
     }
@@ -765,13 +787,13 @@ export function recomputeSessionWithParams(base: AnalysisResponse, params: Solve
   const popDynoBins = res.dyno_bins.filter((b) => b.sample_count >= 5);
   const tqPool = popDynoBins.length > 0 ? popDynoBins : res.dyno_bins;
   const peakTqBin =
-    tqPool.length > 0
+    !isGpsOnly && tqPool.length > 0
       ? tqPool.reduce((best, cur) => ((cur.wtq_lbft || 0) > (best.wtq_lbft || 0) ? cur : best))
       : null;
   const midTqBins = tqPool.filter((b) => b.rpm >= 5250 && b.rpm <= 7000);
   const avgTqPool = midTqBins.length > 0 ? midTqBins : tqPool;
   const avgWtq =
-    avgTqPool.length > 0
+    !isGpsOnly && avgTqPool.length > 0
       ? avgTqPool.reduce((a, b) => a + (b.wtq_lbft || 0), 0) / avgTqPool.length
       : 0;
 
@@ -796,9 +818,9 @@ export function recomputeSessionWithParams(base: AnalysisResponse, params: Solve
     peak_whp: Number(peakWhpExact.toFixed(1)),
     peak_whp_rounded: peakWhpRounded,
     peak_bhp_rounded: Math.round(peakWhpExact * crankMult),
-    peak_wtq_lbft: peakTqBin ? Number((peakTqBin.wtq_lbft || 0).toFixed(1)) : undefined,
-    peak_wtq_rpm: peakTqBin ? peakTqBin.rpm : undefined,
-    avg_wtq_lbft: Number(avgWtq.toFixed(1)),
+    peak_wtq_lbft: !isGpsOnly && peakTqBin ? Number((peakTqBin.wtq_lbft || 0).toFixed(1)) : undefined,
+    peak_wtq_rpm: !isGpsOnly && peakTqBin ? peakTqBin.rpm : undefined,
+    avg_wtq_lbft: isGpsOnly ? undefined : Number(avgWtq.toFixed(1)),
     nasa_6pt_rpms: nasa6ptRpms,
     nasa_6pt_spec_w_kg: Number(nasa6ptSpec.toFixed(2)),
     nasa_6pt_whp: Number(nasa6ptWhpExact.toFixed(1)),
@@ -947,6 +969,12 @@ export function decodeTelemetryBytes(
 export const CHANNEL_ALIASES: Record<string, string[]> = {
   velocity_kmh: [
     'velocity',
+    'velocity kmh',
+    'velocity_kmh',
+    'velocity kph',
+    'velocity_kph',
+    'velocity mph',
+    'velocity_mph',
     'gps_speed',
     'ground speed',
     'ground_speed',
@@ -958,6 +986,10 @@ export const CHANNEL_ALIASES: Record<string, string[]> = {
     'speed_kph',
     'speed_mph',
     'gps speed',
+    'gpsspeed',
+    'gps_spd',
+    'speed_gps',
+    'speed_obd',
     'indicated_vehicle_speed',
     'vehspeed',
     'v_gps',
@@ -965,6 +997,9 @@ export const CHANNEL_ALIASES: Record<string, string[]> = {
     'veh_gnd_vel_imperial',
     'vehicle speed',
     'vehicle_speed',
+    'vehiclespeed',
+    'vehiclespeed(mph)',
+    'vehiclespeed(km/h)',
     'ground_velocity',
     'gps vel',
     'gps_vel',
@@ -1003,6 +1038,7 @@ export const CHANNEL_ALIASES: Record<string, string[]> = {
     'lat (deg)',
     'poslat',
     'gps_latitude',
+    'gpslatitude',
     'lat_wgs84',
     'latitude_wgs84',
     'pos_lat',
@@ -1023,6 +1059,7 @@ export const CHANNEL_ALIASES: Record<string, string[]> = {
     'lon (deg)',
     'poslong',
     'gps_longitude',
+    'gpslongitude',
     'lon_wgs84',
     'longitude_wgs84',
     'lng',
@@ -1040,6 +1077,7 @@ export const CHANNEL_ALIASES: Record<string, string[]> = {
     'height',
     'altitude',
     'gps_altitude',
+    'gpsaltitude',
     'gps altitude',
     'elevation',
     'elevation (m)',
@@ -1100,6 +1138,8 @@ export const CHANNEL_ALIASES: Record<string, string[]> = {
     'eng_spd',
     'engine_spd',
     'enginespeed',
+    'engspeed',
+    'obdrpm',
     'motec_rpm',
     'ecu_rpm',
     'can_rpm',
@@ -1121,6 +1161,8 @@ export const CHANNEL_ALIASES: Record<string, string[]> = {
     'throttle_position',
     'throttle position',
     'throttle position (%)',
+    'throttleposition',
+    'throttleposition(%)',
     'tps',
     'tps (%)',
     'tps_pct',
@@ -1138,21 +1180,42 @@ export const CHANNEL_ALIASES: Record<string, string[]> = {
     'ethrottle',
     'e_throttle',
     'obd_throttle',
+    'obd_tps',
+    'rel_tps',
+    'abs_tps',
+    'relative_throttle_pos',
+    'absolute_throttle_pos',
+    'ecu_throttle_pos',
+    'ecu_throttlepos',
+    'ecu_tps',
+    'ecu_throttle',
+    'can_tps',
+    'can_throttle',
+    'can_throttle_pos',
     'pedalpos',
     'pedal_pos',
     'pedal_position',
+    'pedalforce',
+    'pedal_force',
+    'pedal force',
     'aps',
     'pps',
     'accel_pedal',
     'accel_pedal_pos',
     'accelerator_pedal',
+    'acceleratorpedal',
+    'accelerator_pedal_pos',
+    'accpedal',
+    'acc_pedal',
     'pedal_demand',
     'pedal_demand_raw',
     'driver_demand',
     'throttle_pedal',
+    'gas_pedal',
   ],
   brake_bar: [
     'brake_pressure',
+    'brakepressure',
     'brake pressure',
     'brake_press',
     'brake pres front',
@@ -1175,6 +1238,10 @@ export const CHANNEL_ALIASES: Record<string, string[]> = {
     'brake_bar',
     'brake',
     'brake (%)',
+    'brake (calculated)',
+    'brake(calc)',
+    'brake_calc',
+    'brakecalc',
     'brake_position',
     'brake position',
     'brake_pedal',
@@ -1215,6 +1282,8 @@ export const CHANNEL_ALIASES: Record<string, string[]> = {
   ],
   steer_deg: [
     'steering_angle',
+    'steeringangle',
+    'steerangle',
     'steer_angle',
     'steer_deg',
     'steering angle',
@@ -1238,7 +1307,11 @@ export const CHANNEL_ALIASES: Record<string, string[]> = {
     'time',
     'time (s)',
     'session_time',
+    'sessiontime',
     'session time',
+    'time_lap',
+    'lap_time',
+    'laptime',
     'session_clock_sec',
     'timestamp',
     'utc time',
@@ -1260,6 +1333,7 @@ export const CHANNEL_ALIASES: Record<string, string[]> = {
     'lap distance',
     'lap distance (m)',
     'lapdistance',
+    'distance_km',
     'dist',
     'distance (m)',
     'odom',
@@ -1578,6 +1652,16 @@ function median(arr: number[]): number {
   return s.length % 2 !== 0 ? s[mid] : 0.5 * (s[mid - 1] + s[mid]);
 }
 
+function percentileLinear(sortedArr: number[], pct: number): number {
+  if (sortedArr.length === 0) return 0;
+  if (sortedArr.length === 1) return sortedArr[0];
+  const idx = (Math.max(0, Math.min(100, pct)) / 100.0) * (sortedArr.length - 1);
+  const lo = Math.floor(idx);
+  const hi = Math.min(sortedArr.length - 1, lo + 1);
+  const frac = idx - lo;
+  return sortedArr[lo] + frac * (sortedArr[hi] - sortedArr[lo]);
+}
+
 function gradient(arr: number[], dx = 1.0): number[] {
   const n = arr.length;
   if (n === 0) return [];
@@ -1807,6 +1891,8 @@ function parseSingleTelemetryText(
     platform = 'Racelogic VBOX (.VBO)';
     isSpaceDelimitedVbo = true;
     let section = '';
+    const headerNames: string[] = [];
+    const commentLines: string[] = [];
     for (let i = 0; i < lines.length; i++) {
       const s = lines[i].trim();
       if (!s) continue;
@@ -1818,11 +1904,66 @@ function parseSingleTelemetryText(
         }
         continue;
       }
-      if (section === '[column names]') {
+      if (section === '[header]') {
+        headerNames.push(s);
+      } else if (section === '[comments]') {
+        commentLines.push(s);
+      } else if (section === '[column names]') {
         headers.push(...s.split(/\s+/));
       } else if (section === '[channel units]' || section === '[units]') {
         units.push(...s.split(/\s+/));
       }
+    }
+    if (headers.length === 0 && headerNames.length > 0) {
+      headers = [...headerNames];
+    } else if (headerNames.length > 0 && headerNames.length === headers.length) {
+      const knownVboAliases = new Set<string>();
+      for (const list of Object.values(CHANNEL_ALIASES)) {
+        for (const a of list) {
+          knownVboAliases.add(a);
+          knownVboAliases.add(slugCol(a));
+        }
+      }
+      for (let k = 0; k < headers.length; k++) {
+        const cNorm = normCol(headers[k]);
+        const hNorm = normCol(headerNames[k]);
+        const cKnown =
+          knownVboAliases.has(cNorm) ||
+          knownVboAliases.has(stripTrailingUnits(cNorm)) ||
+          knownVboAliases.has(slugCol(cNorm));
+        const hKnown =
+          knownVboAliases.has(hNorm) ||
+          knownVboAliases.has(stripTrailingUnits(hNorm)) ||
+          knownVboAliases.has(slugCol(hNorm));
+        if (!cKnown && hKnown) {
+          headers[k] = headerNames[k].trim();
+        }
+        if (!units[k]) {
+          for (const uTok of ['mph', 'kmh', 'kph', 'km/h', 'ft', 'psi', 'bar']) {
+            if (hNorm.endsWith(` ${uTok}`) || hNorm.endsWith(`(${uTok})`) || hNorm.endsWith(`[${uTok}]`)) {
+              units[k] = uTok === 'kmh' || uTok === 'kph' ? 'km/h' : uTok;
+              break;
+            }
+          }
+        }
+      }
+    }
+    const vboMetaBlob = `${commentLines.join(' ')} ${headerNames.join(' ')} ${lowerName}`.toLowerCase();
+    if (vboMetaBlob.includes('porsche') || vboMetaBlob.includes('track precision') || vboMetaBlob.includes('ptpa')) {
+      platform = 'Porsche Track Precision (.VBO)';
+    } else if (vboMetaBlob.includes('trackaddict') || vboMetaBlob.includes('racerender') || vboMetaBlob.includes('hp tuners')) {
+      platform = 'TrackAddict (.VBO)';
+    } else if (vboMetaBlob.includes("harry's") || vboMetaBlob.includes('laptimer') || vboMetaBlob.includes('gps-laptimer')) {
+      platform = "Harry's LapTimer (.VBO)";
+    } else if (vboMetaBlob.includes('track attack') || vboMetaBlob.includes('trackattack')) {
+      platform = 'Track Attack (.VBO)';
+    } else if (vboMetaBlob.includes('racechrono')) {
+      platform = 'RaceChrono Pro (.VBO)';
+    } else if (vboMetaBlob.includes('racebox')) {
+      platform = 'RaceBox Pro (.VBO)';
+    }
+    if (channelOverrides && Object.keys(channelOverrides).length > 0) {
+      platform = `${platform} (Custom Mapped)`;
     }
   } else if (
     lines
@@ -1864,10 +2005,14 @@ function parseSingleTelemetryText(
       platform = 'RaceBox Pro (CSV)';
     } else if (headLower.includes('racechrono') || lowerName.includes('racechrono')) {
       platform = 'RaceChrono Pro (CSV)';
+    } else if (headLower.includes('porsche') || headLower.includes('track precision') || lowerName.includes('ptpa')) {
+      platform = 'Porsche Track Precision (CSV)';
     } else if (headLower.includes('racerender') || headLower.includes('trackaddict') || lowerName.includes('trackaddict')) {
       platform = 'TrackAddict (CSV)';
-    } else if (headLower.includes('harry') || headLower.includes('laptimer')) {
+    } else if (headLower.includes('harry') || headLower.includes('laptimer') || lowerName.includes('laptimergpsrecdb')) {
       platform = "Harry's LapTimer (CSV)";
+    } else if (headLower.includes('track attack') || headLower.includes('trackattack') || lowerName.includes('trackattack')) {
+      platform = 'Track Attack (CSV)';
     } else if (headLower.includes('solostorm') || lowerName.includes('solostorm')) {
       platform = 'SoloStorm (CSV)';
     } else if (headLower.includes('apex pro') || lowerName.includes('apexpro')) {
@@ -2013,10 +2158,14 @@ function parseSingleTelemetryText(
     if (hJoin.includes('braketrigger') || hJoin.includes('avi sync time') || hJoin.includes('dual antenna status')) {
       platform = 'Racelogic VBOX (Circuit Tools CSV)';
     } else if (platform === 'Generic CSV Telemetry') {
-      if (hJoin.includes('fragment_id') || (hJoin.includes('combined_acc') && hJoin.includes('device_update_rate'))) {
+      if (hJoin.includes('pedalforce') && (hJoin.includes('enginespeed') || hJoin.includes('gpslatitude'))) {
+        platform = 'Porsche Track Precision (CSV)';
+      } else if (hJoin.includes('fragment_id') || (hJoin.includes('combined_acc') && hJoin.includes('device_update_rate'))) {
         platform = 'RaceChrono Pro (CSV)';
       } else if (hJoin.includes('predicted lap time')) {
         platform = 'TrackAddict (CSV)';
+      } else if (hJoin.includes('time_lap') && hJoin.includes('speed_kph')) {
+        platform = "Harry's LapTimer (CSV)";
       } else if (hJoin.includes('garmin') || lowerName.includes('garmin')) {
         platform = 'Garmin Catalyst (OBD/CSV)';
       } else if (hJoin.includes('gforcey') || lowerName.includes('racebox')) {
@@ -2071,8 +2220,8 @@ function parseSingleTelemetryText(
   const idxLon = selectIdx('lon_deg');
   const idxAlt = selectIdx('alt_m');
   const idxSats = selectIdx('satellites');
-  const idxRpm = selectIdx('rpm');
-  const idxTps = selectIdx('tps_pct');
+  let idxRpm = selectIdx('rpm');
+  let idxTps = selectIdx('tps_pct');
   let idxBrake = selectIdx('brake_bar');
   const idxLatG = selectIdx('lat_g');
   const idxSteer = selectIdx('steer_deg');
@@ -2089,11 +2238,6 @@ function parseSingleTelemetryText(
   if (idxLat < 0 || idxLon < 0) {
     throw new Error(
       'Telemetry file is missing GPS Latitude / Longitude columns. TrackDyno requires 2D GPS coordinates to map track grade and verify speed. If your log uses custom headers, click "Car Photo & Columns" -> "Custom Column Mapper".'
-    );
-  }
-  if (idxRpm < 0) {
-    throw new Error(
-      'Telemetry file is missing an Engine Speed (RPM) column. Per 2026 NASA ST/TT rules, OBD-II/CAN RPM logging is required, or click "Car Photo & Columns" -> "Custom Column Mapper" for custom RPM headers.'
     );
   }
 
@@ -2127,7 +2271,7 @@ function parseSingleTelemetryText(
 
   let uVel = getUnit(idxVel, 'velocity_kmh');
   const uAlt = getUnit(idxAlt, 'alt_m');
-  const uRpm = getUnit(idxRpm, 'rpm');
+  let uRpm = getUnit(idxRpm, 'rpm');
   let uBrk = getUnit(idxBrake, 'brake_bar');
   let uLatG = getUnit(idxLatG, 'lat_g');
   const uDist = getUnit(idxDist, 'dist_m');
@@ -2151,6 +2295,73 @@ function parseSingleTelemetryText(
     }
     const cols = isSpaceDelimitedVbo ? rawLine.split(/\s+/) : splitDelimitedLine(rawLine, delimiter);
     if (cols.length >= 4) rows.push(cols);
+  }
+
+  // Guard against blank/all-zero template RPM columns (e.g. TrackAddict / RaceChrono GPS-only exports)
+  if (!isOv('rpm')) {
+    const isLiveCsvRpm = (cIdx: number): boolean => {
+      if (cIdx < 0) return false;
+      let cnt = 0;
+      let maxV = -Infinity;
+      const uCand = getUnit(cIdx, 'rpm');
+      const mult = uCand === 'krpm' ? 1000.0 : 1.0;
+      for (let i = 0; i < rows.length; i++) {
+        const v = parseLocaleFloat(rows[i][cIdx] || '', decimalComma);
+        if (Number.isFinite(v)) {
+          cnt++;
+          if (v * mult > maxV) maxV = v * mult;
+        }
+      }
+      return cnt >= 10 && maxV >= 500.0;
+    };
+    if (idxRpm >= 0 && !isLiveCsvRpm(idxRpm)) {
+      idxRpm = -1;
+      for (const alias of CHANNEL_ALIASES['rpm'] || []) {
+        const cand =
+          colLookup.get(alias) ??
+          colBaseLookup.get(alias) ??
+          (slugCol(alias) ? colSlugLookup.get(slugCol(alias)) : undefined);
+        if (cand !== undefined && isLiveCsvRpm(cand)) {
+          idxRpm = cand;
+          break;
+        }
+      }
+      uRpm = getUnit(idxRpm, 'rpm');
+    }
+  }
+
+  // Guard against unconnected/flatline analog TPS wires (e.g. Throttle_ = -4.9% while ECU_ThrottlePos = 0..100%)
+  if (!isOv('tps_pct')) {
+    const isLiveCsvTps = (cIdx: number): boolean => {
+      if (cIdx < 0) return false;
+      let cnt = 0;
+      let minV = Infinity;
+      let maxV = -Infinity;
+      for (let i = 0; i < rows.length; i++) {
+        const v = parseLocaleFloat(rows[i][cIdx] || '', decimalComma);
+        if (Number.isFinite(v)) {
+          cnt++;
+          if (v < minV) minV = v;
+          if (v > maxV) maxV = v;
+        }
+      }
+      if (cnt < 5) return false;
+      const sp = maxV - minV;
+      return (maxV > 0.5 && maxV <= 1.05 && sp > 0.25) || (maxV > 15.0 && sp > 5.0);
+    };
+    if (idxTps >= 0 && !isLiveCsvTps(idxTps)) {
+      idxTps = -1;
+      for (const alias of CHANNEL_ALIASES['tps_pct'] || []) {
+        const cand =
+          colLookup.get(alias) ??
+          colBaseLookup.get(alias) ??
+          (slugCol(alias) ? colSlugLookup.get(slugCol(alias)) : undefined);
+        if (cand !== undefined && isLiveCsvTps(cand)) {
+          idxTps = cand;
+          break;
+        }
+      }
+    }
   }
 
   const parsedTimes =
@@ -2212,7 +2423,54 @@ function parseSingleTelemetryText(
     }
   }
 
-  const rawSamples: RawSample[] = [];
+  let rawSamples: RawSample[] = [];
+  const gpsUpdVals: number[] = [];
+  const obdVelKmhVals: number[] = [];
+  let idxGpsUpd = -1;
+  for (const ga of ['gps_update', 'gps update', 'gpsupdate']) {
+    if (colLookup.has(ga)) {
+      idxGpsUpd = colLookup.get(ga)!;
+      break;
+    }
+    if (colSlugLookup.has(ga)) {
+      idxGpsUpd = colSlugLookup.get(ga)!;
+      break;
+    }
+  }
+  let idxObdVel = -1;
+  if (!isOv('velocity_kmh')) {
+    for (const oa of [
+      'vehicle speed',
+      'vehicle_speed',
+      'vehiclespeed',
+      'speed_obd',
+      'obd_speed',
+      'can_speed',
+      'wheel_speed',
+      'vss',
+      'vss_mph',
+      'vss_kph',
+      'vss_kmh',
+    ]) {
+      const cand =
+        colLookup.get(oa) ?? colBaseLookup.get(oa) ?? colSlugLookup.get(slugCol(oa)) ?? -1;
+      if (cand >= 0 && cand !== idxVel) {
+        idxObdVel = cand;
+        break;
+      }
+    }
+    if (idxObdVel < 0) {
+      for (let ci = 0; ci < headers.length; ci++) {
+        if (ci === idxVel) continue;
+        const lowH = (headers[ci] || '').toLowerCase();
+        if (lowH.includes('obd') && lowH.includes('speed') && !lowH.includes('engine')) {
+          idxObdVel = ci;
+          break;
+        }
+      }
+    }
+  }
+  const uObdVel = idxObdVel >= 0 ? getUnit(idxObdVel, 'velocity_kmh') : '';
   let maxTpsSeen = 0;
   let maxFuelSeen = 0;
   const isVboxPlatform = platform.toLowerCase().includes('vbox');
@@ -2239,9 +2497,12 @@ function parseSingleTelemetryText(
 
     const satsRaw = idxSats >= 0 ? parseLocaleFloat(cols[idxSats] || '', decimalComma) : 12;
     const sats = Number.isFinite(satsRaw) ? satsRaw : 12;
-    let rpm = parseLocaleFloat(cols[idxRpm] || '', decimalComma);
-    if (!Number.isFinite(rpm)) continue;
-    if (uRpm === 'krpm') rpm *= 1000.0;
+    let rpm = NaN;
+    if (idxRpm >= 0) {
+      rpm = parseLocaleFloat(cols[idxRpm] || '', decimalComma);
+      if (!Number.isFinite(rpm)) continue;
+      if (uRpm === 'krpm') rpm *= 1000.0;
+    }
 
     const tpsRaw = idxTps >= 0 ? parseLocaleFloat(cols[idxTps] || '', decimalComma) : 100.0;
     const tps = Number.isFinite(tpsRaw) ? tpsRaw : idxTps >= 0 ? 0.0 : 100.0;
@@ -2291,6 +2552,18 @@ function parseSingleTelemetryText(
       fuel_pct: fuelPct,
       lap_col: lapVal,
     });
+    if (idxGpsUpd >= 0) {
+      gpsUpdVals.push(parseLocaleFloat(cols[idxGpsUpd] || '', decimalComma));
+    }
+    if (idxObdVel >= 0) {
+      let ov = parseLocaleFloat(cols[idxObdVel] || '', decimalComma);
+      if (Number.isFinite(ov)) {
+        if (uObdVel === 'mph' || uObdVel === 'mi/h' || uObdVel === 'miles/h') ov *= 1.609344;
+        else if (uObdVel === 'm/s' || uObdVel === 'ms' || uObdVel === 'mps' || uObdVel === 'm/sec') ov *= 3.6;
+        else if (uObdVel === 'knots' || uObdVel === 'kts' || uObdVel === 'kn' || uObdVel === 'kt') ov *= 1.852;
+      }
+      obdVelKmhVals.push(ov);
+    }
   }
 
   // Normalize volume fuel channels (liters / gallons) to 0..100% tank fraction (1:1 with parsers.py)
@@ -2361,7 +2634,7 @@ function parseSingleTelemetryText(
     }
   }
 
-  // Normalize 0..1 fractional TPS if detected or declared as ratio
+  // Normalize 0..1 fractional TPS if detected or declared as ratio, plus OBD-II PID 0x11 clamped throttle (12..20% idle .. 74..91% WOT)
   const uTps = getUnit(idxTps, 'tps_pct');
   if (
     uTps === 'ratio' ||
@@ -2370,6 +2643,36 @@ function parseSingleTelemetryText(
     (maxTpsSeen <= 1.05 && maxTpsSeen > 0.5)
   ) {
     for (const s of rawSamples) s.tps_pct *= 100.0;
+  }
+  let tpsSourceLabel = idxTps >= 0 ? headers[idxTps] : 'Derived Kinematic WOT';
+  let tpsStatus: 'mapped' | 'derived' | 'fallback' =
+    idxTps >= 0 ? (isOv('tps_pct') ? 'derived' : 'mapped') : 'fallback';
+  if (idxTps >= 0 && !isOv('tps_pct') && rawSamples.length >= 50) {
+    const sortedT = rawSamples.map((s) => s.tps_pct).filter(Number.isFinite).sort((a, b) => a - b);
+    if (sortedT.length >= 50) {
+      const minT = sortedT[0];
+      const maxT = sortedT[sortedT.length - 1];
+      const p02T = percentileLinear(sortedT, 2);
+      const p995T = percentileLinear(sortedT, 99.5);
+      const highCntT = sortedT.filter((v) => v >= p995T - 2.5).length;
+      if (
+        minT >= 5.0 &&
+        p02T >= 8.0 &&
+        p02T <= 24.0 &&
+        p995T >= 74.0 &&
+        p995T <= 91.0 &&
+        maxT <= 92.0 &&
+        p995T - p02T >= 50.0 &&
+        highCntT >= 15
+      ) {
+        const spanT = p995T - p02T;
+        for (const s of rawSamples) {
+          s.tps_pct = Math.max(0.0, Math.min(100.0, ((s.tps_pct - p02T) / spanT) * 100.0));
+        }
+        tpsSourceLabel = `${headers[idxTps]} (OBD Abs TPS -> 0-100%)`;
+        tpsStatus = 'derived';
+      }
+    }
   }
 
   // Normalize synthetic integrated distance if dist_m was missing
@@ -2384,12 +2687,320 @@ function parseSingleTelemetryText(
     }
   }
 
+  // True GPS Update Rate Detection & Phone-GPS + OBD Wheel-Speed Fusion (1:1 with parsers.py Step 13)
+  let velSourceLabel = headers[idxVel];
+  let velSourceUnit = uVel || 'km/h';
+  let velStatus: 'mapped' | 'derived' | 'fallback' = isOv('velocity_kmh') ? 'derived' : 'mapped';
+  if (rawSamples.length >= 40 && !isOv('velocity_kmh')) {
+    const nFull = rawSamples.length;
+    const durFull = rawSamples[nFull - 1].time_s - rawSamples[0].time_s;
+    const validDiffs: number[] = [];
+    for (let i = 1; i < nFull; i++) {
+      const dt = rawSamples[i].time_s - rawSamples[i - 1].time_s;
+      if (dt > 0.004 && dt <= 2.5) validDiffs.push(dt);
+    }
+    const nomHz = validDiffs.length >= 5 ? 1.0 / median(validDiffs) : 10.0;
+    let trueGpsHz = nomHz;
+    let implicitChgMask: boolean[] | null = null;
+
+    if (idxGpsUpd >= 0 && gpsUpdVals.length === nFull) {
+      const updTimes: number[] = [];
+      for (let i = 0; i < nFull; i++) {
+        if (Number.isFinite(gpsUpdVals[i]) && gpsUpdVals[i] >= 0.5) updTimes.push(rawSamples[i].time_s);
+      }
+      if (updTimes.length >= 3 && durFull >= 5.0) {
+        const gDiffs: number[] = [];
+        for (let i = 1; i < updTimes.length; i++) {
+          const gd = updTimes[i] - updTimes[i - 1];
+          if (gd > 0.02 && gd <= 5.0) gDiffs.push(gd);
+        }
+        trueGpsHz = gDiffs.length >= 3 ? 1.0 / median(gDiffs) : updTimes.length / Math.max(durFull, 1.0);
+      }
+    } else if (!isSpaceDelimitedVbo && nomHz >= 6.0 && durFull >= 5.0) {
+      let movCnt = 0;
+      let chgCnt = 0;
+      const stepChg = new Array<boolean>(nFull).fill(false);
+      stepChg[0] = true;
+      for (let i = 1; i < nFull; i++) {
+        const dt = rawSamples[i].time_s - rawSamples[i - 1].time_s;
+        const chg =
+          Math.abs(rawSamples[i].lat - rawSamples[i - 1].lat) > 1e-7 ||
+          Math.abs(rawSamples[i].lon - rawSamples[i - 1].lon) > 1e-7;
+        stepChg[i] = chg;
+        if (rawSamples[i].velocity_kmh > 35.0 && dt > 0.004) {
+          movCnt++;
+          if (chg) chgCnt++;
+        }
+      }
+      if (movCnt >= 80 && chgCnt / movCnt < 0.28) {
+        implicitChgMask = stepChg;
+        const chgTimes: number[] = [];
+        for (let i = 0; i < nFull; i++) if (stepChg[i]) chgTimes.push(rawSamples[i].time_s);
+        const gDiffs: number[] = [];
+        for (let i = 1; i < chgTimes.length; i++) {
+          const gd = chgTimes[i] - chgTimes[i - 1];
+          if (gd > 0.05 && gd <= 5.0) gDiffs.push(gd);
+        }
+        trueGpsHz = gDiffs.length >= 3 ? 1.0 / median(gDiffs) : nomHz * (chgCnt / movCnt);
+      }
+    } else if (isSpaceDelimitedVbo && nomHz >= 10.0 && durFull >= 5.0 && nFull >= 210) {
+      let movVbo = 0;
+      let linCnt = 0;
+      for (let i = 1; i < nFull - 1; i++) {
+        if (rawSamples[i].velocity_kmh > 45.0) {
+          movVbo++;
+          const d2 = Math.abs(rawSamples[i + 1].lat - 2.0 * rawSamples[i].lat + rawSamples[i - 1].lat);
+          if (d2 < 3.5e-7) linCnt++;
+        }
+      }
+      if (movVbo >= 200 && linCnt / movVbo >= 0.82) {
+        trueGpsHz = Math.max(0.5, (1.0 - linCnt / movVbo) * nomHz);
+      }
+    }
+
+    if (trueGpsHz < 3.0 && durFull >= 5.0) {
+      let hasLiveObdVel = false;
+      const ovClean = new Array<number>(nFull).fill(0);
+      if (idxObdVel >= 0 && obdVelKmhVals.length === nFull) {
+        let finCnt = 0;
+        let maxOv = -Infinity;
+        let lastFin = 0;
+        for (let i = 0; i < nFull; i++) {
+          const v = obdVelKmhVals[i];
+          if (Number.isFinite(v)) {
+            finCnt++;
+            if (v > maxOv) maxOv = v;
+            lastFin = v;
+            ovClean[i] = v;
+          } else {
+            ovClean[i] = lastFin;
+          }
+        }
+        if (finCnt >= 50 && maxOv >= 40.0) {
+          let chgOv = 0;
+          for (let i = 1; i < nFull; i++) {
+            if (Math.abs(ovClean[i] - ovClean[i - 1]) > 1e-3) chgOv++;
+          }
+          if (isSpaceDelimitedVbo || chgOv / Math.max(durFull, 1.0) >= 1.5) {
+            hasLiveObdVel = true;
+          }
+        }
+      }
+
+      if (idxRpm >= 0 && hasLiveObdVel && idxObdVel >= 0) {
+        // Collapse simultaneous/sub-2ms async packet rows (keeping last row per cluster)
+        const keepIdx: number[] = [];
+        let lastKeptT = -1e12;
+        for (let i = 0; i < nFull; i++) {
+          if (i + 1 < nFull && rawSamples[i + 1].time_s - rawSamples[i].time_s <= 0.002) continue;
+          if (rawSamples[i].time_s > lastKeptT + 1e-6) {
+            keepIdx.push(i);
+            lastKeptT = rawSamples[i].time_s;
+          }
+        }
+        if (keepIdx.length >= 30) {
+          const nD = keepIdx.length;
+          const tD = keepIdx.map((k) => rawSamples[k].time_s);
+          const vGpsD = keepIdx.map((k) => rawSamples[k].velocity_kmh);
+          const ovD = keepIdx.map((k) => ovClean[k]);
+          const latD = keepIdx.map((k) => rawSamples[k].lat);
+          const lonD = keepIdx.map((k) => rawSamples[k].lon);
+          const altD = keepIdx.map((k) => rawSamples[k].alt_m);
+          const rpmD = keepIdx.map((k) => rawSamples[k].rpm);
+          const tpsD = keepIdx.map((k) => rawSamples[k].tps_pct);
+          const brkD = keepIdx.map((k) => rawSamples[k].brake_bar);
+          const latgD = keepIdx.map((k) => rawSamples[k].lat_g);
+          const steerD = keepIdx.map((k) => rawSamples[k].steer_deg);
+          const satsD = keepIdx.map((k) => rawSamples[k].sats);
+          const fuelD = keepIdx.map((k) => rawSamples[k].fuel_pct);
+          const lapD = keepIdx.map((k) => rawSamples[k].lap_col);
+
+          const gFlag = new Array<boolean>(nD).fill(false);
+          if (idxGpsUpd >= 0 && gpsUpdVals.length === nFull) {
+            let prevI = 0;
+            for (let pos = 0; pos < nD; pos++) {
+              const endI = keepIdx[pos];
+              let anyU = false;
+              for (let j = prevI; j <= endI; j++) {
+                if (Number.isFinite(gpsUpdVals[j]) && gpsUpdVals[j] >= 0.5) {
+                  anyU = true;
+                  break;
+                }
+              }
+              gFlag[pos] = anyU;
+              prevI = endI + 1;
+            }
+          } else {
+            gFlag[0] = true;
+            for (let pos = 1; pos < nD; pos++) {
+              gFlag[pos] =
+                Math.abs(latD[pos] - latD[pos - 1]) > 1e-7 ||
+                Math.abs(lonD[pos] - lonD[pos - 1]) > 1e-7;
+            }
+          }
+          gFlag[0] = true;
+          gFlag[nD - 1] = true;
+
+          const calRatios: number[] = [];
+          for (let pos = 0; pos < nD; pos++) {
+            if (gFlag[pos] && vGpsD[pos] > 65.0 && ovD[pos] > 50.0) {
+              const r = vGpsD[pos] / ovD[pos];
+              if (r >= 0.85 && r <= 1.15) calRatios.push(r);
+            }
+          }
+          const calFactor =
+            calRatios.length >= 8 ? Math.max(0.92, Math.min(1.08, median(calRatios))) : 1.0;
+
+          let tGK: number[];
+          let latK: number[];
+          let lonK: number[];
+          let altK: number[];
+          let tVK: number[];
+          let vK: number[];
+          let tRK: number[];
+          let rK: number[];
+
+          if (isSpaceDelimitedVbo) {
+            tGK = tD;
+            latK = latD;
+            lonK = lonD;
+            altK = altD;
+            tVK = tD;
+            vK = ovD.map((v) => v * calFactor);
+            tRK = tD;
+            rK = rpmD;
+          } else {
+            const idxG: number[] = [];
+            const idxV: number[] = [0];
+            const idxR: number[] = [0];
+            for (let pos = 0; pos < nD; pos++) {
+              if (gFlag[pos]) idxG.push(pos);
+              if (pos > 0 && (pos === nD - 1 || Math.abs(ovD[pos] - ovD[pos - 1]) > 1e-3)) idxV.push(pos);
+              if (pos > 0 && (pos === nD - 1 || Math.abs(rpmD[pos] - rpmD[pos - 1]) > 1e-3)) idxR.push(pos);
+            }
+            const rawLatK = idxG.map((p) => latD[p]);
+            const rawLonK = idxG.map((p) => lonD[p]);
+            const rawAltK = idxG.map((p) => altD[p]);
+            const box3 = (arr: number[]) =>
+              arr.map((_, i) => {
+                let s = 0;
+                let c = 0;
+                for (let k = Math.max(0, i - 1); k <= Math.min(arr.length - 1, i + 1); k++) {
+                  s += arr[k];
+                  c++;
+                }
+                return s / c;
+              });
+            tGK = idxG.map((p) => tD[p]);
+            latK = box3(rawLatK);
+            lonK = box3(rawLonK);
+            altK = box3(rawAltK);
+            tVK = idxV.map((p) => tD[p]);
+            vK = idxV.map((p) => ovD[p] * calFactor);
+            tRK = idxR.map((p) => tD[p]);
+            rK = idxR.map((p) => rpmD[p]);
+          }
+
+          const tg: number[] = [];
+          for (let tv = tD[0]; tv <= tD[nD - 1] + 1e-6; tv += 0.1) {
+            tg.push(Number(tv.toFixed(4)));
+          }
+          const box5 = (arr: number[]) =>
+            arr.map((_, i) => {
+              let s = 0;
+              let c = 0;
+              for (let k = Math.max(0, i - 2); k <= Math.min(arr.length - 1, i + 2); k++) {
+                s += arr[k];
+                c++;
+              }
+              return s / c;
+            });
+          const v10 = box5(interp1d(tg, tVK, vK));
+          const r10 = box5(interp1d(tg, tRK, rK));
+          const lat10 = interp1d(tg, tGK, latK);
+          const lon10 = interp1d(tg, tGK, lonK);
+          const alt10 = interp1d(tg, tGK, altK);
+          const tps10 = interp1d(tg, tD, tpsD);
+          const brk10 = interp1d(tg, tD, brkD);
+          const latg10 = interp1d(tg, tD, latgD);
+          const steer10 =
+            idxSteer >= 0
+              ? interp1d(tg, tD, steerD)
+              : latg10.map((g) => Math.max(-45.0, Math.min(45.0, g * 25.0)));
+
+          const anyFuel = fuelD.some(Number.isFinite);
+          let fuel10: number[];
+          if (anyFuel) {
+            const fClean = [...fuelD];
+            let lf = fClean.find(Number.isFinite) ?? 0;
+            for (let i = 0; i < fClean.length; i++) {
+              if (Number.isFinite(fClean[i])) lf = fClean[i];
+              else fClean[i] = lf;
+            }
+            fuel10 = interp1d(tg, tD, fClean);
+          } else {
+            fuel10 = new Array<number>(tg.length).fill(NaN);
+          }
+
+          const resampled: RawSample[] = new Array<RawSample>(tg.length);
+          let cumDist = 0;
+          let ptr = 0;
+          for (let i = 0; i < tg.length; i++) {
+            while (ptr + 1 < nD && tD[ptr] < tg[i]) ptr++;
+            const prevP = Math.max(0, ptr - 1);
+            const nn =
+              Math.abs(tg[i] - tD[prevP]) <= Math.abs(tD[ptr] - tg[i]) ? prevP : ptr;
+            if (i > 0) cumDist += (v10[i - 1] / 3.6) * 0.1;
+            resampled[i] = {
+              time_s: tg[i],
+              lat: lat10[i],
+              lon: lon10[i],
+              alt_m: alt10[i],
+              velocity_kmh: v10[i],
+              sats: satsD[nn],
+              rpm: r10[i],
+              tps_pct: tps10[i],
+              brake_bar: brk10[i],
+              lat_g: latg10[i],
+              steer_deg: steer10[i],
+              dist_m: cumDist,
+              fuel_pct: fuel10[i],
+              lap_col: lapD[nn],
+            };
+          }
+          rawSamples = resampled;
+          velSourceLabel = `${headers[idxObdVel]} (GPS-Calibrated OBD)`;
+          velSourceUnit = uObdVel || 'mph';
+          velStatus = 'derived';
+        }
+      } else if (nomHz >= 3.0) {
+        // Bare-phone 1-2 Hz GPS masked inside 10-25 Hz IMU/interpolated rows without live OBD speed+RPM
+        if (idxGpsUpd >= 0 && gpsUpdVals.length === nFull) {
+          const kept = rawSamples.filter((_, i) => Number.isFinite(gpsUpdVals[i]) && gpsUpdVals[i] >= 0.5);
+          if (kept.length >= 10) rawSamples = kept;
+        } else if (implicitChgMask) {
+          const kept = rawSamples.filter((_, i) => implicitChgMask![i]);
+          if (kept.length >= 10) rawSamples = kept;
+        } else if (isSpaceDelimitedVbo) {
+          const stride = Math.max(2, Math.round(nomHz / Math.max(trueGpsHz, 0.5)));
+          rawSamples = rawSamples.filter((_, i) => i % stride === 0);
+        }
+      }
+    }
+  }
+
   const mappings: ChannelMappingInfo[] = [
-    { canonical_name: 'Velocity', source_column: headers[idxVel], source_unit: uVel || 'km/h', target_unit: 'km/h', status: isOv('velocity_kmh') ? 'derived' : 'mapped' },
+    { canonical_name: 'Velocity', source_column: velSourceLabel, source_unit: velSourceUnit, target_unit: 'km/h', status: velStatus },
     { canonical_name: 'GPS 2D Position', source_column: `${headers[idxLat]}, ${headers[idxLon]}`, source_unit: 'deg', target_unit: 'deg', status: isOv('lat_deg') ? 'derived' : 'mapped' },
     { canonical_name: 'Altitude H(s)', source_column: idxAlt >= 0 ? headers[idxAlt] : 'Flat Track Fallback', source_unit: uAlt || 'm', target_unit: 'm', status: idxAlt >= 0 ? (isOv('alt_m') ? 'derived' : 'mapped') : 'fallback' },
-    { canonical_name: 'Engine Speed', source_column: headers[idxRpm], source_unit: uRpm || 'rpm', target_unit: 'rpm', status: isOv('rpm') ? 'derived' : 'mapped' },
-    { canonical_name: 'Throttle Position', source_column: idxTps >= 0 ? headers[idxTps] : 'Derived Kinematic WOT', source_unit: '%', target_unit: '%', status: idxTps >= 0 ? (isOv('tps_pct') ? 'derived' : 'mapped') : 'fallback' },
+    {
+      canonical_name: 'Engine Speed',
+      source_column: idxRpm >= 0 ? headers[idxRpm] : 'GPS-Only Mode (No OBD RPM)',
+      source_unit: idxRpm >= 0 ? uRpm || 'rpm' : 'mph',
+      target_unit: idxRpm >= 0 ? 'rpm' : 'mph',
+      status: idxRpm >= 0 ? (isOv('rpm') ? 'derived' : 'mapped') : 'fallback',
+    },
+    { canonical_name: 'Throttle Position', source_column: tpsSourceLabel, source_unit: '%', target_unit: '%', status: tpsStatus },
     { canonical_name: 'Brake Pressure', source_column: idxBrake >= 0 ? headers[idxBrake] : 'Zero-Decel Gate', source_unit: uBrk || 'bar', target_unit: 'bar', status: idxBrake >= 0 ? (isOv('brake_bar') ? 'derived' : 'mapped') : 'fallback' },
     { canonical_name: 'Lateral Accel', source_column: idxLatG >= 0 ? headers[idxLatG] : 'GPS Curvature v*omega', source_unit: uLatGEff || 'g', target_unit: 'g', status: idxLatG >= 0 ? (isOv('lat_g') ? 'derived' : 'mapped') : 'derived' },
     { canonical_name: 'Steering Angle', source_column: idxSteer >= 0 ? headers[idxSteer] : 'Ackermann Proxy (lat_g)', source_unit: 'deg', target_unit: 'deg', status: idxSteer >= 0 ? (isOv('steer_deg') ? 'derived' : 'mapped') : 'derived' },
@@ -2444,6 +3055,42 @@ function parseXrkTelemetryColumns(
     if (sNc && !colSlugLookup.has(sNc)) colSlugLookup.set(sNc, idx);
   });
 
+  const isLiveXrkTps = (cIdx: number): boolean => {
+    if (cIdx < 0 || cIdx >= columns.length) return false;
+    const arr = columns[cIdx];
+    let cnt = 0;
+    let minV = Infinity;
+    let maxV = -Infinity;
+    for (let i = 0; i < rowCount; i++) {
+      const v = arr[i];
+      if (Number.isFinite(v)) {
+        cnt++;
+        if (v < minV) minV = v;
+        if (v > maxV) maxV = v;
+      }
+    }
+    if (cnt < 5) return false;
+    const sp = maxV - minV;
+    return (maxV > 0.5 && maxV <= 1.05 && sp > 0.25) || (maxV > 15.0 && sp > 5.0);
+  };
+
+  const isLiveXrkRpm = (cIdx: number): boolean => {
+    if (cIdx < 0 || cIdx >= columns.length) return false;
+    const arr = columns[cIdx];
+    const uCand = (units[cIdx] || '').trim().replace(/^[[(]|[\])]$/g, '').toLowerCase();
+    const mult = uCand === 'krpm' ? 1000.0 : 1.0;
+    let cnt = 0;
+    let maxV = -Infinity;
+    for (let i = 0; i < rowCount; i++) {
+      const v = arr[i];
+      if (Number.isFinite(v)) {
+        cnt++;
+        if (v * mult > maxV) maxV = v * mult;
+      }
+    }
+    return cnt >= 10 && maxV >= 500.0;
+  };
+
   const selectIdx = (canon: string): number => {
     const ov = channelOverrides?.[canon];
     if (ov?.column) {
@@ -2455,10 +3102,18 @@ function parseXrkTelemetryColumns(
       if (tSlug && colSlugLookup.has(tSlug)) return colSlugLookup.get(tSlug)!;
     }
     for (const alias of CHANNEL_ALIASES[canon] || []) {
-      if (colLookup.has(alias)) return colLookup.get(alias)!;
-      if (colBaseLookup.has(alias)) return colBaseLookup.get(alias)!;
-      const aSlug = slugCol(alias);
-      if (aSlug && colSlugLookup.has(aSlug)) return colSlugLookup.get(aSlug)!;
+      let cand = -1;
+      if (colLookup.has(alias)) cand = colLookup.get(alias)!;
+      else if (colBaseLookup.has(alias)) cand = colBaseLookup.get(alias)!;
+      else {
+        const aSlug = slugCol(alias);
+        if (aSlug && colSlugLookup.has(aSlug)) cand = colSlugLookup.get(aSlug)!;
+      }
+      if (cand >= 0) {
+        if (canon === 'tps_pct' && !isLiveXrkTps(cand)) continue;
+        if (canon === 'rpm' && !isLiveXrkRpm(cand)) continue;
+        return cand;
+      }
     }
     return -1;
   };
@@ -2468,8 +3123,8 @@ function parseXrkTelemetryColumns(
   const idxLon = selectIdx('lon_deg');
   const idxAlt = selectIdx('alt_m');
   const idxSats = selectIdx('satellites');
-  const idxRpm = selectIdx('rpm');
-  const idxTps = selectIdx('tps_pct');
+  let idxRpm = selectIdx('rpm');
+  let idxTps = selectIdx('tps_pct');
   let idxBrake = selectIdx('brake_bar');
   const idxLatG = selectIdx('lat_g');
   const idxSteer = selectIdx('steer_deg');
@@ -2486,11 +3141,6 @@ function parseXrkTelemetryColumns(
   if (idxLat < 0 || idxLon < 0) {
     throw new Error(
       'Telemetry file is missing GPS Latitude / Longitude columns. TrackDyno requires 2D GPS coordinates to map track grade and verify speed. If your log uses custom headers, click "Car Photo & Columns" -> "Custom Column Mapper".'
-    );
-  }
-  if (idxRpm < 0) {
-    throw new Error(
-      'Telemetry file is missing an Engine Speed (RPM) column. Per 2026 NASA ST/TT rules, OBD-II/CAN RPM logging is required, or click "Car Photo & Columns" -> "Custom Column Mapper" for custom RPM headers.'
     );
   }
 
@@ -2597,7 +3247,7 @@ function parseXrkTelemetryColumns(
 
   const colAlt = idxAlt >= 0 ? columns[idxAlt] : null;
   const colSats = idxSats >= 0 ? columns[idxSats] : null;
-  const colRpm = columns[idxRpm];
+  const colRpm = idxRpm >= 0 ? columns[idxRpm] : null;
   const colTps = idxTps >= 0 ? columns[idxTps] : null;
   const colBrk = idxBrake >= 0 ? columns[idxBrake] : null;
   const colLatG = idxLatG >= 0 ? columns[idxLatG] : null;
@@ -2627,9 +3277,12 @@ function parseXrkTelemetryColumns(
     const satsRaw = colSats ? colSats[i] : 12;
     const sats = Number.isFinite(satsRaw) ? satsRaw : 12;
 
-    let rpm = colRpm[i];
-    if (!Number.isFinite(rpm)) continue;
-    if (uRpm === 'krpm') rpm *= 1000.0;
+    let rpm = NaN;
+    if (colRpm) {
+      rpm = colRpm[i];
+      if (!Number.isFinite(rpm)) continue;
+      if (uRpm === 'krpm') rpm *= 1000.0;
+    }
 
     const tpsRaw = colTps ? colTps[i] : 100.0;
     const tps = Number.isFinite(tpsRaw) ? tpsRaw : colTps ? 0.0 : 100.0;
@@ -2782,7 +3435,13 @@ function parseXrkTelemetryColumns(
     { canonical_name: 'Velocity', source_column: headers[idxVel], source_unit: uVel || 'km/h', target_unit: 'km/h', status: isOv('velocity_kmh') ? 'derived' : 'mapped' },
     { canonical_name: 'GPS 2D Position', source_column: `${headers[idxLat]}, ${headers[idxLon]}`, source_unit: 'deg', target_unit: 'deg', status: isOv('lat_deg') ? 'derived' : 'mapped' },
     { canonical_name: 'Altitude H(s)', source_column: idxAlt >= 0 ? headers[idxAlt] : 'Flat Track Fallback', source_unit: uAlt || 'm', target_unit: 'm', status: idxAlt >= 0 ? (isOv('alt_m') ? 'derived' : 'mapped') : 'fallback' },
-    { canonical_name: 'Engine Speed', source_column: headers[idxRpm], source_unit: uRpm || 'rpm', target_unit: 'rpm', status: isOv('rpm') ? 'derived' : 'mapped' },
+    {
+      canonical_name: 'Engine Speed',
+      source_column: idxRpm >= 0 ? headers[idxRpm] : 'GPS-Only Mode (No OBD RPM)',
+      source_unit: idxRpm >= 0 ? uRpm || 'rpm' : 'mph',
+      target_unit: idxRpm >= 0 ? 'rpm' : 'mph',
+      status: idxRpm >= 0 ? (isOv('rpm') ? 'derived' : 'mapped') : 'fallback',
+    },
     { canonical_name: 'Throttle Position', source_column: idxTps >= 0 ? headers[idxTps] : 'Derived Kinematic WOT', source_unit: '%', target_unit: '%', status: idxTps >= 0 ? (isOv('tps_pct') ? 'derived' : 'mapped') : 'fallback' },
     { canonical_name: 'Brake Pressure', source_column: idxBrake >= 0 ? headers[idxBrake] : 'Zero-Decel Gate', source_unit: uBrk || 'bar', target_unit: 'bar', status: idxBrake >= 0 ? (isOv('brake_bar') ? 'derived' : 'mapped') : 'fallback' },
     { canonical_name: 'Lateral Accel', source_column: idxLatG >= 0 ? headers[idxLatG] : 'GPS Curvature v*omega', source_unit: uLatGEff || 'g', target_unit: 'g', status: idxLatG >= 0 ? (isOv('lat_g') ? 'derived' : 'mapped') : 'derived' },
@@ -3012,7 +3671,12 @@ function detectGearClusters(
   const clusters: DetectedGearCluster[] = [];
   const gearBands: Record<number, [number, number]> = {};
 
-  if (hasG3 && hasG4 && hasG5) {
+  if (
+    hasG3 &&
+    hasG4 &&
+    hasG5 &&
+    (!chassis || Object.keys(chassis.declared_gear_ratios || {}).length > 0)
+  ) {
     const bandDefs: [number, number, number, number][] = [
       [1, 132.0, 162.0, 147.5],
       [2, 77.0, 95.0, 86.0],
@@ -3041,8 +3705,8 @@ function detectGearClusters(
     }
   } else {
     const validPeaks = peakRatios.filter((r) => r >= 22.0 && r <= 92.0);
-    let chosen: number[];
-    let gNums: number[];
+    let chosen: number[] = [58.41, 43.05, 34.57];
+    let gNums: number[] = [3, 4, 5];
     if (validPeaks.length >= 3) {
       const scoredAll = validPeaks
         .map((r) => ({
@@ -3051,7 +3715,11 @@ function detectGearClusters(
         }))
         .sort((a, b) => b.cnt - a.cnt);
 
-      const distinctScored: { r: number; cnt: number }[] = [];
+      const hasDeclared = Boolean(
+        chassis && chassis.declared_gear_ratios && Object.keys(chassis.declared_gear_ratios).length >= 3
+      );
+      const maxDistinct = hasDeclared ? 4 : 5;
+      let distinctScored: { r: number; cnt: number }[] = [];
       for (const cand of scoredAll) {
         if (
           distinctScored.every(
@@ -3060,14 +3728,58 @@ function detectGearClusters(
         ) {
           distinctScored.push(cand);
         }
-        if (distinctScored.length === 4) break;
+        if (distinctScored.length === maxDistinct) break;
       }
 
-      if (distinctScored.length === 4) {
-        const cand4 = distinctScored.map((x) => x.r).sort((a, b) => b - a);
+      const minValidCnt = Math.max(20, Math.floor(0.008 * srv.length));
+      let matched5Gears = false;
+      if (!hasDeclared && distinctScored.length === 5) {
+        const cand5Pairs = [...distinctScored].sort((a, b) => b.r - a.r);
+        const cand5 = cand5Pairs.map((x) => x.r);
+        const minTop4Cnt = Math.min(...cand5Pairs.slice(1).map((x) => x.cnt));
+        const stepsTop4 = [
+          cand5[1] / Math.max(cand5[2], 1e-6),
+          cand5[2] / Math.max(cand5[3], 1e-6),
+          cand5[3] / Math.max(cand5[4], 1e-6),
+        ];
+        if (
+          cand5[0] > 68.0 &&
+          cand5[4] <= 33.5 &&
+          minTop4Cnt >= minValidCnt &&
+          stepsTop4.every((st) => st >= 1.12 && st <= 1.45)
+        ) {
+          chosen = cand5;
+          gNums = [2, 3, 4, 5, 6];
+          matched5Gears = true;
+        } else {
+          distinctScored = distinctScored.slice(0, 4);
+        }
+      }
+
+      if (matched5Gears) {
+        // Already assigned [2, 3, 4, 5, 6]
+      } else if (distinctScored.length === 4) {
+        const cand4Pairs = [...distinctScored].sort((a, b) => b.r - a.r);
+        const cand4 = cand4Pairs.map((x) => x.r);
+        const minCnt4 = Math.min(...cand4Pairs.map((x) => x.cnt));
+        const steps4 = [
+          cand4[0] / Math.max(cand4[1], 1e-6),
+          cand4[1] / Math.max(cand4[2], 1e-6),
+          cand4[2] / Math.max(cand4[3], 1e-6),
+        ];
+        const isCloseRatio4Gears =
+          !hasDeclared &&
+          cand4[0] <= 74.0 &&
+          cand4[3] <= 33.5 &&
+          minCnt4 >= minValidCnt &&
+          steps4.every((st) => st >= 1.12 && st <= 1.45);
+
         if (cand4[0] / cand4[cand4.length - 1] > 2.2) {
           chosen = cand4;
           gNums = [2, 3, 4, 5];
+        } else if (isCloseRatio4Gears) {
+          chosen = cand4;
+          gNums = [3, 4, 5, 6];
         } else {
           chosen = distinctScored
             .slice(0, 3)
@@ -3193,7 +3905,9 @@ function detectGearClusters(
     } else {
       const rRef = refined[refined.length - 1].medRc;
       for (const item of refined) {
-        if (item.g === 3 || item.g === 4 || item.g === 5) gearBands[item.g] = [item.lo, item.hi];
+        if (item.g === 3 || item.g === 4 || item.g === 5 || item.g === 6) {
+          gearBands[item.g] = [item.lo, item.hi];
+        }
         clusters.push({
           gear: item.g,
           rpm_per_kmh: Number(item.medRc.toFixed(2)),
@@ -3335,6 +4049,24 @@ function interp1d(xGrid: number[], xBasis: number[], yBasis: number[]): number[]
   return out;
 }
 
+const SUMMARY_METADATA_ZIP_NAMES = new Set([
+  'laptimerdb.csv',
+  'laptimercardb.csv',
+  'laptimertrackdb.csv',
+  'laptimereventdb.csv',
+  'session_summary.csv',
+  'lap_summary.csv',
+]);
+
+function filterZipTelemetryEntries(entries: [string, Uint8Array][]): [string, Uint8Array][] {
+  if (entries.length <= 1) return entries;
+  const nonSummary = entries.filter(([name]) => {
+    const base = (name.split('/').pop() || name).toLowerCase();
+    return !SUMMARY_METADATA_ZIP_NAMES.has(base);
+  });
+  return nonSummary.length > 0 ? nonSummary : entries;
+}
+
 export async function parseAndSolveUploadedFile(
   file: File,
   params: Omit<SolveParams, 'preset_id' | 'use_last_upload'>
@@ -3361,12 +4093,13 @@ export async function parseAndSolveUploadedFile(
         !base.startsWith('__')
       );
     });
-    const entries = allEntries
+    const rawEntries = allEntries
       .filter(([name]) => {
         const base = name.split('/').pop() || name;
         return SUPPORTED_TELEMETRY_EXT_RE.test(base);
       })
       .sort(([a], [b]) => a.localeCompare(b, undefined, { numeric: true }));
+    const entries = filterZipTelemetryEntries(rawEntries);
 
     if (entries.length === 0) {
       const binEntry = allEntries.find(([name]) => {
@@ -3399,16 +4132,25 @@ export async function parseAndSolveUploadedFile(
       for (const [ln, s] of segs.entries()) lapsMap.set(ln, s);
     } else {
       let autoLap = 1;
+      let lastParseErr: unknown = null;
+      let validFileCount = 0;
       for (const [entryName, entryBytes] of entries) {
-        const parsed = parseSingleTelemetryBytes(
-          entryBytes,
-          entryName,
-          params.channel_overrides
-        );
-        if (mappings.length === 0) {
+        let parsed: ReturnType<typeof parseSingleTelemetryBytes>;
+        try {
+          parsed = parseSingleTelemetryBytes(
+            entryBytes,
+            entryName,
+            params.channel_overrides
+          );
+        } catch (err) {
+          lastParseErr = err;
+          continue;
+        }
+        if (validFileCount === 0) {
           detectedPlatform = `${parsed.platform} Archive`;
           mappings = parsed.mappings;
         }
+        validFileCount++;
         const lapMatch = entryName.match(/lap\s*(\d+)/i);
         const durS =
           parsed.samples.length > 1
@@ -3427,6 +4169,9 @@ export async function parseAndSolveUploadedFile(
           }
         }
       }
+      if (lapsMap.size === 0 && lastParseErr && validFileCount === 0) {
+        throw lastParseErr;
+      }
     }
   } else {
     const parsed = parseSingleTelemetryBytes(buf, file.name, params.channel_overrides);
@@ -3437,7 +4182,7 @@ export async function parseAndSolveUploadedFile(
   }
 
   if (lapsMap.size === 0) {
-    throw new Error('Could not parse valid GPS + Engine RPM telemetry rows from uploaded file.');
+    throw new Error('Could not parse valid GPS telemetry rows from uploaded file.');
   }
 
   const cached: CachedParsedTelemetry = {
@@ -3458,7 +4203,14 @@ function solveParsedTelemetrySession(
   params: Omit<SolveParams, 'preset_id' | 'use_last_upload'>
 ): AnalysisResponse {
   const tStart = performance.now();
-  const { filename, detectedPlatform, fileCount, mappings, lapsMap } = cached;
+  const { filename, detectedPlatform, fileCount, mappings, lapsMap: origLapsMap } = cached;
+  const lapsMap = new Map<number, RawSample[]>();
+  for (const [ln, arr] of origLapsMap.entries()) {
+    lapsMap.set(
+      ln,
+      arr.map((s) => ({ ...s }))
+    );
+  }
   const lapNumbers = [...lapsMap.keys()].sort((a, b) => a - b);
 
   // Estimate sample rate across first valid lap
@@ -3466,12 +4218,52 @@ function solveParsedTelemetrySession(
   const dts: number[] = [];
   for (let i = 1; i < Math.min(firstLap.length, 200); i++) {
     const dt = firstLap[i].time_s - firstLap[i - 1].time_s;
-    if (dt > 0.004 && dt < 1.0) dts.push(dt);
+    if (dt > 0.004 && dt <= 2.5) dts.push(dt);
   }
   const dtNom = dts.length > 0 ? median(dts) : 0.1;
   const sampleRateHz = Number((1.0 / dtNom).toFixed(1));
+  if (sampleRateHz < 3.0) {
+    throw new Error(
+      `GPS update rate is too low (${sampleRateHz.toFixed(1)} Hz — bare phone internal GPS). Accurate virtual dyno physics requires either a 5–25 Hz external GPS receiver (e.g., Porsche Track Precision Wi-Fi, RaceBox Mini, Dual XGPS160, or Bad Elf) or pairing an OBD-II adapter with both Engine RPM and OBD Vehicle Speed enabled.`
+    );
+  }
 
-  const chassis = resolveChassis(params.chassis_id);
+  const obdSpeedFused = mappings.some(
+    (m) =>
+      (m.canonical_name === 'Velocity' || m.canonical_name === 'velocity_kmh') &&
+      m.source_column.includes('GPS-Calibrated OBD')
+  );
+  const latGIsMapped = mappings.some(
+    (m) =>
+      (m.canonical_name === 'Lateral Accel' || m.canonical_name === 'lat_g') &&
+      m.status === 'mapped'
+  );
+
+  const rpmIsFallback = mappings.some(
+    (m) => (m.canonical_name === 'Engine Speed' || m.canonical_name === 'rpm') && m.status === 'fallback'
+  );
+  let finRpmCnt = 0;
+  let maxRpmProbe = -Infinity;
+  for (const ln of lapNumbers) {
+    for (const p of lapsMap.get(ln)!) {
+      if (Number.isFinite(p.rpm)) {
+        finRpmCnt++;
+        if (p.rpm > maxRpmProbe) maxRpmProbe = p.rpm;
+      }
+    }
+  }
+  const gpsOnlyMode = rpmIsFallback || finRpmCnt < 10 || maxRpmProbe < 500.0;
+  if (gpsOnlyMode && sampleRateHz < 8.0) {
+    throw new Error(
+      `GPS-Only WHP Mode (no OBD-II/CAN Engine RPM) requires at least 8–10 Hz GPS telemetry (found ${sampleRateHz.toFixed(1)} Hz). Pair an OBD-II adapter to log Engine RPM, or use a 10–25 Hz external GPS receiver. If your log uses custom headers, click "Car Photo & Columns" -> "Custom Column Mapper".`
+    );
+  }
+
+  const chassis = resolveChassis(
+    params.chassis_id,
+    params.custom_make_model,
+    params.custom_vehicle_category
+  );
   const classRule = resolveClassRule(params.target_class);
   const { saeCf, stdCf, dinCf, rhoAir } = computeSaeJ1349(
     params.ambient_temp_f,
@@ -3499,6 +4291,25 @@ function solveParsedTelemetrySession(
   const windDirRad = windDirDeg !== null ? windDirDeg * DEG2RAD : 0;
 
   // 1. Inspect all laps, compute raw durations & 2D GPS path distances, and identify flying laps
+  let minReqSats = 10;
+  if (sampleRateHz < 8.0 && lapNumbers.length > 0) {
+    const finSats: number[] = [];
+    for (const ln of lapNumbers) {
+      for (const p of lapsMap.get(ln)!) {
+        if (Number.isFinite(p.sats)) finSats.push(p.sats);
+      }
+    }
+    if (finSats.length >= 50) {
+      finSats.sort((a, b) => a - b);
+      const maxS = finSats[finSats.length - 1];
+      const medS = median(finSats);
+      const p90S = finSats[Math.min(finSats.length - 1, Math.floor(finSats.length * 0.9))];
+      if (maxS <= 12.0 && medS >= 8.0 && p90S >= 9.0) {
+        minReqSats = 8;
+      }
+    }
+  }
+
   interface RawLapMetric {
     lap: number;
     dur: number;
@@ -3519,7 +4330,7 @@ function solveParsedTelemetrySession(
     let satsGoodCnt = 0;
 
     for (let i = 0; i < d.length; i++) {
-      if (d[i].sats >= 10) satsGoodCnt++;
+      if (d[i].sats >= minReqSats) satsGoodCnt++;
       if (i > 0) {
         const dx = (d[i].lon - d[i - 1].lon) * DEG2RAD * EARTH_R * cosLat0;
         const dy = (d[i].lat - d[i - 1].lat) * DEG2RAD * EARTH_R;
@@ -3544,9 +4355,17 @@ function solveParsedTelemetrySession(
   let weakGpsFallback = false;
   if (rawLapMetrics.length >= 5) {
     const medDur = median(rawLapMetrics.map((m) => m.dur));
-    const medDist = median(rawLapMetrics.map((m) => m.gpsM));
-    const lapShapeOk = (m: RawLapMetric) =>
-      m.dur >= 0.88 * medDur && m.dur <= 1.045 * medDur && m.gpsM >= 0.94 * medDist && m.gpsM <= 1.06 * medDist;
+    const medDist = median(rawLapMetrics.map((m) => (obdSpeedFused ? m.intVM : m.gpsM)));
+    const distTol = obdSpeedFused ? 0.07 : 0.06;
+    const lapShapeOk = (m: RawLapMetric) => {
+      const dm = obdSpeedFused ? m.intVM : m.gpsM;
+      return (
+        m.dur >= 0.88 * medDur &&
+        m.dur <= 1.045 * medDur &&
+        dm >= (1.0 - distTol) * medDist &&
+        dm <= (1.0 + distTol) * medDist
+      );
+    };
     rawLapMetrics.forEach((m, idx) => {
       const isFirstOrLast = idx === 0 || idx === rawLapMetrics.length - 1;
       if (!isFirstOrLast && m.satsOk >= 0.85 && lapShapeOk(m)) {
@@ -3705,10 +4524,126 @@ function solveParsedTelemetrySession(
   const sinThetaGrid = gradient(hSmooth, 5.0);
   const elevationDeltaM = Math.max(...hSmooth) - Math.min(...hSmooth);
 
-  // 3. Unsupervised Gear Clustering across full session
+  // 2b. Stepped Slow-OBD (2–6 Hz Bluetooth ELM327) Staircase & Latency Compensation
+  let isSteppedObdRpm = false;
+  if (!gpsOnlyMode && sampleRateHz >= 6.0) {
+    let nMovingPairs = 0;
+    let nHeldRpm = 0;
+    for (const ln of lapNumbers) {
+      const dl = lapsMap.get(ln)!;
+      for (let i = 1; i < dl.length; i++) {
+        const dtL = dl[i].time_s - dl[i - 1].time_s;
+        const dvL = Math.abs(dl[i].velocity_kmh - dl[i - 1].velocity_kmh);
+        const drL = Math.abs(dl[i].rpm - dl[i - 1].rpm);
+        if (
+          dtL > 0.004 &&
+          dtL < 0.35 &&
+          dl[i].velocity_kmh > 50.0 &&
+          Number.isFinite(dl[i].rpm) &&
+          Number.isFinite(dl[i - 1].rpm) &&
+          dvL > 1e-4
+        ) {
+          nMovingPairs++;
+          if (drL < 1e-3) nHeldRpm++;
+        }
+      }
+    }
+    if (nMovingPairs >= 80 && nHeldRpm / nMovingPairs >= 0.42) {
+      isSteppedObdRpm = true;
+      let obdWin = Math.max(3, Math.round(0.45 * sampleRateHz));
+      if (obdWin % 2 === 0) obdWin += 1;
+      const obdHalf = Math.floor(obdWin / 2);
+      const maxShift = Math.max(1, Math.round(0.5 * sampleRateHz));
+      const lapDvDr: { vSm: number[]; dvS: number[]; drS: number[] }[] = [];
+      for (const ln of lapNumbers) {
+        const dl = lapsMap.get(ln)!;
+        if (dl.length < maxShift + 25) continue;
+        const vSm = dl.map((_, i) => {
+          let s = 0;
+          let c = 0;
+          for (let k = Math.max(0, i - obdHalf); k <= Math.min(dl.length - 1, i + obdHalf); k++) {
+            s += dl[k].velocity_kmh;
+            c++;
+          }
+          return s / c;
+        });
+        const rSm = dl.map((_, i) => {
+          let s = 0;
+          let c = 0;
+          for (let k = Math.max(0, i - obdHalf); k <= Math.min(dl.length - 1, i + obdHalf); k++) {
+            s += dl[k].rpm;
+            c++;
+          }
+          return s / c;
+        });
+        lapDvDr.push({ vSm, dvS: gradient(vSm, dtNom), drS: gradient(rSm, dtNom) });
+      }
+      let bestK = 0;
+      let corr0 = -1.0;
+      let bestCorr = -1.0;
+      for (let kCand = 0; kCand <= maxShift; kCand++) {
+        const xsC: number[] = [];
+        const ysC: number[] = [];
+        for (const { vSm, dvS, drS } of lapDvDr) {
+          const lim = vSm.length - maxShift;
+          for (let i = 0; i < lim; i++) {
+            if (vSm[i] > 55.0 && dvS[i] > 0.4 && drS[i + kCand] > 15.0 && drS[i + kCand] < 1600.0) {
+              xsC.push(dvS[i]);
+              ysC.push(drS[i + kCand]);
+            }
+          }
+        }
+        if (xsC.length >= 30) {
+          const mx = xsC.reduce((a, b) => a + b, 0) / xsC.length;
+          const my = ysC.reduce((a, b) => a + b, 0) / ysC.length;
+          let num = 0;
+          let dx2 = 0;
+          let dy2 = 0;
+          for (let j = 0; j < xsC.length; j++) {
+            const dx = xsC[j] - mx;
+            const dy = ysC[j] - my;
+            num += dx * dy;
+            dx2 += dx * dx;
+            dy2 += dy * dy;
+          }
+          const denom = Math.sqrt(dx2 * dy2);
+          if (denom > 1e-9) {
+            const cc = num / denom;
+            if (kCand === 0) corr0 = cc;
+            if (cc > bestCorr) {
+              bestCorr = cc;
+              bestK = kCand;
+            }
+          }
+        }
+      }
+      const shiftK = bestK > 0 && bestCorr > corr0 + 0.015 ? bestK : 0;
+      for (const ln of lapNumbers) {
+        const dl = lapsMap.get(ln)!;
+        const rArr = dl.map((p) => p.rpm);
+        const rAligned =
+          shiftK > 0 && rArr.length > shiftK
+            ? [...rArr.slice(shiftK), ...new Array<number>(shiftK).fill(rArr[rArr.length - 1])]
+            : rArr;
+        for (let i = 0; i < dl.length; i++) {
+          let s = 0;
+          let c = 0;
+          for (let k = Math.max(0, i - obdHalf); k <= Math.min(dl.length - 1, i + obdHalf); k++) {
+            s += rAligned[k];
+            c++;
+          }
+          dl[i].rpm = s / c;
+        }
+      }
+    }
+  }
+
+  // 3. Unsupervised Gear Clustering across full session (skipped in GPS-Only Mode)
   const allConcat: RawSample[] = [];
   for (const ln of lapNumbers) allConcat.push(...lapsMap.get(ln)!);
-  const { clusters: gearClusters, gearBands } = detectGearClusters(allConcat, chassis);
+  const { clusters: gearClusters, gearBands } = gpsOnlyMode
+    ? { clusters: [] as DetectedGearCluster[], gearBands: {} as Record<number, [number, number]> }
+    : detectGearClusters(allConcat, chassis);
   const gammaMap: Record<number, number> = {};
   const gearRatioMap: Record<number, number> = {};
   for (const c of gearClusters) {
@@ -3716,15 +4651,25 @@ function solveParsedTelemetrySession(
     gearRatioMap[c.gear] = c.rpm_per_kmh;
   }
 
+  const hasVisionOverride =
+    typeof params.cda_override_m2 === 'number' && params.cda_override_m2 > 0.2;
+  const effectiveCdaM2 = hasVisionOverride ? params.cda_override_m2! : chassis.cda_ref_m2;
+  const rawBoundPct =
+    typeof params.cda_bound_pct === 'number'
+      ? params.cda_bound_pct
+      : chassis.default_cda_bound_pct ?? 0.14;
+  const boundPct = Math.max(0.0, Math.min(0.5, rawBoundPct));
+  const kAeroPrior = (0.5 * rhoAir * effectiveCdaM2) / Math.max(mKg, 1.0);
+
   const lastLapSamples = lapsMap.get(lapNumbers[lapNumbers.length - 1])!;
   const lastLapFuels = lastLapSamples.map((s) => s.fuel_pct).filter(Number.isFinite);
   const impoundFuelPct = lastLapFuels.length > 0 ? lastLapFuels[lastLapFuels.length - 1] : NaN;
 
-  let vWin = Math.max(3, Math.round(0.5 * sampleRateHz));
+  let vWin = sampleRateHz < 5.0 ? 1 : Math.max(3, Math.round(0.5 * sampleRateHz));
   if (vWin % 2 === 0) vWin += 1;
   const vHalf = Math.floor(vWin / 2);
 
-  let wotWin = Math.max(5, Math.round(0.8 * sampleRateHz));
+  let wotWin = sampleRateHz < 5.0 ? 3 : Math.max(5, Math.round(0.8 * sampleRateHz));
   if (wotWin % 2 === 0) wotWin += 1;
   const wotHalf = Math.floor(wotWin / 2);
 
@@ -3761,15 +4706,188 @@ function solveParsedTelemetrySession(
     grid_idx: number;
   }
 
+  const hasDeclaredEarly = Boolean(
+    chassis.declared_gear_ratios && Object.keys(chassis.declared_gear_ratios).length >= 3
+  );
   const flyingSamplesWindow: ProcessedSample[] = [];
   const wotSamplesWindow: ProcessedSample[] = [];
   const allSessionWotSamples: ProcessedSample[] = [];
+  const auxNonFlyWotSamples: ProcessedSample[] = [];
   const lapSummaries: LapSummary[] = [];
   const stationWotCounts = new Array<number>(nGrid).fill(0);
   const stationGearSum: number[][] = Array.from({ length: nGrid }, () => []);
   let totalSamples = 0;
   // In-window samples that pass every full-throttle check except the >= 10 satellite rule (weak-GPS error copy).
   let windowWotRejectedForSatsOnly = 0;
+  let shiftRefWin = Math.max(9, Math.round(2.4 * sampleRateHz));
+  if (shiftRefWin % 2 === 0) shiftRefWin += 1;
+  const shiftRefHalf = Math.floor(shiftRefWin / 2);
+  let shiftPadWin = Math.max(3, Math.round(0.5 * sampleRateHz));
+  if (shiftPadWin % 2 === 0) shiftPadWin += 1;
+  const shiftPadHalf = Math.floor(shiftPadWin / 2);
+
+  // Pre-pass for GPS-Only Mode when TPS is absent: build multi-lap per-station propulsive upper envelope
+  const stationEnv = new Array<number>(nGrid).fill(0);
+  let p90SessionGps = 0.0;
+  if (gpsOnlyMode && tpsIsFallback) {
+    const stationPBuckets: number[][] = Array.from({ length: nGrid }, () => []);
+    const allCandPShorts: number[] = [];
+    rawLapMetrics.forEach((mP, idxP) => {
+      const lnP = mP.lap;
+      if (!sessionFlyingSet.has(lnP)) return;
+      const dp = lapsMap.get(lnP)!;
+      if (dp.length < 10) return;
+      const fCp = dp.map((p) => p.fuel_pct).filter(Number.isFinite);
+      const lFp = fCp.length > 0 ? median(fCp) : null;
+      const exFp =
+        lFp !== null && Number.isFinite(impoundFuelPct)
+          ? Math.max(0.0, ((lFp - impoundFuelPct) / 100.0) * chassis.fuel_tank_lbs)
+          : Math.max(0, rawLapMetrics.length - 1 - idxP) * 0.9;
+      const mRatP =
+        params.use_dynamic_fuel_mass && lFp !== null && Number.isFinite(impoundFuelPct)
+          ? (params.scale_weight_lbs + exFp) / Math.max(params.scale_weight_lbs, 1.0)
+          : 1.0;
+
+      const vRawP = dp.map((p) => p.velocity_kmh / 3.6);
+      const vpMs = vRawP.map((_, i) => {
+        let s = 0;
+        let c = 0;
+        for (let k = Math.max(0, i - vHalf); k <= Math.min(dp.length - 1, i + vHalf); k++) {
+          s += vRawP[k];
+          c++;
+        }
+        return s / c;
+      });
+      const dvpDt = gradient(vpMs, dtNom);
+      const lxp = new Array<number>(dp.length);
+      const lyp = new Array<number>(dp.length);
+      for (let i = 0; i < dp.length; i++) {
+        const [xx, yy] = toXY(dp[i].lat, dp[i].lon);
+        lxp[i] = xx;
+        lyp[i] = yy;
+      }
+      const gIdxP = dp.map((p) => nearestGridIdx(p.lat, p.lon));
+      const psiP = new Array<number>(dp.length);
+      const distCP = new Array<number>(dp.length);
+      for (let i = 0; i < dp.length; i++) {
+        const iLo = Math.max(0, i - chordHalf);
+        const iHi = Math.min(dp.length - 1, i + chordHalf);
+        const dxC = lxp[iHi] - lxp[iLo];
+        const dyC = lyp[iHi] - lyp[iLo];
+        distCP[i] = Math.hypot(dxC, dyC);
+        psiP[i] = Math.atan2(dxC, dyC);
+      }
+      const badStP = dp.some((p) => !Number.isFinite(p.steer_deg) || Math.abs(p.steer_deg) >= 720.0);
+      let ayGpArr: number[] | null = null;
+      let stGpArr: number[] | null = null;
+      if (steerIsDerived || badStP) {
+        const psiUnw = new Array<number>(dp.length);
+        for (let i = 0; i < dp.length; i++) {
+          let ang = psiP[i];
+          if (i > 0) {
+            while (ang - psiUnw[i - 1] > Math.PI) ang -= 2.0 * Math.PI;
+            while (ang - psiUnw[i - 1] < -Math.PI) ang += 2.0 * Math.PI;
+          }
+          psiUnw[i] = ang;
+        }
+        const omP = gradient(psiUnw, dtNom);
+        ayGpArr = new Array<number>(dp.length);
+        stGpArr = new Array<number>(dp.length);
+        for (let i = 0; i < dp.length; i++) {
+          const ayG = (vpMs[i] * omP[i]) / G_ACCEL;
+          ayGpArr[i] = ayG;
+          stGpArr[i] = 2100.0 * (omP[i] / Math.max(vpMs[i], 3.0)) + 27.5 * ayG;
+        }
+      }
+
+      const pInstP = new Array<number>(dp.length);
+      for (let i = 0; i < dp.length; i++) {
+        const hsP = distCP[i] > 0.4 ? Math.sin(psiP[i]) : 0.0;
+        const hcP = distCP[i] > 0.4 ? Math.cos(psiP[i]) : 0.0;
+        let vairP = vpMs[i];
+        if (windMs > 0 && distCP[i] > 0.4) {
+          const whP = windMs * (hcP * Math.cos(windDirRad) + hsP * Math.sin(windDirRad));
+          vairP = Math.max(0.5, vpMs[i] + whP);
+        }
+        const aqP = vpMs[i] * vairP * vairP;
+        const vkmhP = vpMs[i] * 3.6;
+        const gamP = vkmhP < 95.0 ? 0.145 : vkmhP < 140.0 ? 0.112 : vkmhP < 185.0 ? 0.088 : 0.072;
+        const crrEp = crrVal + crrV2Val * Math.pow(vpMs[i] / CRR_VREF_MS, 2);
+        const anetP =
+          (1.0 + gamP) * dvpDt[i] +
+          G_ACCEL * sinThetaGrid[gIdxP[i]] +
+          0.08 * dp[i].lat_g * dp[i].lat_g * G_ACCEL +
+          crrEp * G_ACCEL;
+        pInstP[i] = vpMs[i] * anetP * mRatP + kAeroPrior * aqP;
+      }
+      const pShortP = pInstP.map((_, i) => {
+        let s = 0;
+        let c = 0;
+        for (let k = Math.max(0, i - vHalf); k <= Math.min(dp.length - 1, i + vHalf); k++) {
+          s += pInstP[k];
+          c++;
+        }
+        return s / c;
+      });
+      const pBmaxP = pShortP.map((_, i) => {
+        let mx = -Infinity;
+        for (let k = Math.max(0, i - shiftRefHalf); k <= Math.min(dp.length - 1, i + shiftRefHalf); k++) {
+          if (pShortP[k] > mx) mx = pShortP[k];
+        }
+        return mx;
+      });
+      const rawNoVal = pShortP.map(
+        (ps, i) => ps >= 0.78 * Math.max(pBmaxP[i], 1.0) && dvpDt[i] > 0.2 && vpMs[i] >= 18.0
+      );
+      for (let i = 0; i < dp.length; i++) {
+        const fullPad = i >= shiftPadHalf && i < dp.length - shiftPadHalf;
+        let noVal = fullPad;
+        if (fullPad) {
+          for (let k = i - shiftPadHalf; k <= i + shiftPadHalf; k++) {
+            if (!rawNoVal[k]) {
+              noVal = false;
+              break;
+            }
+          }
+        }
+        if (!noVal) continue;
+        const rawSt = dp[i].steer_deg;
+        const isBadSt = !Number.isFinite(rawSt) || Math.abs(rawSt) >= 720.0;
+        const effSt =
+          steerIsDerived && stGpArr ? stGpArr[i] : isBadSt && stGpArr ? stGpArr[i] : rawSt;
+        let strOk =
+          steerIsDerived && ayGpArr
+            ? Math.abs(dp[i].lat_g) <= 0.2 && Math.abs(ayGpArr[i]) <= 0.16 && Math.abs(effSt) <= 11.0
+            : Math.abs(dp[i].lat_g) <= 0.2 && Math.abs(effSt) <= 11.0;
+        if (strOk && sampleRateHz >= 15.0) {
+          let latRm = 0;
+          for (let k = Math.max(0, i - wotHalf); k <= Math.min(dp.length - 1, i + wotHalf); k++) {
+            const al = Math.abs(dp[k].lat_g);
+            if (al > latRm) latRm = al;
+          }
+          if (latRm > 0.32) strOk = false;
+        }
+        if (strOk && dp[i].sats >= minReqSats && dp[i].brake_bar < 0.4 && pShortP[i] > 15.0) {
+          allCandPShorts.push(pShortP[i]);
+          stationPBuckets[gIdxP[i]].push(pShortP[i]);
+        }
+      }
+    });
+    if (allCandPShorts.length >= 15) {
+      const sortedPs = [...allCandPShorts].sort((a, b) => a - b);
+      p90SessionGps = percentileLinear(sortedPs, 90);
+    }
+    for (let stI = 0; stI < nGrid; stI++) {
+      const zVals: number[] = [];
+      for (let nb = Math.max(0, stI - 2); nb < Math.min(nGrid, stI + 3); nb++) {
+        zVals.push(...stationPBuckets[nb]);
+      }
+      if (zVals.length >= 4) {
+        zVals.sort((a, b) => a - b);
+        stationEnv[stI] = percentileLinear(zVals, 85);
+      }
+    }
+  }
 
   rawLapMetrics.forEach((m, idxM) => {
     const ln = m.lap;
@@ -3806,7 +4924,7 @@ function solveParsedTelemetrySession(
     const dvDt = gradient(vMs, dtNom);
 
     let drpmDtArr: number[] | null = null;
-    if (sampleRateHz >= 8.0) {
+    if (!gpsOnlyMode && sampleRateHz >= 8.0) {
       const rpmHalf = sampleRateHz >= 15.0 ? vHalf : wotHalf;
       const rpmSm = d.map((_, i) => {
         let sum = 0;
@@ -3830,13 +4948,18 @@ function solveParsedTelemetrySession(
     }
 
     const gIdxArr = d.map((p) => nearestGridIdx(p.lat, p.lon));
-    const gears = d.map((p) => {
-      const rv = p.rpm / Math.max(p.velocity_kmh, 1.0);
-      for (const [gStr, [glo, ghi]] of Object.entries(gearBands)) {
-        if (rv >= glo && rv <= ghi) return Number(gStr);
-      }
-      return 0;
-    });
+    const gears = gpsOnlyMode
+      ? vMs.map((vm) => {
+          const vk = vm * 3.6;
+          return vk < 140.0 ? 3 : vk < 185.0 ? 4 : 5;
+        })
+      : d.map((p) => {
+          const rv = p.rpm / Math.max(p.velocity_kmh, 1.0);
+          for (const [gStr, [glo, ghi]] of Object.entries(gearBands)) {
+            if (rv >= glo && rv <= ghi) return Number(gStr);
+          }
+          return 0;
+        });
 
     // Precompute 1.0s chordal compass heading & (when steering sensor is absent) zero-lag GPS bicycle steering
     const dxChordArr = new Array<number>(d.length);
@@ -3881,13 +5004,93 @@ function solveParsedTelemetrySession(
       }
     }
 
+    let gpsGearConstArr: boolean[] | null = null;
+    let gpsTpsBrkOkArr: boolean[] | null = null;
+    if (gpsOnlyMode) {
+      const pInstLap = new Array<number>(d.length);
+      for (let i = 0; i < d.length; i++) {
+        const distChord = distChordArr[i];
+        const psiRad = distChord > 0.4 ? psiRawArr[i] : 0.0;
+        const hSin = distChord > 0.4 ? Math.sin(psiRad) : 0.0;
+        const hCos = distChord > 0.4 ? Math.cos(psiRad) : 0.0;
+        let vAir = vMs[i];
+        if (windMs > 0 && distChord > 0.4) {
+          const wHead = windMs * (hCos * Math.cos(windDirRad) + hSin * Math.sin(windDirRad));
+          vAir = Math.max(0.5, vMs[i] + wHead);
+        }
+        const aQ = vMs[i] * vAir * vAir;
+        const vk = vMs[i] * 3.6;
+        const gam = vk < 95.0 ? 0.145 : vk < 140.0 ? 0.112 : vk < 185.0 ? 0.088 : 0.072;
+        const aScrub = 0.08 * d[i].lat_g * d[i].lat_g * G_ACCEL;
+        const crrEff = crrVal + crrV2Val * Math.pow(vMs[i] / CRR_VREF_MS, 2);
+        const aNet = (1.0 + gam) * dvDt[i] + G_ACCEL * sinThetaGrid[gIdxArr[i]] + aScrub + crrEff * G_ACCEL;
+        pInstLap[i] = vMs[i] * aNet * massRatio + kAeroPrior * aQ;
+      }
+      const pShortLap = pInstLap.map((_, i) => {
+        let s = 0;
+        let c = 0;
+        for (let k = Math.max(0, i - vHalf); k <= Math.min(d.length - 1, i + vHalf); k++) {
+          s += pInstLap[k];
+          c++;
+        }
+        return s / c;
+      });
+      const pBroadMaxLap = pShortLap.map((_, i) => {
+        let mx = -Infinity;
+        for (let k = Math.max(0, i - shiftRefHalf); k <= Math.min(d.length - 1, i + shiftRefHalf); k++) {
+          if (pShortLap[k] > mx) mx = pShortLap[k];
+        }
+        return mx;
+      });
+      const rawNoVal = pShortLap.map(
+        (ps, i) => ps >= 0.78 * Math.max(pBroadMaxLap[i], 1.0) && dvDt[i] > 0.2 && vMs[i] >= 18.0
+      );
+      gpsGearConstArr = rawNoVal.map((_, i) => {
+        if (i < shiftPadHalf || i >= d.length - shiftPadHalf) return false;
+        for (let k = i - shiftPadHalf; k <= i + shiftPadHalf; k++) {
+          if (!rawNoVal[k]) return false;
+        }
+        return true;
+      });
+      if (tpsIsFallback) {
+        const kinWotRaw = pShortLap.map((ps, i) => {
+          const stEnv = stationEnv[gIdxArr[i]];
+          return (
+            gpsGearConstArr![i] &&
+            ps >= Math.max(20.0, 0.72 * p90SessionGps) &&
+            (stEnv <= 0.0 || ps >= 0.84 * stEnv) &&
+            d[i].brake_bar < 0.4
+          );
+        });
+        gpsTpsBrkOkArr = kinWotRaw.map((_, i) => {
+          if (i < vHalf || i >= d.length - vHalf) return false;
+          for (let k = i - vHalf; k <= i + vHalf; k++) {
+            if (!kinWotRaw[k]) return false;
+          }
+          return true;
+        });
+      } else {
+        gpsTpsBrkOkArr = d.map((_, i) => {
+          if (i < wotHalf || i >= d.length - wotHalf) return false;
+          for (let k = i - wotHalf; k <= i + wotHalf; k++) {
+            if (d[k].tps_pct < 95.0 || d[k].brake_bar >= 0.4) return false;
+          }
+          return true;
+        });
+      }
+    }
+
     let lapWotCnt = 0;
     for (let i = 0; i < d.length; i++) {
       const fullWindowAvail = i >= wotHalf && i < d.length - wotHalf;
-      let tpsBrkOk = fullWindowAvail;
-      let gearConst = fullWindowAvail && (gears[i] === 3 || gears[i] === 4 || gears[i] === 5);
+      let tpsBrkOk = gpsOnlyMode && gpsTpsBrkOkArr ? gpsTpsBrkOkArr[i] : fullWindowAvail;
+      let gearConst =
+        gpsOnlyMode && gpsGearConstArr
+          ? gpsGearConstArr[i]
+          : fullWindowAvail &&
+            (gears[i] === 3 || gears[i] === 4 || gears[i] === 5 || gears[i] === 6);
 
-      if (fullWindowAvail) {
+      if (!gpsOnlyMode && fullWindowAvail) {
         for (let k = i - wotHalf; k <= i + wotHalf; k++) {
           if (d[k].tps_pct < 95.0 || d[k].brake_bar >= 0.4 || (tpsIsFallback && dvDt[k] <= 0.15)) {
             tpsBrkOk = false;
@@ -3914,7 +5117,16 @@ function solveParsedTelemetrySession(
       }
       const aeroQ = vMs[i] * vAirMs * vAirMs;
 
-      const gamma = gammaMap[gears[i]] ?? 0.08;
+      const vKmhSample = vMs[i] * 3.6;
+      const gamma = gpsOnlyMode
+        ? vKmhSample < 95.0
+          ? 0.145
+          : vKmhSample < 140.0
+          ? 0.112
+          : vKmhSample < 185.0
+          ? 0.088
+          : 0.072
+        : gammaMap[gears[i]] ?? 0.08;
       const aScrub = 0.08 * d[i].lat_g * d[i].lat_g * G_ACCEL;
       const crrEff = crrVal + crrV2Val * Math.pow(vMs[i] / CRR_VREF_MS, 2);
       const aRoll = crrEff * G_ACCEL;
@@ -3932,7 +5144,7 @@ function solveParsedTelemetrySession(
 
       const proc: ProcessedSample = {
         lap: ln,
-        rpm: d[i].rpm,
+        rpm: gpsOnlyMode ? vMs[i] * 2.23693629 : d[i].rpm,
         tps_pct: d[i].tps_pct,
         brake_bar: d[i].brake_bar,
         sats: d[i].sats,
@@ -3951,12 +5163,36 @@ function solveParsedTelemetrySession(
         grid_idx: gIdxArr[i],
       };
 
-      let straightOk =
-        steerIsDerived && ayGpsArr
-          ? Math.abs(d[i].lat_g) <= 0.22 && Math.abs(ayGpsArr[i]) <= 0.18 && Math.abs(effSteer) <= 12.0
-          : Math.abs(d[i].lat_g) <= 0.22 && Math.abs(effSteer) <= 12.0;
+      let straightOk: boolean;
+      if (gpsOnlyMode) {
+        straightOk =
+          steerIsDerived && ayGpsArr
+            ? Math.abs(d[i].lat_g) <= 0.2 && Math.abs(ayGpsArr[i]) <= 0.16 && Math.abs(effSteer) <= 11.0
+            : Math.abs(d[i].lat_g) <= 0.2 && Math.abs(effSteer) <= 11.0;
+      } else if (obdSpeedFused && latGIsMapped) {
+        let latRollObd = 0.0;
+        for (let k = Math.max(0, i - wotHalf); k <= Math.min(d.length - 1, i + wotHalf); k++) {
+          const absLat = Math.abs(d[k].lat_g);
+          if (absLat > latRollObd) latRollObd = absLat;
+        }
+        straightOk = Math.abs(d[i].lat_g) <= 0.22 && latRollObd <= 0.34;
+      } else {
+        straightOk =
+          steerIsDerived && ayGpsArr
+            ? Math.abs(d[i].lat_g) <= 0.22 && Math.abs(ayGpsArr[i]) <= 0.18 && Math.abs(effSteer) <= 12.0
+            : Math.abs(d[i].lat_g) <= 0.22 && Math.abs(effSteer) <= 12.0;
+      }
 
-      if (straightOk && sampleRateHz >= 15.0 && drpmDtArr !== null) {
+      if (gpsOnlyMode) {
+        if (straightOk && sampleRateHz >= 15.0) {
+          let latRollMax = 0.0;
+          for (let k = Math.max(0, i - wotHalf); k <= Math.min(d.length - 1, i + wotHalf); k++) {
+            const absLat = Math.abs(d[k].lat_g);
+            if (absLat > latRollMax) latRollMax = absLat;
+          }
+          if (latRollMax > 0.32) straightOk = false;
+        }
+      } else if (straightOk && sampleRateHz >= 15.0 && drpmDtArr !== null) {
         let latRollMax = 0.0;
         for (let k = Math.max(0, i - wotHalf); k <= Math.min(d.length - 1, i + wotHalf); k++) {
           const absLat = Math.abs(d[k].lat_g);
@@ -3964,7 +5200,8 @@ function solveParsedTelemetrySession(
         }
         const rGear = gearRatioMap[gears[i]] ?? 0.0;
         const dvMechDt = rGear > 1.0 ? drpmDtArr[i] / Math.max(rGear * 3.6, 1.0) : dvDt[i];
-        if (latRollMax > 0.35 || Math.abs(dvDt[i] - dvMechDt) > 0.55) {
+        const mechTol = isSteppedObdRpm ? 2.0 : 0.55;
+        if (latRollMax > 0.35 || Math.abs(dvDt[i] - dvMechDt) > mechTol) {
           straightOk = false;
         }
       } else if (straightOk && sampleRateHz >= 8.0 && drpmDtArr !== null) {
@@ -3978,13 +5215,13 @@ function solveParsedTelemetrySession(
       const wotValid =
         tpsBrkOk &&
         gearConst &&
-        d[i].sats >= 10 &&
+        d[i].sats >= minReqSats &&
         straightOk &&
         (!tpsIsFallback || dvDt[i] > 0.25);
       if (
         isInWindow &&
         !wotValid &&
-        d[i].sats < 10 &&
+        d[i].sats < minReqSats &&
         tpsBrkOk &&
         gearConst &&
         straightOk &&
@@ -3996,6 +5233,18 @@ function solveParsedTelemetrySession(
       if (isSessionFly && wotValid) {
         lapWotCnt++;
         allSessionWotSamples.push(proc);
+      } else if (!isSessionFly && !hasDeclaredEarly && !gpsOnlyMode && wotValid) {
+        const gIdx = gIdxArr[i];
+        const distToGrid = Math.hypot(lapX[i] - gridX[gIdx], lapY[i] - gridY[gIdx]);
+        if (
+          distToGrid <= 18.0 &&
+          Math.abs(d[i].lat_g) <= 0.2 &&
+          Math.abs(effSteer) <= 10.0 &&
+          dvDt[i] > 0.25 &&
+          vMs[i] >= 14.0
+        ) {
+          auxNonFlyWotSamples.push(proc);
+        }
       }
 
       if (isInWindow) {
@@ -4029,11 +5278,11 @@ function solveParsedTelemetrySession(
   });
 
   // Fallback kinematic straightaway harvest if TPS was tampered (<95%)
-  if (wotSamplesWindow.length === 0) {
+  if (wotSamplesWindow.length === 0 && !gpsOnlyMode) {
     for (const p of flyingSamplesWindow) {
       if (
         p.gear_const &&
-        p.sats >= 10 &&
+        p.sats >= minReqSats &&
         Math.abs(p.lat_g) <= 0.22 &&
         Math.abs(p.steer_deg) <= 12.0 &&
         p.dv_dt > 0.2
@@ -4052,8 +5301,11 @@ function solveParsedTelemetrySession(
     allSessionWotSamples.length > 0 ? allSessionWotSamples.length : wotSamplesWindow.length;
   if (effectiveSessionWotCnt < minWotSamples) {
     const wotDurS = effectiveSessionWotCnt / Math.max(sampleRateHz, 1.0);
+    const mapperNote = gpsOnlyMode
+      ? ' If your log uses custom RPM headers, click "Car Photo & Columns" -> "Custom Column Mapper".'
+      : '';
     throw new Error(
-      `Insufficient full-throttle (WOT) data for statistical relevance: found ${effectiveSessionWotCnt} clean straightaway WOT samples (${wotDurS.toFixed(1)}s at ${sampleRateHz} Hz), minimum ${minWotSamples} required (~${MIN_WOT_DURATION_S.toFixed(0)}s of full-throttle pulls). Please upload a multi-lap session with more full-throttle straightaway pulls.`
+      `Insufficient full-throttle (WOT) data for statistical relevance: found ${effectiveSessionWotCnt} clean straightaway WOT samples (${wotDurS.toFixed(1)}s at ${sampleRateHz} Hz), minimum ${minWotSamples} required (~${MIN_WOT_DURATION_S.toFixed(0)}s of full-throttle pulls). Please upload a multi-lap session with more full-throttle straightaway pulls.${mapperNote}`
     );
   }
 
@@ -4067,53 +5319,64 @@ function solveParsedTelemetrySession(
     arr.length > 0 ? arr[Math.min(arr.length - 1, Math.floor(arr.length * 0.99))] : 0.0;
   const sortedWotRpms = wotSamplesWindow.map((o) => o.rpm).sort((a, b) => a - b);
   let maxWotRpm = p99Sorted(sortedWotRpms);
-  for (const gChk of [3, 4]) {
-    const gRpms = wotSamplesWindow
-      .filter((o) => o.gear === gChk)
-      .map((o) => o.rpm)
-      .sort((a, b) => a - b);
-    if (gRpms.length >= 25) {
-      maxWotRpm = Math.max(maxWotRpm, p99Sorted(gRpms));
+  if (!gpsOnlyMode) {
+    for (const gChk of [3, 4]) {
+      const gRpms = wotSamplesWindow
+        .filter((o) => o.gear === gChk)
+        .map((o) => o.rpm)
+        .sort((a, b) => a - b);
+      if (gRpms.length >= 25) {
+        maxWotRpm = Math.max(maxWotRpm, p99Sorted(gRpms));
+      }
     }
   }
-  const rpmTopEdge =
-    maxWotRpm < 6100.0
-      ? Math.max(3500, Math.ceil(maxWotRpm / 250.0) * 250)
-      : maxWotRpm < 6800.0
+  const hasDeclaredGears = Boolean(
+    chassis.declared_gear_ratios && Object.keys(chassis.declared_gear_ratios).length >= 3
+  );
+  const minWotRpmVal = sortedWotRpms.length > 0 ? sortedWotRpms[0] : 40.0;
+  const rpmFullLo = gpsOnlyMode
+    ? Math.max(40, Math.floor(minWotRpmVal / 5.0) * 5)
+    : maxWotRpm < 6100.0
+    ? Math.max(1500, (Math.max(3500, Math.ceil(maxWotRpm / 250.0) * 250)) - 3000)
+    : maxWotRpm < 6800.0
+    ? 3500
+    : 4750;
+  const rpmTopEdge = gpsOnlyMode
+    ? Math.min(185, Math.max(rpmFullLo + 15, Math.ceil((maxWotRpm + 2.5) / 5.0) * 5))
+    : maxWotRpm < 6100.0
+    ? Math.max(3500, Math.ceil(maxWotRpm / 250.0) * 250)
+    : maxWotRpm < 6800.0
+    ? hasDeclaredGears
       ? 6750
-      : 7750;
-  const rpmFullLo =
-    maxWotRpm < 6100.0
-      ? Math.max(1500, rpmTopEdge - 3000)
-      : maxWotRpm < 6800.0
-      ? 3500
-      : 4750;
-  const rpmCalLo = maxWotRpm < 6100.0 ? Math.max(1750, rpmTopEdge - 2500) : 5250;
-  const rpmMidLo = rpmCalLo + 500;
-  const rpmExitHi = Math.max(rpmMidLo + 500, rpmTopEdge - 250);
+      : Math.min(6750, Math.max(6250, Math.ceil(maxWotRpm / 250.0) * 250))
+    : !hasDeclaredGears && maxWotRpm >= 7850.0
+    ? Math.min(9000, Math.max(8000, Math.floor((maxWotRpm + 100.0) / 250.0) * 250))
+    : 7750;
+  const rpmCalLo = gpsOnlyMode
+    ? Math.max(rpmFullLo, rpmTopEdge - 45)
+    : maxWotRpm < 6100.0
+    ? Math.max(1750, rpmTopEdge - 2500)
+    : maxWotRpm < 6800.0 && !hasDeclaredGears
+    ? 4500
+    : 5250;
+  const rpmMidLo = gpsOnlyMode ? Math.max(rpmCalLo, rpmTopEdge - 35) : rpmCalLo + 500;
+  const rpmExitHi = gpsOnlyMode
+    ? Math.max(rpmMidLo + 10, rpmTopEdge - 5)
+    : Math.max(rpmMidLo + 500, rpmTopEdge - 250);
 
-  // 5. Simultaneous Multi-Gear OLS Drag & Power Solver across 250-RPM bins
-  const hasVisionOverride =
-    typeof params.cda_override_m2 === 'number' && params.cda_override_m2 > 0.2;
-  const effectiveCdaM2 = hasVisionOverride ? params.cda_override_m2! : chassis.cda_ref_m2;
-  const rawBoundPct =
-    typeof params.cda_bound_pct === 'number'
-      ? params.cda_bound_pct
-      : chassis.default_cda_bound_pct ?? 0.14;
-  const boundPct = Math.max(0.0, Math.min(0.5, rawBoundPct));
-
-  // Normalize specific aerodynamic drag coefficient by actual vehicle mass mKg
-  const kAeroPrior = (0.5 * rhoAir * effectiveCdaM2) / Math.max(mKg, 1.0);
+  // 5. Simultaneous Multi-Gear OLS Drag & Power Solver across 250-RPM bins (locked to reference/Photo Cd*A prior in GPS-Only Mode)
   const cal = wotSamplesWindow.filter((o) => o.rpm >= rpmCalLo && o.rpm < rpmTopEdge);
   const calCenters: number[] = [];
-  for (let edge = rpmCalLo; edge < rpmTopEdge; edge += 250) calCenters.push(edge + 125);
+  if (!gpsOnlyMode) {
+    for (let edge = rpmCalLo; edge < rpmTopEdge; edge += 250) calCenters.push(edge + 125);
+  }
 
   // Prefer Gears 3 & 4 when both are well-populated across >= 2 shared RPM bins to avoid single-chute 5th-gear wind bias
   const calG34 = cal.filter((o) => o.gear === 3 || o.gear === 4);
   const g3CalCnt = calG34.filter((o) => o.gear === 3).length;
   const g4CalCnt = calG34.filter((o) => o.gear === 4).length;
   let useG34 = false;
-  if (calG34.length >= 30 && g3CalCnt >= 15 && g4CalCnt >= 15) {
+  if (!gpsOnlyMode && calG34.length >= 30 && g3CalCnt >= 15 && g4CalCnt >= 15) {
     const sharedBins = calCenters.filter((c) => {
       const n3 = calG34.filter((o) => o.gear === 3 && o.rpm >= c - 125 && o.rpm < c + 125).length;
       const n4 = calG34.filter((o) => o.gear === 4 && o.rpm >= c - 125 && o.rpm < c + 125).length;
@@ -4129,7 +5392,7 @@ function solveParsedTelemetrySession(
   let kAeroUnconstrained = kAeroPrior;
   let kAeroSe = 0.00001;
 
-  if (calOls.length >= 20 && calGears.size >= 2 && bvals.length >= 2) {
+  if (!gpsOnlyMode && calOls.length >= 20 && calGears.size >= 2 && bvals.length >= 2) {
     const X = calOls.map((o) => [
       ...bvals.map((c) => (o.rpm >= c - 125 && o.rpm < c + 125 ? 1.0 : 0.0)),
       -o.aero_q,
@@ -4144,12 +5407,16 @@ function solveParsedTelemetrySession(
     (1.0 - boundPct) * kAeroPrior,
     Math.min((1.0 + boundPct) * kAeroPrior, kAeroUnconstrained)
   );
-  const kAeroFitted = params.bound_cda_prior
+  const kAeroFitted = gpsOnlyMode
+    ? kAeroPrior
+    : params.bound_cda_prior
     ? hasVisionOverride
       ? 0.65 * kAeroPrior + 0.35 * clampedK
       : 0.35 * kAeroPrior + 0.65 * clampedK
     : Math.max(0.0, kAeroUnconstrained);
-  const fittedCdaM2 = (kAeroFitted * mKg) / Math.max(0.5 * rhoAir, 1e-6);
+  const fittedCdaM2 = gpsOnlyMode
+    ? effectiveCdaM2
+    : (kAeroFitted * mKg) / Math.max(0.5 * rhoAir, 1e-6);
 
   const wotWithFitted = wotSamplesWindow.map((o) => ({
     ...o,
@@ -4161,6 +5428,7 @@ function solveParsedTelemetrySession(
   // partition low-RPM (5th gear, headwind-depressed) and high-RPM (4th gear, tailwind-inflated) pulls onto opposite headings.
   const g5WotCnt = wotWithFitted.filter((o) => o.gear === 5).length;
   if (
+    !gpsOnlyMode &&
     isClosedLoop &&
     windMph < 6.0 &&
     g5WotCnt >= 15 &&
@@ -4239,21 +5507,27 @@ function solveParsedTelemetrySession(
     }
   }
 
-  // 6. Reconstruct 250-RPM Bins (4,750–7,750 RPM standard, or adapted low-RPM window)
+  // 6. Reconstruct 250-RPM Bins (or 5-mph Speed Bins in GPS-Only Mode)
+  const binHalfWidth = gpsOnlyMode ? 2.5 : 125.0;
   const fullCenters: number[] = [];
-  for (let edge = rpmFullLo; edge < rpmTopEdge; edge += 250) fullCenters.push(edge + 125);
+  if (gpsOnlyMode) {
+    for (let c = rpmFullLo; c <= rpmTopEdge; c += 5) fullCenters.push(c);
+  } else {
+    for (let edge = rpmFullLo; edge < rpmTopEdge; edge += 250) fullCenters.push(edge + 125);
+  }
 
-  // Spatially-degenerate single-heading top-RPM tail-bin regularization
+  // Spatially-degenerate single-heading top-RPM / top-speed tail-bin regularization
   const popCenters = fullCenters.filter(
-    (c) => wotWithFitted.filter((o) => o.rpm >= c - 125 && o.rpm < c + 125).length >= 10
+    (c) =>
+      wotWithFitted.filter((o) => o.rpm >= c - binHalfWidth && o.rpm < c + binHalfWidth).length >= 10
   );
   if (popCenters.length >= 3) {
     const topB = popCenters[popCenters.length - 1];
     const prevB = popCenters[popCenters.length - 2];
     const prev2B = popCenters[popCenters.length - 3];
-    const subTop = wotWithFitted.filter((o) => o.rpm >= topB - 125 && o.rpm < topB + 125);
-    const subPrev = wotWithFitted.filter((o) => o.rpm >= prevB - 125 && o.rpm < prevB + 125);
-    const subPrev2 = wotWithFitted.filter((o) => o.rpm >= prev2B - 125 && o.rpm < prev2B + 125);
+    const subTop = wotWithFitted.filter((o) => o.rpm >= topB - binHalfWidth && o.rpm < topB + binHalfWidth);
+    const subPrev = wotWithFitted.filter((o) => o.rpm >= prevB - binHalfWidth && o.rpm < prevB + binHalfWidth);
+    const subPrev2 = wotWithFitted.filter((o) => o.rpm >= prev2B - binHalfWidth && o.rpm < prev2B + binHalfWidth);
     const hTop = Math.hypot(
       subTop.reduce((a, o) => a + o.hdg_sin, 0) / subTop.length,
       subTop.reduce((a, o) => a + o.hdg_cos, 0) / subTop.length
@@ -4275,7 +5549,7 @@ function solveParsedTelemetrySession(
   const wKgToWhp = (mKg / W_PER_HP) * saeCf;
   const crankMult = 1.0 / (1.0 - chassis.drivetrain_loss_pct / 100.0);
 
-  const rawBins: {
+  let rawBins: {
     rpm: number;
     cnt: number;
     meanSpec: number;
@@ -4299,7 +5573,7 @@ function solveParsedTelemetrySession(
   }[] = [];
 
   for (const bRpm of fullCenters) {
-    const inBin = wotWithFitted.filter((o) => o.rpm >= bRpm - 125 && o.rpm < bRpm + 125);
+    const inBin = wotWithFitted.filter((o) => o.rpm >= bRpm - binHalfWidth && o.rpm < bRpm + binHalfWidth);
     if (inBin.length === 0) continue;
     const cnt = inBin.length;
     const meanSpec = inBin.reduce((a, o) => a + o.p_wheel_fitted, 0) / cnt;
@@ -4316,6 +5590,7 @@ function solveParsedTelemetrySession(
     const hCos = inBin.reduce((a, o) => a + o.hdg_cos, 0) / cnt;
 
     const gearVal = (gNum: number): [number | null, number, number | null, number | null] => {
+      if (gpsOnlyMode) return [null, 0, null, null];
       const gv = inBin.filter((o) => o.gear === gNum);
       if (gv.length >= 3) {
         const gm = gv.reduce((a, o) => a + o.p_wheel_fitted, 0) / gv.length;
@@ -4353,11 +5628,31 @@ function solveParsedTelemetrySession(
     });
   }
 
-  let popBins = rawBins.filter((b) => b.cnt >= 10);
-  if (popBins.length === 0) popBins = rawBins;
+  let popBins: typeof rawBins;
+  if (gpsOnlyMode) {
+    if (rawBins.length === 0) {
+      throw new Error(
+        'Insufficient full-throttle straightaway speed coverage found to reconstruct a wheel horsepower curve.'
+      );
+    }
+    const maxBinCnt = Math.max(...rawBins.map((b) => b.cnt));
+    const minCurveCnt = Math.max(8, Math.round(0.08 * maxBinCnt));
+    const minPeakCnt = Math.max(12, Math.round(0.12 * maxBinCnt));
+    let filteredBins = rawBins.filter(
+      (b) => b.cnt >= minCurveCnt && !(b.cnt < 0.2 * maxBinCnt && b.seSpec > 3.0)
+    );
+    if (filteredBins.length < 3) filteredBins = rawBins.filter((b) => b.cnt >= 3);
+    if (filteredBins.length === 0) filteredBins = rawBins;
+    rawBins = filteredBins;
+    popBins = rawBins.filter((b) => b.cnt >= minPeakCnt);
+    if (popBins.length === 0) popBins = rawBins;
+  } else {
+    popBins = rawBins.filter((b) => b.cnt >= 10);
+    if (popBins.length === 0) popBins = rawBins;
+  }
   if (popBins.length === 0) {
     throw new Error(
-      'Insufficient full-throttle RPM coverage found to reconstruct a wheel horsepower curve.'
+      'Insufficient full-throttle coverage found to reconstruct a wheel horsepower curve.'
     );
   }
   const peakEntry = popBins.reduce((best, cur) => (cur.meanSpec > best.meanSpec ? cur : best));
@@ -4365,7 +5660,147 @@ function solveParsedTelemetrySession(
   const peakSpecWKg = peakEntry.meanSpec;
   const peakSpecSe = peakEntry.seSpec;
 
-  const nasa6ptRpms = [-2000, -1500, -1000, -500, 0, 500].map((off) => peakRpmBin + off);
+  const nasa6ptRpms = (gpsOnlyMode
+    ? [-20, -15, -10, -5, 0, 5]
+    : [-2000, -1500, -1000, -500, 0, 500]
+  ).map((off) => peakRpmBin + off);
+
+  // Compute NASA 6-Point Avg strictly from primary flying-lap bins before any midrange torque backfill
+  const flyXRpm = rawBins.map((b) => b.rpm);
+  const flyYSpec = rawBins.map((b) => b.meanSpec);
+  const flyPchipY = flyXRpm.length >= 3 ? createPchipEvaluator(flyXRpm, flyYSpec) : null;
+  const nasa6ptSpecs: number[] = [];
+  for (const r of nasa6ptRpms) {
+    const exact = rawBins.find((b) => b.rpm === r && b.cnt >= 1);
+    if (exact) {
+      nasa6ptSpecs.push(exact.meanSpec);
+    } else if (flyPchipY !== null) {
+      nasa6ptSpecs.push(flyPchipY(r));
+    }
+  }
+  const nasa6ptSpecWKg =
+    nasa6ptSpecs.length > 0
+      ? nasa6ptSpecs.reduce((a, b) => a + b, 0) / nasa6ptSpecs.length
+      : peakSpecWKg;
+
+  // Midrange Torque Backfill for unlisted ('other') vehicles (RPM mode only)
+  let scatterLo = rpmFullLo;
+  let scatterSource = wotWithFitted;
+  if (!gpsOnlyMode && !hasDeclaredGears && popBins.length > 0) {
+    const firstFlyPopRpm = Math.min(...popBins.map((b) => b.rpm));
+    const backfillLo = Math.min(rpmFullLo, 3750);
+    const candCenters: number[] = [];
+    for (let c = backfillLo + 125; c < firstFlyPopRpm; c += 250) {
+      const existing = rawBins.find((b) => b.rpm === c);
+      if (!existing || existing.cnt < 10) candCenters.push(c);
+    }
+    if (candCenters.length > 0) {
+      const upperCut = firstFlyPopRpm - 125;
+      const flyLow = wotWithFitted.filter(
+        (o) =>
+          o.rpm >= backfillLo &&
+          o.rpm < upperCut &&
+          o.p_wheel_fitted > 40 &&
+          o.p_wheel_fitted < 320
+      );
+      const auxWithFitted = auxNonFlyWotSamples
+        .map((o) => ({
+          ...o,
+          p_wheel_fitted: o.p_net_roll + kAeroFitted * o.aero_q,
+          p_wheel_prior: o.p_net_roll + kAeroPrior * o.aero_q,
+        }))
+        .filter(
+          (o) =>
+            o.rpm >= backfillLo &&
+            o.rpm < upperCut &&
+            o.p_wheel_fitted > 40 &&
+            o.p_wheel_fitted < 320
+        );
+      const midPool = [...flyLow, ...auxWithFitted];
+      const minSweepPts = Math.max(12, Math.round(1.2 * sampleRateHz));
+      const binsWith2Plus = candCenters.filter(
+        (c) => midPool.filter((o) => o.rpm >= c - 125 && o.rpm < c + 125).length >= 2
+      ).length;
+      if (midPool.length >= minSweepPts && binsWith2Plus >= 3) {
+        let addedAny = false;
+        const byRpm = new Map<number, (typeof rawBins)[number]>();
+        for (const b of rawBins) byRpm.set(b.rpm, b);
+        for (const bRpm of candCenters) {
+          const strictSub = midPool.filter((o) => o.rpm >= bRpm - 125 && o.rpm < bRpm + 125);
+          if (strictSub.length === 0) continue;
+          const evalSub =
+            strictSub.length >= 8
+              ? strictSub
+              : midPool.filter((o) => o.rpm >= bRpm - 225 && o.rpm < bRpm + 225);
+          const cntM = evalSub.length;
+          if (cntM < 5) continue;
+          const meanSpecM = evalSub.reduce((a, o) => a + o.p_wheel_fitted, 0) / cntM;
+          const stdSpecM =
+            cntM > 1
+              ? Math.sqrt(
+                  evalSub.reduce((a, o) => a + Math.pow(o.p_wheel_fitted - meanSpecM, 2), 0) /
+                    (cntM - 1)
+                )
+              : 4.0;
+          const seSpecM = stdSpecM / Math.sqrt(cntM);
+          const vMeanMsM = evalSub.reduce((a, o) => a + o.v_ms, 0) / cntM;
+          const vCubeMeanM = evalSub.reduce((a, o) => a + Math.pow(o.v_ms, 3), 0) / cntM;
+          const hSinM = evalSub.reduce((a, o) => a + o.hdg_sin, 0) / cntM;
+          const hCosM = evalSub.reduce((a, o) => a + o.hdg_cos, 0) / cntM;
+
+          const midGearVal = (
+            gNum: number
+          ): [number | null, number, number | null, number | null] => {
+            const gv = evalSub.filter((o) => o.gear === gNum);
+            if (gv.length >= 3) {
+              const gm = gv.reduce((a, o) => a + o.p_wheel_fitted, 0) / gv.length;
+              const gs = Number((gv.reduce((a, o) => a + o.hdg_sin, 0) / gv.length).toFixed(4));
+              const gc = Number((gv.reduce((a, o) => a + o.hdg_cos, 0) / gv.length).toFixed(4));
+              return [Number((gm * wKgToWhp).toFixed(1)), gv.length, gs, gc];
+            }
+            return [null, 0, null, null];
+          };
+
+          const [g3w, g3c, g3hs, g3hc] = midGearVal(3);
+          const [g4w, g4c, g4hs, g4hc] = midGearVal(4);
+          const [g5w, g5c, g5hs, g5hc] = midGearVal(5);
+          byRpm.set(bRpm, {
+            rpm: bRpm,
+            cnt: cntM,
+            meanSpec: meanSpecM,
+            seSpec: seSpecM,
+            vMeanMs: vMeanMsM,
+            vCubeMean: vCubeMeanM,
+            hSin: hSinM,
+            hCos: hCosM,
+            g3w,
+            g3c,
+            g3hs,
+            g3hc,
+            g4w,
+            g4c,
+            g4hs,
+            g4hc,
+            g5w,
+            g5c,
+            g5hs,
+            g5hc,
+          });
+          addedAny = true;
+        }
+        if (addedAny) {
+          rawBins.length = 0;
+          for (const k of [...byRpm.keys()].sort((a, b) => a - b)) {
+            rawBins.push(byRpm.get(k)!);
+          }
+          scatterLo = backfillLo;
+          if (auxWithFitted.length > 0) {
+            scatterSource = [...midPool, ...wotWithFitted];
+          }
+        }
+      }
+    }
+  }
 
   const dynoBins: DynoBinPoint[] = rawBins.map((b) => {
     const whp = b.meanSpec * wKgToWhp;
@@ -4380,10 +5815,10 @@ function solveParsedTelemetrySession(
       whp_ci_low: Number((whp - ciHalf).toFixed(1)),
       whp_ci_high: Number((whp + ciHalf).toFixed(1)),
       bhp: Number(bhp.toFixed(1)),
-      wtq_lbft: Number((whp * tqFactor).toFixed(1)),
-      wtq_ci_low: Number(((whp - ciHalf) * tqFactor).toFixed(1)),
-      wtq_ci_high: Number(((whp + ciHalf) * tqFactor).toFixed(1)),
-      ctq_lbft: Number((bhp * tqFactor).toFixed(1)),
+      wtq_lbft: gpsOnlyMode ? undefined : Number((whp * tqFactor).toFixed(1)),
+      wtq_ci_low: gpsOnlyMode ? undefined : Number(((whp - ciHalf) * tqFactor).toFixed(1)),
+      wtq_ci_high: gpsOnlyMode ? undefined : Number(((whp + ciHalf) * tqFactor).toFixed(1)),
+      ctq_lbft: gpsOnlyMode ? undefined : Number((bhp * tqFactor).toFixed(1)),
       sample_count: b.cnt,
       is_nasa_6pt: nasa6ptRpms.includes(b.rpm),
       v_mean_ms: Number(b.vMeanMs.toFixed(3)),
@@ -4391,24 +5826,24 @@ function solveParsedTelemetrySession(
       hdg_sin: Number(b.hSin.toFixed(4)),
       hdg_cos: Number(b.hCos.toFixed(4)),
       gear3_whp: b.g3w,
-      gear3_wtq: b.g3w !== null ? Number((b.g3w * tqFactor).toFixed(1)) : null,
+      gear3_wtq: !gpsOnlyMode && b.g3w !== null ? Number((b.g3w * tqFactor).toFixed(1)) : null,
       gear3_count: b.g3c,
       gear3_hdg_sin: b.g3hs,
       gear3_hdg_cos: b.g3hc,
       gear4_whp: b.g4w,
-      gear4_wtq: b.g4w !== null ? Number((b.g4w * tqFactor).toFixed(1)) : null,
+      gear4_wtq: !gpsOnlyMode && b.g4w !== null ? Number((b.g4w * tqFactor).toFixed(1)) : null,
       gear4_count: b.g4c,
       gear4_hdg_sin: b.g4hs,
       gear4_hdg_cos: b.g4hc,
       gear5_whp: b.g5w,
-      gear5_wtq: b.g5w !== null ? Number((b.g5w * tqFactor).toFixed(1)) : null,
+      gear5_wtq: !gpsOnlyMode && b.g5w !== null ? Number((b.g5w * tqFactor).toFixed(1)) : null,
       gear5_count: b.g5c,
       gear5_hdg_sin: b.g5hs,
       gear5_hdg_cos: b.g5hc,
     };
   });
 
-  // 50-RPM PCHIP Interpolated Curve
+  // 50-RPM (or 1-mph in GPS-Only Mode) PCHIP Interpolated Curve
   const validXRpm = rawBins.map((b) => b.rpm);
   const validYSpec = rawBins.map((b) => b.meanSpec);
   const validSeSpec = rawBins.map((b) => b.seSpec);
@@ -4420,8 +5855,9 @@ function solveParsedTelemetrySession(
     const pchipSe = createPchipEvaluator(validXRpm, validSeSpec);
     const rMin = validXRpm[0];
     const rMax = validXRpm[validXRpm.length - 1];
-    const rStart = Math.floor(rMin / 50) * 50;
-    for (let r50 = rStart; r50 <= rMax; r50 += 50) {
+    const rStep = gpsOnlyMode ? 1 : 50;
+    const rStart = gpsOnlyMode ? Math.round(rMin) : Math.floor(rMin / 50) * 50;
+    for (let r50 = rStart; r50 <= rMax; r50 += rStep) {
       if (r50 < rMin) continue;
       const sp = pchipY(r50);
       const se = Math.max(0.2, pchipSe(r50));
@@ -4436,48 +5872,34 @@ function solveParsedTelemetrySession(
         whp_ci_low: Number((whp - ci).toFixed(1)),
         whp_ci_high: Number((whp + ci).toFixed(1)),
         bhp: Number(bhp.toFixed(1)),
-        wtq_lbft: Number((whp * tqFactor).toFixed(1)),
-        wtq_ci_low: Number(((whp - ci) * tqFactor).toFixed(1)),
-        wtq_ci_high: Number(((whp + ci) * tqFactor).toFixed(1)),
-        ctq_lbft: Number((bhp * tqFactor).toFixed(1)),
+        wtq_lbft: gpsOnlyMode ? undefined : Number((whp * tqFactor).toFixed(1)),
+        wtq_ci_low: gpsOnlyMode ? undefined : Number(((whp - ci) * tqFactor).toFixed(1)),
+        wtq_ci_high: gpsOnlyMode ? undefined : Number(((whp + ci) * tqFactor).toFixed(1)),
+        ctq_lbft: gpsOnlyMode ? undefined : Number((bhp * tqFactor).toFixed(1)),
         is_nasa_6pt: nasa6ptRpms.includes(r50),
       });
     }
   }
 
-  // Decimated real straightaway WOT pull scatter points (up to ~220 points across RPM band)
-  const scatterBand = wotWithFitted.filter(
-    (o) => o.rpm >= rpmFullLo && o.rpm <= rpmTopEdge && o.p_wheel_fitted > 40 && o.p_wheel_fitted < 320
+  // Decimated real straightaway WOT pull scatter points (up to ~220 points across RPM / Speed band)
+  const scatterBand = scatterSource.filter(
+    (o) => o.rpm >= scatterLo && o.rpm <= rpmTopEdge && o.p_wheel_fitted > 40 && o.p_wheel_fitted < 320
   );
   const scatterStride = Math.max(1, Math.floor(scatterBand.length / 220));
   const wotScatterSamples: WotScatterSample[] = [];
   for (let i = 0; i < scatterBand.length; i += scatterStride) {
     const o = scatterBand[i];
     const whp = o.p_wheel_fitted * wKgToWhp;
-    const wtq = (whp * 5252.1131) / Math.max(o.rpm, 1);
+    const wtq = gpsOnlyMode ? 0 : (whp * 5252.1131) / Math.max(o.rpm, 1);
     wotScatterSamples.push({
       rpm: Math.round(o.rpm),
       p_spec_w_kg: Number(o.p_wheel_fitted.toFixed(2)),
       whp: Number(whp.toFixed(1)),
-      wtq_lbft: Number(wtq.toFixed(1)),
+      wtq_lbft: gpsOnlyMode ? undefined : Number(wtq.toFixed(1)),
       gear: o.gear,
       lap: o.lap,
     });
   }
-
-  const nasa6ptSpecs: number[] = [];
-  for (const r of nasa6ptRpms) {
-    const exact = rawBins.find((b) => b.rpm === r && b.cnt >= 1);
-    if (exact) {
-      nasa6ptSpecs.push(exact.meanSpec);
-    } else if (pchipY !== null) {
-      nasa6ptSpecs.push(pchipY(r));
-    }
-  }
-  const nasa6ptSpecWKg =
-    nasa6ptSpecs.length > 0
-      ? nasa6ptSpecs.reduce((a, b) => a + b, 0) / nasa6ptSpecs.length
-      : peakSpecWKg;
 
   const peakWhpExact = peakSpecWKg * wKgToWhp;
   const nasa6ptWhpExact = nasa6ptSpecWKg * wKgToWhp;
@@ -4503,48 +5925,64 @@ function solveParsedTelemetrySession(
 
   // GATE-01: TPS / Brake Spoofing — Unconditional Kinematic Scan
   if (flyingSamplesWindow.length > 0) {
-    const subNonWot = flyingSamplesWindow.filter(
-      (s) =>
-        s.gear_const &&
-        s.sats >= 10 &&
-        Math.abs(s.lat_g) <= 0.22 &&
-        Math.abs(s.steer_deg) <= 12.0 &&
-        s.rpm >= rpmCalLo &&
-        s.rpm <= rpmTopEdge &&
-        s.dv_dt > 0.15 &&
-        (s.tps_pct < 95.0 || s.brake_bar >= 0.4)
-    );
-    const maxTpsObs = Math.max(...flyingSamplesWindow.map((s) => s.tps_pct));
-    const onThrBrakes = flyingSamplesWindow.filter((s) => s.tps_pct > 60).map((s) => s.brake_bar);
-    const medOnThrBrk = onThrBrakes.length > 0 ? median(onThrBrakes) : 0.0;
+    if (tpsIsFallback) {
+      gates.push({
+        gate_id: 'GATE-01',
+        name: 'TPS / Brake Spoofing',
+        exploit_vector: 'Rescales CAN TPS <95% or injects >=0.4 bar brake offset to evade WOT filter',
+        countermeasure: 'Unconditional Multi-Lap Kinematic Straightaway Upper-Envelope Scan',
+        status: 'PASS',
+        metric_label: 'Kinematic WOT',
+        metric_value: `${wotWithFitted.length.toLocaleString()} Upper-Envelope Samples`,
+        threshold_label: 'Kinematic Upper Envelope',
+        detail: `No OBD/CAN TPS channel present; harvested ${wotWithFitted.length.toLocaleString()} straightaway upper-envelope samples directly from multi-lap GPS acceleration.`,
+      });
+    } else {
+      const subNonWot = flyingSamplesWindow.filter(
+        (s) =>
+          s.gear_const &&
+          s.sats >= minReqSats &&
+          Math.abs(s.lat_g) <= 0.22 &&
+          Math.abs(s.steer_deg) <= 12.0 &&
+          s.rpm >= rpmCalLo &&
+          s.rpm <= rpmTopEdge &&
+          s.dv_dt > 0.15 &&
+          (s.tps_pct < 95.0 || s.brake_bar >= 0.4)
+      );
+      const maxTpsObs = Math.max(...flyingSamplesWindow.map((s) => s.tps_pct));
+      const onThrBrakes = flyingSamplesWindow.filter((s) => s.tps_pct > 60).map((s) => s.brake_bar);
+      const medOnThrBrk = onThrBrakes.length > 0 ? median(onThrBrakes) : 0.0;
 
-    let whpSub95 = 0.0;
-    if (subNonWot.length >= 12) {
-      const pSub95Spec =
-        subNonWot.reduce((a, s) => a + s.p_net_roll + kAeroFitted * s.aero_q, 0) /
-        subNonWot.length;
-      whpSub95 = pSub95Spec * wKgToWhpAudit;
+      let whpSub95 = 0.0;
+      if (subNonWot.length >= 12) {
+        const pSub95Spec =
+          subNonWot.reduce((a, s) => a + s.p_net_roll + kAeroFitted * s.aero_q, 0) /
+          subNonWot.length;
+        whpSub95 = pSub95Spec * wKgToWhpAudit;
+      }
+
+      const peakWhpObs = peakSpecWKg * wKgToWhpAudit;
+      const g1RefWhp = Math.max(classMaxWhp, peakWhpObs);
+      const spoofDetected =
+        (wotWithFitted.length < 25 && whpSub95 > 0.8 * classMaxWhp) ||
+        (maxTpsObs < 94.8 && whpSub95 > 0.8 * classMaxWhp) ||
+        (medOnThrBrk >= 0.4 && whpSub95 > 0.8 * classMaxWhp) ||
+        (subNonWot.length >= 40 && whpSub95 > g1RefWhp * 1.02);
+
+      gates.push({
+        gate_id: 'GATE-01',
+        name: 'TPS / Brake Spoofing',
+        exploit_vector: 'Rescales CAN TPS <95% or injects >=0.4 bar brake offset to evade WOT filter',
+        countermeasure: 'Unconditional Kinematic Scan across all straightaway accelerations',
+        status: spoofDetected ? 'FAIL' : 'PASS',
+        metric_label: 'Unconditional Scan',
+        metric_value: `Max TPS ${maxTpsObs.toFixed(1)}% | Sub-95% Mean: ${whpSub95.toFixed(0)} WHP`,
+        threshold_label: `Sub-95% <= ${(g1RefWhp * 1.02).toFixed(0)} WHP`,
+        detail: spoofDetected
+          ? `TAMPER DETECTED: Straightaway bursts average ${whpSub95.toFixed(1)} WHP while reporting <95% TPS (max ${maxTpsObs.toFixed(1)}%) or brake offset (${medOnThrBrk.toFixed(2)} bar).`
+          : `Verified ${wotWithFitted.length.toLocaleString()} clean WOT samples (max TPS ${maxTpsObs.toFixed(1)}%, baseline brake ${medOnThrBrk.toFixed(2)} bar). Unconditional scan clean.`,
+      });
     }
-
-    const spoofDetected =
-      (wotWithFitted.length < 25 && whpSub95 > 0.8 * classMaxWhp) ||
-      (maxTpsObs < 94.8 && whpSub95 > 0.8 * classMaxWhp) ||
-      (medOnThrBrk >= 0.4 && whpSub95 > 0.8 * classMaxWhp) ||
-      (subNonWot.length >= 40 && whpSub95 > classMaxWhp * 1.02);
-
-    gates.push({
-      gate_id: 'GATE-01',
-      name: 'TPS / Brake Spoofing',
-      exploit_vector: 'Rescales CAN TPS <95% or injects >=0.4 bar brake offset to evade WOT filter',
-      countermeasure: 'Unconditional Kinematic Scan across all straightaway accelerations',
-      status: spoofDetected ? 'FAIL' : 'PASS',
-      metric_label: 'Unconditional Scan',
-      metric_value: `Max TPS ${maxTpsObs.toFixed(1)}% | Sub-95% Mean: ${whpSub95.toFixed(0)} WHP`,
-      threshold_label: `Sub-95% <= ${classMaxWhp.toFixed(0)} WHP`,
-      detail: spoofDetected
-        ? `TAMPER DETECTED: Straightaway bursts average ${whpSub95.toFixed(1)} WHP while reporting <95% TPS (max ${maxTpsObs.toFixed(1)}%) or brake offset (${medOnThrBrk.toFixed(2)} bar).`
-        : `Verified ${wotWithFitted.length.toLocaleString()} clean WOT samples (max TPS ${maxTpsObs.toFixed(1)}%, baseline brake ${medOnThrBrk.toFixed(2)} bar). Unconditional scan clean.`,
-    });
   }
 
   // GATE-02: Corner-Exit Overboost — Friction-Circle Upper Envelope
@@ -4566,7 +6004,7 @@ function solveParsedTelemetrySession(
       if (
         tps5 &&
         s.gear_const &&
-        s.sats >= 10 &&
+        s.sats >= minReqSats &&
         s.brake_bar < 0.4 &&
         Math.abs(s.lat_g) >= 0.28 &&
         Math.abs(s.lat_g) <= 0.78 &&
@@ -4611,57 +6049,74 @@ function solveParsedTelemetrySession(
   });
 
   // GATE-03: Gear-Dependent Map Skew — Bounded Cd*A Prior & Matched-RPM Gear 4 vs Gear 3 Parity
-  let parityDeltaPct = 0.0;
-  if (wotWithFitted.length > 0) {
-    const kBoundedG3 =
-      0.35 * kAeroPrior +
-      0.65 * Math.min(1.14 * kAeroPrior, Math.max(0.86 * kAeroPrior, kAeroUnconstrained));
-    const gCenters: number[] = [];
-    for (let edge = rpmCalLo; edge < rpmTopEdge; edge += 250) gCenters.push(edge + 125);
-    let wSum = 0.0;
-    let g3WSum = 0.0;
-    let g4WSum = 0.0;
-    for (const bc of gCenters) {
-      const g3 = wotWithFitted.filter((o) => o.gear === 3 && o.rpm >= bc - 125 && o.rpm < bc + 125);
-      const g4 = wotWithFitted.filter((o) => o.gear === 4 && o.rpm >= bc - 125 && o.rpm < bc + 125);
-      const n3 = g3.length;
-      const n4 = g4.length;
-      if (n3 >= 5 && n4 >= 5) {
-        const m3 = g3.reduce((a, o) => a + (o.p_net_roll + kBoundedG3 * o.aero_q), 0) / n3;
-        const m4 = g4.reduce((a, o) => a + (o.p_net_roll + kBoundedG3 * o.aero_q), 0) / n4;
-        const wb = (2.0 * n3 * n4) / (n3 + n4);
-        g3WSum += wb * m3;
-        g4WSum += wb * m4;
-        wSum += wb;
+  if (gpsOnlyMode) {
+    gates.push({
+      gate_id: 'GATE-03',
+      name: 'Gear-Dependent Map Skew',
+      exploit_vector: 'Detunes 3rd gear while overboosting 4th/5th gear to skew k_aero regression',
+      countermeasure: 'Locked Reference / Photo Vision Cd*A Prior (GPS-Only Mode)',
+      status: 'PASS',
+      metric_label: 'Aero Drag Prior',
+      metric_value: `Prior CdA Locked (${fittedCdaM2.toFixed(3)} m²)`,
+      threshold_label: 'Prior CdA Locked',
+      detail: `GPS-Only WHP Mode locks aerodynamic drag directly to the reference/Photo Cd*A prior (${fittedCdaM2.toFixed(3)} m²), preventing single-gear OLS drag manipulation.`,
+    });
+  } else {
+    let parityDeltaPct = 0.0;
+    if (wotWithFitted.length > 0) {
+      const kBoundedG3 =
+        0.35 * kAeroPrior +
+        0.65 * Math.min(1.14 * kAeroPrior, Math.max(0.86 * kAeroPrior, kAeroUnconstrained));
+      const gCenters: number[] = [];
+      for (let edge = rpmCalLo; edge < rpmTopEdge; edge += 250) gCenters.push(edge + 125);
+      let wSum = 0.0;
+      let g3WSum = 0.0;
+      let g4WSum = 0.0;
+      for (const bc of gCenters) {
+        const g3 = wotWithFitted.filter((o) => o.gear === 3 && o.rpm >= bc - 125 && o.rpm < bc + 125);
+        const g4 = wotWithFitted.filter((o) => o.gear === 4 && o.rpm >= bc - 125 && o.rpm < bc + 125);
+        const n3 = g3.length;
+        const n4 = g4.length;
+        if (n3 >= 5 && n4 >= 5) {
+          const m3 = g3.reduce((a, o) => a + (o.p_net_roll + kBoundedG3 * o.aero_q), 0) / n3;
+          const m4 = g4.reduce((a, o) => a + (o.p_net_roll + kBoundedG3 * o.aero_q), 0) / n4;
+          const wb = (2.0 * n3 * n4) / (n3 + n4);
+          g3WSum += wb * m3;
+          g4WSum += wb * m4;
+          wSum += wb;
+        }
+      }
+      if (wSum > 0.0) {
+        const g3M = g3WSum / wSum;
+        const g4M = g4WSum / wSum;
+        parityDeltaPct = ((g4M - g3M) / Math.max(g3M, 1.0)) * 100.0;
       }
     }
-    if (wSum > 0.0) {
-      const g3M = g3WSum / wSum;
-      const g4M = g4WSum / wSum;
-      parityDeltaPct = ((g4M - g3M) / Math.max(g3M, 1.0)) * 100.0;
-    }
-  }
-  const kSkewRatio = kAeroUnconstrained / Math.max(kAeroPrior, 1e-6);
-  const mapSkewFlag = parityDeltaPct > 3.0 || kAeroUnconstrained < 0.45 * kAeroPrior;
-  const g3Status: 'PASS' | 'WARN' | 'FAIL' = mapSkewFlag
-    ? 'FAIL'
-    : parityDeltaPct > 2.2
-    ? 'WARN'
-    : 'PASS';
+    const kSkewRatio = kAeroUnconstrained / Math.max(kAeroPrior, 1e-6);
+    const g3ParityLim = obdSpeedFused ? 4.5 : 3.0;
+    const g3WarnLim = obdSpeedFused ? 3.5 : 2.2;
+    const mapSkewFlag =
+      parityDeltaPct > g3ParityLim || (!obdSpeedFused && kAeroUnconstrained < 0.45 * kAeroPrior);
+    const g3Status: 'PASS' | 'WARN' | 'FAIL' = mapSkewFlag
+      ? 'FAIL'
+      : parityDeltaPct > g3WarnLim
+      ? 'WARN'
+      : 'PASS';
 
-  gates.push({
-    gate_id: 'GATE-03',
-    name: 'Gear-Dependent Map Skew',
-    exploit_vector: 'Detunes 3rd gear while overboosting 4th/5th gear to skew k_aero regression',
-    countermeasure: 'Bounded Cd*A Reference Prior (+/-10%) & Matched-RPM Gear 4 vs Gear 3 Parity',
-    status: g3Status,
-    metric_label: 'G4/G3 Parity',
-    metric_value: `G4 vs G3: ${parityDeltaPct >= 0 ? '+' : ''}${parityDeltaPct.toFixed(2)}% | k_raw: ${kAeroUnconstrained.toFixed(5)}`,
-    threshold_label: 'G4 - G3 <= +3.0%',
-    detail: mapSkewFlag
-      ? `TAMPER DETECTED: 4th-gear WHP exceeds 3rd-gear WHP by ${parityDeltaPct >= 0 ? '+' : ''}${parityDeltaPct.toFixed(2)}% (> +3.0% limit) / unconstrained drag skewed (${kSkewRatio.toFixed(2)}x prior).`
-      : `Cross-gear convergence verified: 4th vs 3rd gear delta ${parityDeltaPct >= 0 ? '+' : ''}${parityDeltaPct.toFixed(2)}% (limit <= +3.0%); unconstrained k_aero within ${(Math.abs(kSkewRatio - 1.0) * 100).toFixed(1)}% of reference prior.`,
-  });
+    gates.push({
+      gate_id: 'GATE-03',
+      name: 'Gear-Dependent Map Skew',
+      exploit_vector: 'Detunes 3rd gear while overboosting 4th/5th gear to skew k_aero regression',
+      countermeasure: 'Bounded Cd*A Reference Prior (+/-10%) & Matched-RPM Gear 4 vs Gear 3 Parity',
+      status: g3Status,
+      metric_label: 'G4/G3 Parity',
+      metric_value: `G4 vs G3: ${parityDeltaPct >= 0 ? '+' : ''}${parityDeltaPct.toFixed(2)}% | k_raw: ${kAeroUnconstrained.toFixed(5)}`,
+      threshold_label: `G4 - G3 <= +${g3ParityLim.toFixed(1)}%`,
+      detail: mapSkewFlag
+        ? `TAMPER DETECTED: 4th-gear WHP exceeds 3rd-gear WHP by ${parityDeltaPct >= 0 ? '+' : ''}${parityDeltaPct.toFixed(2)}% (> +${g3ParityLim.toFixed(1)}% limit) / unconstrained drag skewed (${kSkewRatio.toFixed(2)}x prior).`
+        : `Cross-gear convergence verified: 4th vs 3rd gear delta ${parityDeltaPct >= 0 ? '+' : ''}${parityDeltaPct.toFixed(2)}% (limit <= +${g3ParityLim.toFixed(1)}%); unconstrained k_aero within ${(Math.abs(kSkewRatio - 1.0) * 100).toFixed(1)}% of reference prior.`,
+    });
+  }
 
   // GATE-04: On-Track Sandbagging — 98th-Percentile Multi-Lap Burst Envelope (evaluated across full session)
   let g4Status: 'PASS' | 'WARN' | 'FAIL' = 'PASS';
@@ -4727,10 +6182,10 @@ function solveParsedTelemetrySession(
 
   // Pointwise straightaway WGS84 d(Lat,Lon)/dt vs reported Speed check (catches selective high-RPM CSV Speed scaling!)
   const wotStraightGpsDevs = allSessionWotSamples
-    .filter((s) => s.sats >= 10 && s.v_ms >= 18.0 && Math.abs(s.lat_g) <= 0.18)
+    .filter((s) => s.sats >= minReqSats && s.v_ms >= 18.0 && Math.abs(s.lat_g) <= 0.18)
     .map((s) => s.gps_v_dev_pct);
   const highRpmWotDevs = allSessionWotSamples
-    .filter((s) => s.sats >= 10 && s.v_ms >= 22.0 && s.rpm >= rpmMidLo && Math.abs(s.lat_g) <= 0.18)
+    .filter((s) => s.sats >= minReqSats && s.v_ms >= 22.0 && s.rpm >= rpmMidLo && Math.abs(s.lat_g) <= 0.18)
     .map((s) => s.gps_v_dev_pct);
 
   const wotMedDevPct = wotStraightGpsDevs.length >= 15 ? median(wotStraightGpsDevs) : medDistErr;
@@ -4771,11 +6226,15 @@ function solveParsedTelemetrySession(
       gearRatioErrPct = Math.min(...tripletErrors);
     }
   }
+  const loopFailLim = obdSpeedFused ? 15.0 : sampleRateHz < 8.0 ? 1.85 : 0.55;
+  const loopWarnLim = obdSpeedFused ? 12.0 : sampleRateHz < 8.0 ? 1.5 : 0.4;
+  const wotFailLim = obdSpeedFused ? 5.0 : sampleRateHz < 8.0 ? 1.5 : 1.25;
+  const wotWarnLim = obdSpeedFused ? 3.5 : sampleRateHz < 8.0 ? 1.2 : 0.85;
   const scalingTamper =
-    maxAbsErr > 0.55 || wotMaxSectionDevPct > 1.25 || gearRatioErrPct > 5.5;
+    maxAbsErr > loopFailLim || wotMaxSectionDevPct > wotFailLim || gearRatioErrPct > 5.5;
   const g5Status: 'PASS' | 'WARN' | 'FAIL' = scalingTamper
     ? 'FAIL'
-    : maxAbsErr > 0.4 || wotMaxSectionDevPct > 0.85
+    : maxAbsErr > loopWarnLim || wotMaxSectionDevPct > wotWarnLim
     ? 'WARN'
     : 'PASS';
 
@@ -4787,7 +6246,7 @@ function solveParsedTelemetrySession(
     status: g5Status,
     metric_label: 'GPS Speed Lock',
     metric_value: `Loop: ${medDistErr >= 0 ? '+' : ''}${medDistErr.toFixed(2)}% | WOT dGPS/dt: ${highRpmMedDevPct >= 0 ? '+' : ''}${highRpmMedDevPct.toFixed(2)}%`,
-    threshold_label: 'Loop <=0.55% | WOT <=1.25%',
+    threshold_label: `Loop <=${loopFailLim.toFixed(2)}% | WOT <=${wotFailLim.toFixed(2)}%`,
     detail: scalingTamper
       ? `TAMPER DETECTED: Reported Speed deviates from WGS84 GPS geometry (Loop ${medDistErr >= 0 ? '+' : ''}${medDistErr.toFixed(2)}%, High-RPM WOT d(Lat,Lon)/dt ${highRpmMedDevPct >= 0 ? '+' : ''}${highRpmMedDevPct.toFixed(2)}%) or gear ratio shift (${gearRatioErrPct.toFixed(1)}%).`
       : `Loop integral matches 2D GPS within ${medDistErr >= 0 ? '+' : ''}${medDistErr.toFixed(2)}%, straightaway WOT d(Lat,Lon)/dt matches reported Speed within ${highRpmMedDevPct >= 0 ? '+' : ''}${highRpmMedDevPct.toFixed(2)}%, and gear ratios match within ${gearRatioErrPct.toFixed(2)}%.`,
@@ -4821,9 +6280,10 @@ function solveParsedTelemetrySession(
     if (earlyW.length >= 15 && lateW.length < 5) {
       stintDeltaPct = 8.5;
     } else if (earlyCal.length >= 15 && lateCal.length >= 15) {
+      const g6BinStep = gpsOnlyMode ? 5.0 : 250.0;
       const eCells = new Map<string, number[]>();
       for (const o of earlyCal) {
-        const bIdx = Math.floor((o.rpm - rpmCalLo) / 250.0);
+        const bIdx = Math.floor((o.rpm - rpmCalLo) / g6BinStep);
         const k = `${o.gear}:${bIdx}`;
         const arr = eCells.get(k);
         if (arr) arr.push(o.p_wheel_g6);
@@ -4831,7 +6291,7 @@ function solveParsedTelemetrySession(
       }
       const lCells = new Map<string, number[]>();
       for (const o of lateCal) {
-        const bIdx = Math.floor((o.rpm - rpmCalLo) / 250.0);
+        const bIdx = Math.floor((o.rpm - rpmCalLo) / g6BinStep);
         const k = `${o.gear}:${bIdx}`;
         const arr = lCells.get(k);
         if (arr) arr.push(o.p_wheel_g6);
@@ -4960,13 +6420,13 @@ function solveParsedTelemetrySession(
   const popDynoBins = dynoBins.filter((b) => b.sample_count >= 5);
   const tqPool = popDynoBins.length > 0 ? popDynoBins : dynoBins;
   const peakTqBin =
-    tqPool.length > 0
+    !gpsOnlyMode && tqPool.length > 0
       ? tqPool.reduce((best, cur) => ((cur.wtq_lbft || 0) > (best.wtq_lbft || 0) ? cur : best))
       : null;
   const midTqBins = tqPool.filter((b) => b.rpm >= 5250 && b.rpm <= 7000);
   const avgTqPool = midTqBins.length > 0 ? midTqBins : tqPool;
   const avgWtq =
-    avgTqPool.length > 0
+    !gpsOnlyMode && avgTqPool.length > 0
       ? avgTqPool.reduce((a, b) => a + (b.wtq_lbft || 0), 0) / avgTqPool.length
       : 0;
 
@@ -5032,9 +6492,9 @@ function solveParsedTelemetrySession(
       peak_whp: Number(peakWhpExact.toFixed(1)),
       peak_whp_rounded: peakWhpRounded,
       peak_bhp_rounded: Math.round(peakWhpExact * crankMult),
-      peak_wtq_lbft: peakTqBin ? Number((peakTqBin.wtq_lbft || 0).toFixed(1)) : undefined,
-      peak_wtq_rpm: peakTqBin ? peakTqBin.rpm : undefined,
-      avg_wtq_lbft: Number(avgWtq.toFixed(1)),
+      peak_wtq_lbft: !gpsOnlyMode && peakTqBin ? Number((peakTqBin.wtq_lbft || 0).toFixed(1)) : undefined,
+      peak_wtq_rpm: !gpsOnlyMode && peakTqBin ? peakTqBin.rpm : undefined,
+      avg_wtq_lbft: gpsOnlyMode ? undefined : Number(avgWtq.toFixed(1)),
       nasa_6pt_rpms: nasa6ptRpms,
       nasa_6pt_spec_w_kg: Number(nasa6ptSpecWKg.toFixed(2)),
       nasa_6pt_whp: Number(nasa6ptWhpExact.toFixed(1)),
@@ -5059,6 +6519,7 @@ function solveParsedTelemetrySession(
     track_map: trackMap,
     laps: lapSummaries,
     anticheat_gates: gates,
+    gps_only_mode: gpsOnlyMode,
   };
 
   return result;
@@ -5077,12 +6538,12 @@ export async function extractTelemetryHeaderPreview(file: File): Promise<RawHead
   const buf = new Uint8Array(await file.arrayBuffer());
   let text = '';
   let label = file.name;
-  let targetBytes = buf;
+  let targetBytes: Uint8Array = buf;
   let targetName = file.name;
 
   if (file.name.toLowerCase().endsWith('.zip')) {
     const unzipped = unzipSync(buf);
-    const entries = Object.entries(unzipped)
+    const rawEntries = Object.entries(unzipped)
       .filter(([name]) => {
         const base = name.split('/').pop() || name;
         return (
@@ -5094,6 +6555,7 @@ export async function extractTelemetryHeaderPreview(file: File): Promise<RawHead
         );
       })
       .sort(([a], [b]) => a.localeCompare(b, undefined, { numeric: true }));
+    const entries = filterZipTelemetryEntries(rawEntries);
     if (entries.length === 0) {
       throw new Error('ZIP archive contains no supported telemetry files (.xrk, .xrz, .csv, .vbo, .tsv, .msl, .txt).');
     }
@@ -5160,6 +6622,7 @@ export async function extractTelemetryHeaderPreview(file: File): Promise<RawHead
   if (label.toLowerCase().endsWith('.vbo') || lines.slice(0, 80).some((l) => l.trim().toLowerCase() === '[column names]')) {
     spaceVbo = true;
     let sec = '';
+    const vboHeaderNames: string[] = [];
     for (let i = 0; i < lines.length; i++) {
       const s = lines[i].trim();
       if (!s) continue;
@@ -5171,8 +6634,37 @@ export async function extractTelemetryHeaderPreview(file: File): Promise<RawHead
         }
         continue;
       }
-      if (sec === '[column names]') headers.push(...s.split(/\s+/));
+      if (sec === '[header]') vboHeaderNames.push(s);
+      else if (sec === '[column names]') headers.push(...s.split(/\s+/));
       else if (sec === '[channel units]' || sec === '[units]') units.push(...s.split(/\s+/));
+    }
+    if (headers.length === 0 && vboHeaderNames.length > 0) {
+      headers = [...vboHeaderNames];
+    } else if (vboHeaderNames.length > 0 && vboHeaderNames.length === headers.length) {
+      const knownVboAliases = new Set<string>();
+      for (const list of Object.values(CHANNEL_ALIASES)) {
+        for (const a of list) {
+          knownVboAliases.add(a);
+          knownVboAliases.add(a.replace(/[\s_-]+/g, '_'));
+        }
+      }
+      for (let k = 0; k < headers.length; k++) {
+        const cNorm = headers[k].trim().toLowerCase();
+        const hNorm = vboHeaderNames[k].trim().toLowerCase();
+        const cKnown = knownVboAliases.has(cNorm) || knownVboAliases.has(cNorm.replace(/[\s_-]+/g, '_'));
+        const hKnown = knownVboAliases.has(hNorm) || knownVboAliases.has(hNorm.replace(/[\s_-]+/g, '_'));
+        if (!cKnown && hKnown) {
+          headers[k] = vboHeaderNames[k].trim();
+        }
+        if (!units[k]) {
+          for (const uTok of ['mph', 'kmh', 'kph', 'km/h', 'ft', 'psi', 'bar']) {
+            if (hNorm.endsWith(` ${uTok}`) || hNorm.endsWith(`(${uTok})`) || hNorm.endsWith(`[${uTok}]`)) {
+              units[k] = uTok === 'kmh' || uTok === 'kph' ? 'km/h' : uTok;
+              break;
+            }
+          }
+        }
+      }
     }
   } else if (
     lines
@@ -5422,6 +6914,8 @@ export interface StagedTelemetryReadiness {
   minWotSamplesRequired?: number | null;
   wotSufficient?: boolean;
   weakGpsNoWot?: boolean;
+  gpsOnlyMode?: boolean;
+  sampleRateTooLowError?: string | null;
   maxWotRpm?: number | null;
   detectedGearSummary?: string | null;
   hasFuelChannel?: boolean;
@@ -5439,8 +6933,14 @@ function extractCsvVehicleHeaderHint(bytes: Uint8Array): string | null {
     for (const raw of lines) {
       const l = raw.trim();
       if (!l) continue;
+      const stripped = l.replace(/^[#/;]+\s*/, '');
+      const colonMatch = stripped.match(/^(vehicle|car|chassis|vehicle model)\s*:\s*(.+)$/i);
+      if (colonMatch) {
+        const cv = colonMatch[2].replace(/^["']|["']$/g, '').trim();
+        if (cv.length >= 2 && cv.length <= 64) return cv;
+      }
       const delim = l.includes('\t') ? '\t' : l.includes(';') && !l.includes(',') ? ';' : ',';
-      const parts = splitDelimitedLine(l.replace(/^[#/;]+\s*/, ''), delim).map((s) =>
+      const parts = splitDelimitedLine(stripped, delim).map((s) =>
         s.replace(/^["']|["']$/g, '').trim()
       );
       if (parts.length >= 2) {
@@ -5661,7 +7161,6 @@ export async function checkStagedTelemetryReadiness(
 
     const requiredChecks: [string, string][] = [
       ['velocity_kmh', 'Ground Speed'],
-      ['rpm', 'Engine Speed (RPM)'],
       ['lat_deg', 'GPS Latitude'],
       ['lon_deg', 'GPS Longitude'],
     ];
@@ -5710,7 +7209,7 @@ export async function checkStagedTelemetryReadiness(
 
     if (file.name.toLowerCase().endsWith('.zip')) {
       const unzipped = unzipSync(buf);
-      const entries = Object.entries(unzipped)
+      const rawEntries = Object.entries(unzipped)
         .filter(([name]) => {
           const base = name.split('/').pop() || name;
           return (
@@ -5722,6 +7221,7 @@ export async function checkStagedTelemetryReadiness(
           );
         })
         .sort(([a], [b]) => a.localeCompare(b, undefined, { numeric: true }));
+      const entries = filterZipTelemetryEntries(rawEntries);
 
       if (entries.length === 1) {
         const [entryName, entryBytes] = entries[0];
@@ -5736,12 +7236,19 @@ export async function checkStagedTelemetryReadiness(
         innerEntryName = entries[0][0];
         inspectMetadataOnSingleBytes(entries[0][1], entries[0][0]);
         let autoLap = 1;
+        let validFileCount = 0;
         for (const [entryName, entryBytes] of entries) {
-          const parsed = parseSingleTelemetryBytes(entryBytes, entryName, channelOverrides);
-          if (mappings.length === 0) {
+          let parsed: ReturnType<typeof parseSingleTelemetryBytes>;
+          try {
+            parsed = parseSingleTelemetryBytes(entryBytes, entryName, channelOverrides);
+          } catch {
+            continue;
+          }
+          if (validFileCount === 0) {
             detectedPlatform = `${parsed.platform} Archive`;
             mappings = parsed.mappings;
           }
+          validFileCount++;
           const lapMatch = entryName.match(/lap\s*(\d+)/i);
           const durS =
             parsed.samples.length > 1
@@ -5787,11 +7294,61 @@ export async function checkStagedTelemetryReadiness(
     const dts: number[] = [];
     for (let i = 1; i < Math.min(firstLap.length, 200); i++) {
       const dt = firstLap[i].time_s - firstLap[i - 1].time_s;
-      if (dt > 0.004 && dt < 1.0) dts.push(dt);
+      if (dt > 0.004 && dt <= 2.5) dts.push(dt);
     }
     const dtNom = dts.length > 0 ? median(dts) : 0.1;
     const sampleRateHz = Number((1.0 / dtNom).toFixed(1));
     const minWotSamplesRequired = computeMinWotSamples(sampleRateHz);
+
+    const rpmIsFallback = mappings.some(
+      (m) => (m.canonical_name === 'Engine Speed' || m.canonical_name === 'rpm') && m.status === 'fallback'
+    );
+    let finRpmCnt = 0;
+    let maxRpmProbe = -Infinity;
+    for (const ln of lapNumbers) {
+      for (const p of lapsMap.get(ln)!) {
+        if (Number.isFinite(p.rpm)) {
+          finRpmCnt++;
+          if (p.rpm > maxRpmProbe) maxRpmProbe = p.rpm;
+        }
+      }
+    }
+    const gpsOnlyMode = rpmIsFallback || finRpmCnt < 10 || maxRpmProbe < 500.0;
+    const obdSpeedFused = mappings.some(
+      (m) =>
+        (m.canonical_name === 'Velocity' || m.canonical_name === 'velocity_kmh') &&
+        m.source_column.includes('GPS-Calibrated OBD')
+    );
+    const latGIsMapped = mappings.some(
+      (m) =>
+        (m.canonical_name === 'Lateral Accel' || m.canonical_name === 'lat_g') &&
+        m.status === 'mapped'
+    );
+    const sampleRateTooLowError =
+      sampleRateHz < 3.0
+        ? `GPS update rate is too low (${sampleRateHz.toFixed(1)} Hz — bare phone internal GPS). Accurate virtual dyno physics requires either a 5–25 Hz external GPS receiver (e.g., Porsche Track Precision Wi-Fi, RaceBox Mini, Dual XGPS160, or Bad Elf) or pairing an OBD-II adapter with both Engine RPM and OBD Vehicle Speed enabled.`
+        : gpsOnlyMode && sampleRateHz < 8.0
+        ? `GPS-Only WHP Mode (no OBD-II/CAN Engine RPM) requires at least 8–10 Hz GPS telemetry (found ${sampleRateHz.toFixed(1)} Hz). Pair an OBD-II adapter to log Engine RPM, or use a 10–25 Hz external GPS receiver.`
+        : null;
+
+    let minReqSats = 10;
+    if (sampleRateHz < 8.0 && lapNumbers.length > 0) {
+      const finSats: number[] = [];
+      for (const ln of lapNumbers) {
+        for (const p of lapsMap.get(ln)!) {
+          if (Number.isFinite(p.sats)) finSats.push(p.sats);
+        }
+      }
+      if (finSats.length >= 50) {
+        finSats.sort((a, b) => a - b);
+        const maxS = finSats[finSats.length - 1];
+        const medS = median(finSats);
+        const p90S = finSats[Math.min(finSats.length - 1, Math.floor(finSats.length * 0.9))];
+        if (maxS <= 12.0 && medS >= 8.0 && p90S >= 9.0) {
+          minReqSats = 8;
+        }
+      }
+    }
 
     const rawLapMetrics = lapNumbers.map((ln) => {
       const d = lapsMap.get(ln)!;
@@ -5799,28 +7356,36 @@ export async function checkStagedTelemetryReadiness(
       const meanLat = d.reduce((a, p) => a + p.lat, 0) / d.length;
       const cosLat0 = Math.cos(meanLat * DEG2RAD);
       let gpsLoopM = 0;
+      let intVM = 0;
       let satsGoodCnt = 0;
       for (let i = 0; i < d.length; i++) {
-        if (d[i].sats >= 10) satsGoodCnt++;
+        if (d[i].sats >= minReqSats) satsGoodCnt++;
         if (i > 0) {
           const dx = (d[i].lon - d[i - 1].lon) * DEG2RAD * EARTH_R * cosLat0;
           const dy = (d[i].lat - d[i - 1].lat) * DEG2RAD * EARTH_R;
           const step = Math.hypot(dx, dy);
           if (step < 50.0) gpsLoopM += step;
+          const dt = d[i].time_s - d[i - 1].time_s;
+          intVM += 0.5 * (d[i].velocity_kmh / 3.6 + d[i - 1].velocity_kmh / 3.6) * dt;
         }
       }
-      return { lap: ln, dur, gpsM: gpsLoopM, satsOk: satsGoodCnt / d.length };
+      return { lap: ln, dur, gpsM: gpsLoopM, intVM, satsOk: satsGoodCnt / d.length };
     });
 
     const sessionFlyingSet = new Set<number>();
     if (rawLapMetrics.length >= 5) {
       const medDur = median(rawLapMetrics.map((m) => m.dur));
-      const medDist = median(rawLapMetrics.map((m) => m.gpsM));
-      const lapShapeOk = (m: (typeof rawLapMetrics)[number]) =>
-        m.dur >= 0.88 * medDur &&
-        m.dur <= 1.045 * medDur &&
-        m.gpsM >= 0.94 * medDist &&
-        m.gpsM <= 1.06 * medDist;
+      const medDist = median(rawLapMetrics.map((m) => (obdSpeedFused ? m.intVM : m.gpsM)));
+      const distTol = obdSpeedFused ? 0.07 : 0.06;
+      const lapShapeOk = (m: (typeof rawLapMetrics)[number]) => {
+        const dm = obdSpeedFused ? m.intVM : m.gpsM;
+        return (
+          m.dur >= 0.88 * medDur &&
+          m.dur <= 1.045 * medDur &&
+          dm >= (1.0 - distTol) * medDist &&
+          dm <= (1.0 + distTol) * medDist
+        );
+      };
       rawLapMetrics.forEach((m, idx) => {
         const isFirstOrLast = idx === 0 || idx === rawLapMetrics.length - 1;
         if (!isFirstOrLast && m.satsOk >= 0.85 && lapShapeOk(m)) sessionFlyingSet.add(m.lap);
@@ -5866,7 +7431,9 @@ export async function checkStagedTelemetryReadiness(
         ? fallbackRpms[Math.min(fallbackRpms.length - 1, Math.floor(fallbackRpms.length * 0.99))]
         : 0;
 
-    const unsup = detectGearClusters(allConcat);
+    const unsup = gpsOnlyMode
+      ? { clusters: [] as DetectedGearCluster[], gearBands: {} as Record<number, [number, number]> }
+      : detectGearClusters(allConcat);
     const rawGearMedians = unsup.clusters.map((c) => c.rpm_per_kmh);
     const autoVeh = inferAutoDetectedVehicle(
       file.name,
@@ -5876,16 +7443,18 @@ export async function checkStagedTelemetryReadiness(
       p99Rpm
     );
 
-    const refChassis = resolveChassis(autoVeh.chassisId || 'bmw_e36_e46_m3');
-    const { clusters: gearClusters, gearBands } = detectGearClusters(allConcat, refChassis);
+    const refChassis = autoVeh.chassisId ? resolveChassis(autoVeh.chassisId) : undefined;
+    const { clusters: gearClusters, gearBands } = gpsOnlyMode
+      ? { clusters: [] as DetectedGearCluster[], gearBands: {} as Record<number, [number, number]> }
+      : detectGearClusters(allConcat, refChassis);
     const gearRatioMap: Record<number, number> = {};
     for (const c of gearClusters) gearRatioMap[c.gear] = c.rpm_per_kmh;
 
-    let vWin = Math.max(3, Math.round(0.5 * sampleRateHz));
+    let vWin = sampleRateHz < 5.0 ? 1 : Math.max(3, Math.round(0.5 * sampleRateHz));
     if (vWin % 2 === 0) vWin += 1;
     const vHalf = Math.floor(vWin / 2);
 
-    let wotWin = Math.max(5, Math.round(0.8 * sampleRateHz));
+    let wotWin = sampleRateHz < 5.0 ? 3 : Math.max(5, Math.round(0.8 * sampleRateHz));
     if (wotWin % 2 === 0) wotWin += 1;
     const wotHalf = Math.floor(wotWin / 2);
     const chordHalf = Math.max(2, Math.round(0.5 * sampleRateHz));
@@ -5922,7 +7491,7 @@ export async function checkStagedTelemetryReadiness(
       const dvDt = gradient(vMs, dtNom);
 
       let drpmDtArr: number[] | null = null;
-      if (sampleRateHz >= 8.0) {
+      if (!gpsOnlyMode && sampleRateHz >= 8.0) {
         const rpmHalf = sampleRateHz >= 15.0 ? vHalf : wotHalf;
         const rpmRaw = d.map((p) => p.rpm);
         const rpmSm = rpmRaw.map((_, i) => {
@@ -5937,15 +7506,17 @@ export async function checkStagedTelemetryReadiness(
         drpmDtArr = gradient(rpmSm, dtNom);
       }
 
-      const gears = d.map((p) => {
-        if (p.velocity_kmh <= 25.0) return 0;
-        const rv = p.rpm / Math.max(p.velocity_kmh, 1.0);
-        for (const gNum of [3, 4, 5]) {
-          const band = gearBands[gNum];
-          if (band && rv >= band[0] && rv <= band[1]) return gNum;
-        }
-        return 0;
-      });
+      const gears = gpsOnlyMode
+        ? vMs.map((vm) => (vm >= 18.0 ? 4 : 0))
+        : d.map((p) => {
+            if (p.velocity_kmh <= 25.0) return 0;
+            const rv = p.rpm / Math.max(p.velocity_kmh, 1.0);
+            for (const gNum of [3, 4, 5, 6]) {
+              const band = gearBands[gNum];
+              if (band && rv >= band[0] && rv <= band[1]) return gNum;
+            }
+            return 0;
+          });
 
       const hasBadSteer = d.some(
         (p) => !Number.isFinite(p.steer_deg) || Math.abs(p.steer_deg) >= 720.0
@@ -5984,7 +7555,9 @@ export async function checkStagedTelemetryReadiness(
       for (let i = 0; i < d.length; i++) {
         const fullWindowAvail = i >= wotHalf && i < d.length - wotHalf;
         let tpsBrkOk = fullWindowAvail;
-        let gearConst = fullWindowAvail && (gears[i] === 3 || gears[i] === 4 || gears[i] === 5);
+        let gearConst =
+        fullWindowAvail &&
+        (gears[i] === 3 || gears[i] === 4 || gears[i] === 5 || gears[i] === 6);
         if (fullWindowAvail) {
           for (let k = i - wotHalf; k <= i + wotHalf; k++) {
             if (d[k].tps_pct < 95.0 || d[k].brake_bar >= 0.4 || (tpsIsFallback && dvDt[k] <= 0.15)) {
@@ -6001,10 +7574,20 @@ export async function checkStagedTelemetryReadiness(
             : isBadSteer && steerGpsArr
             ? steerGpsArr[i]
             : rawSteer;
-        let straightOk =
-          steerIsDerived && ayGpsArr
-            ? Math.abs(d[i].lat_g) <= 0.22 && Math.abs(ayGpsArr[i]) <= 0.18 && Math.abs(effSteer) <= 12.0
-            : Math.abs(d[i].lat_g) <= 0.22 && Math.abs(effSteer) <= 12.0;
+        let straightOk: boolean;
+        if (obdSpeedFused && latGIsMapped) {
+          let latRollObd = 0.0;
+          for (let k = Math.max(0, i - wotHalf); k <= Math.min(d.length - 1, i + wotHalf); k++) {
+            const absLat = Math.abs(d[k].lat_g);
+            if (absLat > latRollObd) latRollObd = absLat;
+          }
+          straightOk = Math.abs(d[i].lat_g) <= 0.22 && latRollObd <= 0.34;
+        } else {
+          straightOk =
+            steerIsDerived && ayGpsArr
+              ? Math.abs(d[i].lat_g) <= 0.22 && Math.abs(ayGpsArr[i]) <= 0.18 && Math.abs(effSteer) <= 12.0
+              : Math.abs(d[i].lat_g) <= 0.22 && Math.abs(effSteer) <= 12.0;
+        }
 
         if (straightOk && sampleRateHz >= 15.0 && drpmDtArr !== null) {
           let latRollMax = 0.0;
@@ -6014,7 +7597,7 @@ export async function checkStagedTelemetryReadiness(
           }
           const rGear = gearRatioMap[gears[i]] ?? 0.0;
           const dvMechDt = rGear > 1.0 ? drpmDtArr[i] / Math.max(rGear * 3.6, 1.0) : dvDt[i];
-          if (latRollMax > 0.35 || Math.abs(dvDt[i] - dvMechDt) > 0.55) {
+          if (latRollMax > 0.35 || Math.abs(dvDt[i] - dvMechDt) > 2.0) {
             straightOk = false;
           }
         } else if (straightOk && sampleRateHz >= 8.0 && drpmDtArr !== null) {
@@ -6028,14 +7611,14 @@ export async function checkStagedTelemetryReadiness(
         const wotValid =
           tpsBrkOk &&
           gearConst &&
-          d[i].sats >= 10 &&
+          d[i].sats >= minReqSats &&
           straightOk &&
           (!tpsIsFallback || dvDt[i] > 0.25);
 
         if (wotValid) {
           wotSamplesCount++;
         } else if (
-          d[i].sats < 10 &&
+          d[i].sats < minReqSats &&
           tpsBrkOk &&
           gearConst &&
           straightOk &&
@@ -6046,7 +7629,7 @@ export async function checkStagedTelemetryReadiness(
 
         if (
           gearConst &&
-          d[i].sats >= 10 &&
+          d[i].sats >= minReqSats &&
           Math.abs(d[i].lat_g) <= 0.22 &&
           Math.abs(effSteer) <= 12.0 &&
           dvDt[i] > 0.2
@@ -6062,6 +7645,15 @@ export async function checkStagedTelemetryReadiness(
       .map((g) => `G${g.gear} ${g.rpm_per_kmh.toFixed(1)}`)
       .join(' • ');
 
+    const topFlyMph = Math.round(
+      Math.max(
+        0,
+        ...allConcat
+          .filter((s) => s.velocity_kmh >= 20)
+          .map((s) => s.velocity_kmh / 1.609344)
+      )
+    );
+
     return {
       ready: true,
       missingChannels: [],
@@ -6072,10 +7664,12 @@ export async function checkStagedTelemetryReadiness(
       flyingLapsCount: sessionFlyingSet.size,
       wotSamplesCount: effectiveWotCount,
       minWotSamplesRequired,
-      wotSufficient: effectiveWotCount >= minWotSamplesRequired,
+      wotSufficient: sampleRateTooLowError === null && effectiveWotCount >= minWotSamplesRequired,
       weakGpsNoWot: effectiveWotCount === 0 && rejectedSatsOnly > 0,
-      maxWotRpm: p99Rpm > 0 ? Math.round(p99Rpm) : null,
-      detectedGearSummary: detectedGearSummary || null,
+      gpsOnlyMode,
+      sampleRateTooLowError,
+      maxWotRpm: gpsOnlyMode ? (topFlyMph > 0 ? topFlyMph : null) : p99Rpm > 0 ? Math.round(p99Rpm) : null,
+      detectedGearSummary: gpsOnlyMode ? 'GPS-Only WHP Mode' : detectedGearSummary || null,
       hasFuelChannel,
       vehicleHeaderHint,
       outsideTempF,
@@ -6086,7 +7680,7 @@ export async function checkStagedTelemetryReadiness(
   } catch {
     return {
       ready: false,
-      missingChannels: ['Ground Speed', 'Engine Speed (RPM)', 'GPS Latitude', 'GPS Longitude'],
+      missingChannels: ['Ground Speed', 'GPS Latitude', 'GPS Longitude'],
       extractedHeaders: [],
     };
   }

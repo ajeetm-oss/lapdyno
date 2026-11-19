@@ -95,7 +95,7 @@ export async function validateTelemetryFile(file: File): Promise<ValidatedTeleme
     return {
       valid: false,
       formatLabel: 'Unsupported Format',
-      error: `Unsupported file "${name}". Supported telemetry formats: .zip, .xrk, .xrz, .csv, .vbo, .tsv, .msl, or .txt (VBOX, AiM, MoTeC, Garmin, RaceBox, RaceChrono, TrackAddict, MegaSquirt).`,
+      error: `Unsupported file "${name}". Supported telemetry formats: .zip, .xrk, .xrz, .csv, .vbo, .tsv, .msl, or .txt (Porsche Track Precision, TrackAddict, Harry's LapTimer, Track Attack, RaceBox, RaceChrono, VBOX, AiM, MoTeC, MegaSquirt).`,
     };
   }
 
@@ -153,6 +153,18 @@ export async function validateTelemetryFile(file: File): Promise<ValidatedTeleme
 
     const lowSample = sampleText.toLowerCase();
     if (lower.endsWith('.vbo') || (lowSample.includes('[column names]') && lowSample.includes('[data]'))) {
+      if (lowSample.includes('porsche') || lowSample.includes('track precision') || lowSample.includes('ptpa')) {
+        return { valid: true, formatLabel: 'Porsche Track Precision (.VBO)' };
+      }
+      if (lowSample.includes('trackaddict') || lowSample.includes('racerender') || lowSample.includes('hp tuners')) {
+        return { valid: true, formatLabel: 'TrackAddict (.VBO)' };
+      }
+      if (lowSample.includes("harry's") || lowSample.includes('laptimer') || lowSample.includes('gps-laptimer')) {
+        return { valid: true, formatLabel: "Harry's LapTimer (.VBO)" };
+      }
+      if (lowSample.includes('track attack') || lowSample.includes('trackattack')) {
+        return { valid: true, formatLabel: 'Track Attack (.VBO)' };
+      }
       return { valid: true, formatLabel: 'Racelogic VBOX (.VBO)' };
     }
     if (lower.endsWith('.msl') || lowSample.includes('megasquirt') || lowSample.includes('tunerstudio')) {
@@ -164,20 +176,26 @@ export async function validateTelemetryFile(file: File): Promise<ValidatedTeleme
     if (lowSample.includes('[column name]') || lowSample.includes('[header]')) {
       return { valid: true, formatLabel: 'Racelogic VBOX (.CSV)' };
     }
+    if (lowSample.includes('porsche') || lowSample.includes('track precision') || (lowSample.includes('pedalforce') && lowSample.includes('enginespeed'))) {
+      return { valid: true, formatLabel: 'Porsche Track Precision (.CSV)' };
+    }
     if (lowSample.includes('beacon markers') || lowSample.includes('racestudio')) {
       return { valid: true, formatLabel: 'AiM RaceStudio (.CSV)' };
     }
     if (lowSample.includes('motec') || lowSample.includes('i2 pro')) {
       return { valid: true, formatLabel: 'MoTeC i2 Pro (.CSV)' };
     }
-    if (lowSample.includes('garmin') || lowSample.includes('catalyst')) {
-      return { valid: true, formatLabel: 'Garmin Catalyst (.CSV)' };
-    }
     if (lowSample.includes('racechrono')) {
       return { valid: true, formatLabel: 'RaceChrono Pro (.CSV)' };
     }
     if (lowSample.includes('trackaddict') || lowSample.includes('racerender')) {
       return { valid: true, formatLabel: 'TrackAddict (.CSV)' };
+    }
+    if (lowSample.includes("harry's") || lowSample.includes('laptimer') || lower.includes('laptimergpsrecdb')) {
+      return { valid: true, formatLabel: "Harry's LapTimer (.CSV)" };
+    }
+    if (lowSample.includes('track attack') || lowSample.includes('trackattack')) {
+      return { valid: true, formatLabel: 'Track Attack (.CSV)' };
     }
     if (lower.endsWith('.txt')) {
       return { valid: true, formatLabel: 'Text Telemetry Log (.TXT)' };
@@ -264,6 +282,12 @@ export async function uploadTelemetryFile(
     }
     if (params.vision_override_label) {
       form.append('vision_override_label', params.vision_override_label);
+    }
+    if (params.custom_make_model) {
+      form.append('custom_make_model', params.custom_make_model);
+    }
+    if (params.custom_vehicle_category) {
+      form.append('custom_vehicle_category', params.custom_vehicle_category);
     }
     if (typeof params.wind_speed_mph === 'number') {
       form.append('wind_speed_mph', String(params.wind_speed_mph));

@@ -10,19 +10,21 @@ import {
   recomputeSessionWithParams,
 } from './offlineEngine';
 import { computeTeamTorqueSummary } from './torquePhysics';
-import type {
-  AnalysisResponse,
-  ChannelOverrideSpec,
-  ChassisProfile,
-  CounterfactualSweepRow,
-  FrontierProviderConfig,
-  SolveParams,
-  StewardDiagnosticBrief,
-  VisionAeroFeature,
-  VisionPhotoViewpoint,
-  VisionPriorAssessment,
-  ZeroShotChannelMapItem,
-  ZeroShotSchemaResult,
+import {
+  getVehicleCategoryOption,
+  type AnalysisResponse,
+  type ChannelOverrideSpec,
+  type ChassisProfile,
+  type CounterfactualSweepRow,
+  type CustomVehicleCategory,
+  type FrontierProviderConfig,
+  type SolveParams,
+  type StewardDiagnosticBrief,
+  type VisionAeroFeature,
+  type VisionPhotoViewpoint,
+  type VisionPriorAssessment,
+  type ZeroShotChannelMapItem,
+  type ZeroShotSchemaResult,
 } from './types';
 
 export const MAX_VEHICLE_PHOTOS = 4;
@@ -115,9 +117,7 @@ function checkMakeModelSemantics(
     lower.includes('non-vehicle') ||
     lower.includes('not a car') ||
     lower.includes('not a vehicle') ||
-    lower.includes('dyno sheet') ||
-    lower.includes('document') ||
-    lower.includes('screenshot')
+    lower.includes('dyno sheet')
   ) {
     return {
       matches: false,
@@ -145,7 +145,7 @@ function checkMakeModelSemantics(
   return null;
 }
 
-export async function fileToResizedDataUrl(file: File, maxW = 768, maxH = 512): Promise<string> {
+export async function fileToResizedDataUrl(file: File, maxW = 640, maxH = 426): Promise<string> {
   const rawUrl = await new Promise<string>((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => resolve(String(reader.result || ''));
@@ -172,7 +172,7 @@ export async function fileToResizedDataUrl(file: File, maxW = 768, maxH = 512): 
         return;
       }
       ctx.drawImage(img, 0, 0, w, h);
-      resolve(canvas.toDataURL('image/jpeg', 0.84));
+      resolve(canvas.toDataURL('image/jpeg', 0.78));
     };
     img.onerror = () => resolve(rawUrl);
     img.src = rawUrl;
@@ -304,13 +304,6 @@ async function computeCanvasVisualSignals(dataUrl: string): Promise<CanvasVisual
   });
 }
 
-function histogramCosineSimilarity(a: number[], b: number[]): number {
-  if (a.length === 0 || a.length !== b.length) return 1.0;
-  let dot = 0;
-  for (let i = 0; i < a.length; i++) dot += a[i] * b[i];
-  return dot;
-}
-
 async function callFrontierJsonModel(
   config: FrontierProviderConfig,
   systemPrompt: string,
@@ -417,6 +410,9 @@ export function recomputeAssessmentFromFeatures(
 interface RuntimeVisionJsonPayload {
   detected_vehicle?: string;
   detected_make_model?: string;
+  make_model_identified?: boolean;
+  vehicle_category?: string;
+  base_shell_cda_m2?: number;
   confidence_pct?: number;
   estimated_frontal_area_m2?: number;
   recommended_bound_pct?: number;
@@ -436,16 +432,160 @@ interface RuntimeVisionJsonPayload {
   reasoning_summary?: string;
 }
 
+const VALID_CUSTOM_CATEGORIES = new Set<CustomVehicleCategory>([
+  'mid_engine_compact',
+  'sports_coupe',
+  'sedan_hatch',
+  'open_top_roadster',
+  'prototype_open_wheel',
+]);
+
+export function matchCatalogChassisFromDetectedText(detectedText: string): string | null {
+  const lower = (detectedText || '').trim().toLowerCase();
+  if (!lower) return null;
+  if (lower.includes('spec e46') || lower.includes('330i') || lower.includes('330ci') || lower.includes('m54')) {
+    return 'bmw_spec_e46';
+  }
+  if (
+    lower.includes('e36 m3') ||
+    lower.includes('e46 m3') ||
+    (lower.includes('bmw') && (lower.includes('e36') || lower.includes('e46')) && lower.includes('m3'))
+  ) {
+    return 'bmw_e36_e46_m3';
+  }
+  if (lower.includes('corvette') && (lower.includes('c5') || lower.includes('z06'))) {
+    return 'chevy_c5_z06';
+  }
+  if (lower.includes('cayman') || lower.includes('981') || lower.includes('987') || lower.includes('718')) {
+    return 'porsche_981_cayman';
+  }
+  if (lower.includes('s2000') || lower.includes('ap1') || lower.includes('ap2')) {
+    return 'honda_s2000_cr';
+  }
+  if (
+    (lower.includes('miata') || lower.includes('mx-5') || lower.includes('mx5')) &&
+    (lower.includes('nd') || lower.includes('global cup') || lower.includes('cup'))
+  ) {
+    return 'mazda_nd_mx5_cup';
+  }
+  if (
+    (lower.includes('miata') || lower.includes('mx-5') || lower.includes('mx5')) &&
+    (lower.includes('na') || lower.includes('nb') || lower.includes('spec miata'))
+  ) {
+    return 'mazda_nb_miata';
+  }
+  if (lower.includes('gr86') || lower.includes('brz') || lower.includes('gt86') || lower.includes('fr-s')) {
+    return 'toyota_gr86';
+  }
+  return null;
+}
+
+export function inferVehicleCategoryFromText(
+  detectedText: string,
+  rawCategory?: string,
+  detectedFeatures?: Set<string>
+): CustomVehicleCategory {
+  const normCat = (rawCategory || '').trim().toLowerCase() as CustomVehicleCategory;
+  if (VALID_CUSTOM_CATEGORIES.has(normCat)) {
+    return normCat;
+  }
+  const lower = (detectedText || '').trim().toLowerCase();
+  if (
+    lower.includes('radical') ||
+    lower.includes('rush sr') ||
+    lower.includes('formula') ||
+    lower.includes('open-wheel') ||
+    lower.includes('open wheel') ||
+    lower.includes('prototype') ||
+    lower.includes('spec racer') ||
+    lower.includes('ariel') ||
+    lower.includes('atom')
+  ) {
+    return 'prototype_open_wheel';
+  }
+  if (
+    lower.includes('caterham') ||
+    lower.includes('exocet') ||
+    lower.includes('roadster') ||
+    lower.includes('convertible') ||
+    lower.includes('cabriolet') ||
+    detectedFeatures?.has('open_top')
+  ) {
+    return 'open_top_roadster';
+  }
+  if (
+    lower.includes('lotus') ||
+    lower.includes('elise') ||
+    lower.includes('exige') ||
+    lower.includes('evora') ||
+    lower.includes('emira') ||
+    lower.includes('4c') ||
+    lower.includes('mr2') ||
+    lower.includes('cayman') ||
+    lower.includes('boxster') ||
+    lower.includes('nsx') ||
+    lower.includes('fiero')
+  ) {
+    return 'mid_engine_compact';
+  }
+  if (
+    lower.includes('civic') ||
+    lower.includes('golf') ||
+    lower.includes('gti') ||
+    lower.includes('wrx') ||
+    lower.includes('sti') ||
+    lower.includes('impreza') ||
+    lower.includes('evo') ||
+    lower.includes('lancer') ||
+    lower.includes('elantra') ||
+    lower.includes('veloster') ||
+    lower.includes('focus') ||
+    lower.includes('fiesta') ||
+    lower.includes('mini') ||
+    lower.includes('corolla') ||
+    lower.includes('integra') ||
+    lower.includes('sedan') ||
+    lower.includes('hatch')
+  ) {
+    return 'sedan_hatch';
+  }
+  return 'sports_coupe';
+}
+
+function isIdentifiedMakeModelString(raw: string): boolean {
+  const clean = raw.trim().toLowerCase();
+  if (!clean || clean.length < 2) return false;
+  const unknownPhrases = [
+    'unknown',
+    'unidentified',
+    'unlisted vehicle',
+    'other',
+    'cannot determine',
+    'unclear',
+    'n/a',
+    'none',
+    'non-vehicle',
+    'not a vehicle',
+  ];
+  return !unknownPhrases.some((u) => clean === u || clean.startsWith(`${u} `));
+}
+
 function normalizeViewpoint(
   raw: string | undefined
 ): VisionPhotoViewpoint['viewpoint'] {
   const v = (raw || '').trim().toLowerCase().replace(/[\s-]+/g, '_');
-  if (v === 'front') return 'front';
-  if (v === 'front_3_4' || v === 'front_quarter' || v === 'front_three_quarter') return 'front_3_4';
-  if (v === 'side' || v === 'profile') return 'side';
-  if (v === 'rear_3_4' || v === 'rear_quarter' || v === 'rear_three_quarter') return 'rear_3_4';
-  if (v === 'rear' || v === 'back') return 'rear';
-  if (v === 'non_vehicle' || v === 'not_vehicle' || v === 'document') return 'non_vehicle';
+  if (v.includes('non_vehicle') || v.includes('not_vehicle') || v === 'document') {
+    return 'non_vehicle';
+  }
+  if (v.includes('front') && (v.includes('3_4') || v.includes('quarter') || v.includes('angle'))) {
+    return 'front_3_4';
+  }
+  if (v.includes('front')) return 'front';
+  if (v.includes('rear') && (v.includes('3_4') || v.includes('quarter') || v.includes('angle'))) {
+    return 'rear_3_4';
+  }
+  if (v.includes('rear') || v.includes('back')) return 'rear';
+  if (v.includes('side') || v.includes('profile')) return 'side';
   return 'overhead_or_detail';
 }
 
@@ -453,7 +593,8 @@ export async function analyzeVehiclePhotosForPriors(
   photos: UploadedCarPhotoInput[],
   chassis: ChassisProfile,
   currentModFactor: number,
-  config: FrontierProviderConfig
+  config: FrontierProviderConfig,
+  opts?: { openIdentificationMode?: boolean }
 ): Promise<VisionPriorAssessment> {
   if (photos.length === 0) {
     throw new Error('Upload or select at least one vehicle inspection photo first.');
@@ -462,10 +603,11 @@ export async function analyzeVehiclePhotosForPriors(
     throw new Error(`Maximum of ${MAX_VEHICLE_PHOTOS} vehicle photos allowed per analysis.`);
   }
 
+  const isOpenMode = Boolean(opts?.openIdentificationMode || chassis.id === 'other');
   const cappedPhotos = photos.slice(0, MAX_VEHICLE_PHOTOS);
   const thumbs = cappedPhotos.map((p) => p.dataUrl);
   const baseArea = Number(
-    Math.max(1.82, Math.min(2.32, chassis.id === 'bmw_e36_e46_m3' ? 2.08 : chassis.cda_ref_m2 / 0.36)).toFixed(2)
+    Math.max(1.65, Math.min(2.32, chassis.id === 'bmw_e36_e46_m3' ? 2.08 : chassis.cda_ref_m2 / 0.36)).toFixed(2)
   );
 
   // Check if all staged photos are built-in 1-click preset photos (fast deterministic path when same chassis)
@@ -474,7 +616,41 @@ export async function analyzeVehiclePhotosForPriors(
   );
 
   if (!allHavePresetTags) {
-    const sys = `You are a Motorsport Chief Technical Inspector and Aerodynamicist.
+    const sys = isOpenMode
+      ? `You are a Motorsport Chief Technical Inspector and Aerodynamicist.
+You are inspecting ${cappedPhotos.length} uploaded vehicle photo(s) in OPEN VEHICLE IDENTIFICATION & AERO INSPECTION MODE (no preselected car model is locked yet).
+
+STRICT INSPECTION RULES:
+1. VEHICLE IDENTIFICATION & CATEGORY:
+   - Identify the exact vehicle make, model, and generation shown in the photo(s) (e.g. "Lotus Elise/Exige (Series 2)", "Porsche 911 GT3 (991)", "Honda Civic Type R (FK8)", "Ford Mustang GT (S550)").
+   - Set make_model_identified = true if you can recognize the make/model with >= 65% confidence; if the photo is too blurry, heavily obscured, extreme close-up, or unrecognizable, set make_model_identified = false and detected_make_model = "".
+   - Classify vehicle_category into EXACTLY ONE of: "mid_engine_compact", "sports_coupe", "sedan_hatch", "open_top_roadster", or "prototype_open_wheel".
+   - Estimate base_shell_cda_m2 (clean stock-body shell Cd*A in m^2 BEFORE aftermarket wings/splitters, e.g. ~0.64 for Lotus Elise/Exige, ~0.73 for sports coupes, ~0.76 for sedans/hatches, ~0.82 for open-wheel/prototypes) and estimated_frontal_area_m2 (e.g. 1.75 for Elise/Exige, 2.05 for coupe).
+2. CAMERA VIEWPOINT & OCCLUSION RULE (CRITICAL):
+   - Determine the exact camera angle of EACH photo: "front", "front_3_4", "side", "rear_3_4", "rear", "overhead_or_detail", or "non_vehicle".
+   - NEVER assume or infer aero parts in occluded/hidden zones!
+   - If NO photo shows the front bumper ("front" or "front_3_4"), you MUST NOT include "front_splitter" or "dive_planes" in detected_feature_ids — put them in occluded_feature_ids instead!
+   - Only include "open_race_windows" if a side/quarter window is clearly rolled down / open or fitted with an open window net.
+3. MULTI-PHOTO SAME-VEHICLE CONSISTENCY:
+   - If 2 to 4 photos are provided, verify that ALL photos depict the EXACT SAME physical individual vehicle. If any photo shows a different car or non-vehicle image, set same_vehicle_verified = false and explain in same_vehicle_summary.
+
+Return STRICT JSON with keys:
+- make_model_identified (boolean)
+- detected_vehicle (string, e.g. "#88 Lotus Exige S2 (Front & Side Views)")
+- detected_make_model (string, concise make & model/generation detected, e.g. "Lotus Elise/Exige (Series 2)", or "" if unrecognizable)
+- vehicle_category ("mid_engine_compact" | "sports_coupe" | "sedan_hatch" | "open_top_roadster" | "prototype_open_wheel")
+- base_shell_cda_m2 (number between 0.50 and 1.00)
+- confidence_pct (number 40..99)
+- estimated_frontal_area_m2 (number between 1.45 and 2.40)
+- recommended_bound_pct (number between 0.12 and 0.18)
+- same_vehicle_verified (boolean)
+- same_vehicle_confidence_pct (number 50..99)
+- same_vehicle_summary (string, 1 concise sentence)
+- photo_viewpoints (array of { photo_index: 1..N, viewpoint: "front"|"front_3_4"|"side"|"rear_3_4"|"rear"|"overhead_or_detail"|"non_vehicle", detected_make_model: string, color_livery_summary: string })
+- detected_feature_ids (array subset of ["front_splitter","dive_planes","gt_wing","rear_diffuser","open_top","open_race_windows","r_compound_wide"] that are DIRECTLY VISIBLE)
+- occluded_feature_ids (array subset of ["front_splitter","dive_planes","gt_wing","rear_diffuser","open_top","open_race_windows","r_compound_wide"] whose mounting region is hidden)
+- reasoning_summary (concise 2-sentence technical explanation noting identified vehicle, visible aero/tires, and any occluded camera zones)`
+      : `You are a Motorsport Chief Technical Inspector and Aerodynamicist.
 You are inspecting ${cappedPhotos.length} uploaded vehicle photo(s) against the user's selected expected vehicle:
 - Expected Chassis Name: "${chassis.name}"
 - Expected Make/Model: "${chassis.make_model}" (static Cd*A = ${chassis.cda_ref_m2} m^2)
@@ -493,8 +669,10 @@ STRICT INSPECTION RULES:
    - If the photo shows a different make/model (e.g., Porsche, Corvette, Miata, Mustang, S2000, SUV, or non-car when "${chassis.make_model}" is expected), set chassis_match_verified = false and explain clearly in chassis_match_summary.
 
 Return STRICT JSON with keys:
+- make_model_identified (boolean)
 - detected_vehicle (string, e.g. "#10 BMW E46 M3 Coupe (Rear 3/4 View)")
 - detected_make_model (string, concise make & model/generation detected, e.g. "BMW E46 M3 Coupe")
+- vehicle_category ("mid_engine_compact" | "sports_coupe" | "sedan_hatch" | "open_top_roadster" | "prototype_open_wheel")
 - confidence_pct (number 60..99)
 - estimated_frontal_area_m2 (number around ${baseArea})
 - recommended_bound_pct (number between 0.06 and 0.12; use 0.10 if front or rear is occluded, 0.07 if both front and rear are visible)
@@ -508,9 +686,13 @@ Return STRICT JSON with keys:
 - occluded_feature_ids (array subset of ["front_splitter","dive_planes","gt_wing","rear_diffuser","open_top","open_race_windows","r_compound_wide"] whose mounting region is hidden from the camera)
 - reasoning_summary (concise 2-sentence technical explanation noting visible aero/tires and any occluded camera zones)`;
 
-    const usr = `Inspect these ${cappedPhotos.length} vehicle photo(s) (${cappedPhotos
-      .map((p, idx) => `#${idx + 1}: ${p.name}`)
-      .join(', ')}) for aerodynamic drag modifiers, same-vehicle consistency, and match against expected vehicle "${chassis.make_model}".`;
+    const usr = isOpenMode
+      ? `Identify the vehicle make, model, body category, aerodynamic drag modifiers, and multi-photo consistency across these ${cappedPhotos.length} vehicle photo(s) (${cappedPhotos
+          .map((p, idx) => `#${idx + 1}: ${p.name}`)
+          .join(', ')}).`
+      : `Inspect these ${cappedPhotos.length} vehicle photo(s) (${cappedPhotos
+          .map((p, idx) => `#${idx + 1}: ${p.name}`)
+          .join(', ')}) for aerodynamic drag modifiers, same-vehicle consistency, and match against expected vehicle "${chassis.make_model}".`;
 
     const visionResult = await generateRuntimeVisionJson<RuntimeVisionJsonPayload>(
       usr,
@@ -552,8 +734,8 @@ Return STRICT JSON with keys:
         const hasFrontAngle = viewpoints.some(
           (v) => v.viewpoint === 'front' || v.viewpoint === 'front_3_4'
         );
-        const hasRearAngle = viewpoints.some(
-          (v) => v.viewpoint === 'rear' || v.viewpoint === 'rear_3_4'
+        const hasRearOrSideAngle = viewpoints.some(
+          (v) => v.viewpoint === 'rear' || v.viewpoint === 'rear_3_4' || v.viewpoint === 'side'
         );
         if (!hasFrontAngle) {
           detSet.delete('front_splitter');
@@ -561,15 +743,34 @@ Return STRICT JSON with keys:
           occludedSet.add('front_splitter');
           occludedSet.add('dive_planes');
         }
-        if (!hasRearAngle) {
+        if (!hasRearOrSideAngle) {
           detSet.delete('rear_diffuser');
           occludedSet.add('rear_diffuser');
         }
       }
 
-      const detectedMakeModel = String(
-        llmJson.detected_make_model || llmJson.detected_vehicle || chassis.make_model
+      const rawMakeModel = String(llmJson.detected_make_model || '').trim();
+      const confPct = Number(llmJson.confidence_pct) || (isOpenMode ? 88 : 94);
+      const makeModelIdentified =
+        llmJson.make_model_identified !== false &&
+        confPct >= 55 &&
+        isIdentifiedMakeModelString(rawMakeModel);
+
+      const detectedMakeModel = isOpenMode
+        ? makeModelIdentified
+          ? rawMakeModel
+          : ''
+        : rawMakeModel || String(llmJson.detected_vehicle || chassis.make_model);
+
+      const inferredCategory = inferVehicleCategoryFromText(
+        detectedMakeModel || String(llmJson.detected_vehicle || ''),
+        llmJson.vehicle_category,
+        detSet
       );
+      const matchedCatalogId = detectedMakeModel
+        ? matchCatalogChassisFromDetectedText(detectedMakeModel)
+        : null;
+
       let sameVehicleOk = llmJson.same_vehicle_verified !== false;
       let sameVehicleSummary = String(
         llmJson.same_vehicle_summary ||
@@ -584,16 +785,26 @@ Return STRICT JSON with keys:
           'One or more uploaded images do not show an exterior motor vehicle.';
       }
 
-      let chassisMatchOk = llmJson.chassis_match_verified !== false;
-      let chassisMatchSummary = String(
-        llmJson.chassis_match_summary ||
-          `Detected ${detectedMakeModel} matches expected ${chassis.make_model}.`
-      );
+      let chassisMatchOk = true;
+      let chassisMatchSummary = '';
 
-      const semanticCheck = checkMakeModelSemantics(detectedMakeModel, chassis);
-      if (semanticCheck && !semanticCheck.matches) {
-        chassisMatchOk = false;
-        if (semanticCheck.reason) chassisMatchSummary = semanticCheck.reason;
+      if (isOpenMode) {
+        chassisMatchOk = true;
+        chassisMatchSummary = makeModelIdentified
+          ? `Identified ${detectedMakeModel} from uploaded photo(s).`
+          : 'Could not determine exact make & model from photo(s) — please enter your vehicle below.';
+      } else {
+        chassisMatchOk = llmJson.chassis_match_verified !== false;
+        chassisMatchSummary = String(
+          llmJson.chassis_match_summary ||
+            `Detected ${detectedMakeModel} matches expected ${chassis.make_model}.`
+        );
+
+        const semanticCheck = checkMakeModelSemantics(detectedMakeModel, chassis);
+        if (semanticCheck && !semanticCheck.matches) {
+          chassisMatchOk = false;
+          if (semanticCheck.reason) chassisMatchSummary = semanticCheck.reason;
+        }
       }
 
       const features: VisionAeroFeature[] = BASE_AERO_FEATURES.map((f) => ({
@@ -601,25 +812,44 @@ Return STRICT JSON with keys:
         detected: detSet.has(f.id),
       }));
 
+      const catOpt = getVehicleCategoryOption(inferredCategory);
+      const shellCdaOpen =
+        Number.isFinite(Number(llmJson.base_shell_cda_m2)) &&
+        Number(llmJson.base_shell_cda_m2) >= 0.48 &&
+        Number(llmJson.base_shell_cda_m2) <= 1.02
+          ? Number(Number(llmJson.base_shell_cda_m2).toFixed(3))
+          : catOpt
+            ? catOpt.cdaRefM2
+            : 0.735;
+
+      const effectiveStaticCda = isOpenMode ? shellCdaOpen : chassis.cda_ref_m2;
+      const effectiveArea =
+        Number(llmJson.estimated_frontal_area_m2) ||
+        (isOpenMode && catOpt ? catOpt.frontalAreaM2 : baseArea);
+
       const hasOccludedFront = occludedSet.has('front_splitter');
-      const recBound = Math.max(
-        0.06,
-        Math.min(
-          0.14,
-          Number(llmJson.recommended_bound_pct) || (hasOccludedFront ? 0.1 : 0.08)
-        )
-      );
+      const recBound = isOpenMode
+        ? Math.max(0.12, Math.min(0.2, Number(llmJson.recommended_bound_pct) || 0.16))
+        : Math.max(
+            0.06,
+            Math.min(
+              0.14,
+              Number(llmJson.recommended_bound_pct) || (hasOccludedFront ? 0.1 : 0.08)
+            )
+          );
 
       const initial: VisionPriorAssessment = {
         engine_badge: visionResult.engineBadge,
-        detected_vehicle: String(llmJson.detected_vehicle || detectedMakeModel),
-        confidence_pct: Number(llmJson.confidence_pct) || 94,
-        static_cda_m2: chassis.cda_ref_m2,
-        estimated_cd: Number((chassis.cda_ref_m2 / baseArea).toFixed(3)),
-        estimated_frontal_area_m2: Number(llmJson.estimated_frontal_area_m2) || baseArea,
-        overwritten_cda_m2: chassis.cda_ref_m2,
+        detected_vehicle: String(
+          llmJson.detected_vehicle || detectedMakeModel || (isOpenMode ? 'Unlisted Track Vehicle' : chassis.name)
+        ),
+        confidence_pct: confPct,
+        static_cda_m2: effectiveStaticCda,
+        estimated_cd: Number((effectiveStaticCda / Math.max(effectiveArea, 1.2)).toFixed(3)),
+        estimated_frontal_area_m2: effectiveArea,
+        overwritten_cda_m2: effectiveStaticCda,
         recommended_bound_pct: recBound,
-        static_mod_factor: chassis.default_mod_factor,
+        static_mod_factor: isOpenMode && catOpt ? catOpt.defaultModFactor : chassis.default_mod_factor,
         recommended_mod_factor: currentModFactor,
         aero_features: features,
         reasoning_summary: String(llmJson.reasoning_summary || ''),
@@ -631,8 +861,12 @@ Return STRICT JSON with keys:
         same_vehicle_summary: sameVehicleSummary,
         chassis_match_verified: chassisMatchOk,
         chassis_match_summary: chassisMatchSummary,
-        expected_make_model: chassis.make_model,
+        expected_make_model: isOpenMode ? (detectedMakeModel || 'Auto-Detect') : chassis.make_model,
         detected_make_model: detectedMakeModel,
+        open_identification_mode: isOpenMode,
+        matched_catalog_chassis_id: matchedCatalogId,
+        inferred_vehicle_category: inferredCategory,
+        make_model_identified: isOpenMode ? makeModelIdentified : isIdentifiedMakeModelString(detectedMakeModel),
         photo_viewpoints: viewpoints,
         occluded_feature_ids: Array.from(occludedSet),
       };
@@ -716,28 +950,57 @@ Return STRICT JSON with keys:
     sameVehicleSummary = `Staged photos appear to mix different vehicle platforms (${uniqueInferredModels.join(
       ' vs '
     )}). Upload up to 4 angles of the exact same car.`;
-  } else if (cappedPhotos.length > 1) {
-    const availSigs = signals.filter((s) => s.available && s.bodyColorHist.length > 0);
-    for (let i = 1; i < availSigs.length; i++) {
-      const sim = histogramCosineSimilarity(availSigs[0].bodyColorHist, availSigs[i].bodyColorHist);
-      if (sim < 0.38) {
-        sameVehicleVerified = false;
-        sameVehicleSummary = `Photo #${i + 1} (${cappedPhotos[i].name}) has a strongly mismatched paint/livery color profile compared to Photo #1 (similarity ${(
-          sim * 100
-        ).toFixed(0)}%). Ensure all photos show the same vehicle.`;
-        break;
-      }
-    }
   }
 
-  // Expected chassis make/model match check
+  // Expected chassis make/model match check (or open identification fallback when offline)
   let chassisMatchVerified = true;
-  let detectedMakeLabel = chassis.make_model;
-  let chassisMatchSummary = `Matches selected ${chassis.make_model} chassis profile.`;
+  let detectedMakeLabel = isOpenMode ? '' : chassis.make_model;
+  let chassisMatchSummary = isOpenMode
+    ? 'Offline mode — enter your vehicle make, model & category below.'
+    : `Matches selected ${chassis.make_model} chassis profile.`;
+  let offlineMakeIdentified = !isOpenMode;
+  let offlineMatchedCatalogId: string | null = null;
 
-  if (uniqueInferredModels.length === 1 && uniqueInferredModels[0] !== chassis.id) {
+  const CATALOG_DISPLAY_NAMES: Record<string, string> = {
+    bmw_e36_e46_m3: 'BMW E36/E46 M3',
+    bmw_spec_e46: 'BMW Spec E46 (330i/Ci)',
+    chevy_c5_z06: 'Chevrolet Corvette C5 Z06',
+    porsche_981_cayman: 'Porsche 981 Cayman S',
+    honda_s2000_cr: 'Honda S2000 CR',
+    mazda_nd_mx5_cup: 'Mazda MX-5 Global Cup (ND)',
+    mazda_nb_miata: 'Mazda Miata NB2',
+    toyota_gr86: 'Toyota GR86 / Subaru BRZ',
+  };
+
+  if (isOpenMode) {
+    if (uniqueInferredModels.length === 1) {
+      const cid = uniqueInferredModels[0];
+      detectedMakeLabel = CATALOG_DISPLAY_NAMES[cid] || cid.replace(/_/g, ' ').toUpperCase();
+      offlineMakeIdentified = true;
+      offlineMatchedCatalogId = cid in CATALOG_DISPLAY_NAMES ? cid : null;
+      chassisMatchSummary = `Identified ${detectedMakeLabel} from photo metadata.`;
+    } else {
+      for (const p of cappedPhotos) {
+        const cleaned = p.name.replace(/\.[a-z0-9]+$/i, '').replace(/[_-]+/g, ' ');
+        const matchedCat = matchCatalogChassisFromDetectedText(cleaned);
+        if (matchedCat) {
+          detectedMakeLabel = CATALOG_DISPLAY_NAMES[matchedCat] || cleaned;
+          offlineMakeIdentified = true;
+          offlineMatchedCatalogId = matchedCat;
+          break;
+        }
+        if (/lotus|elise|exige|evora|porsche|911|mustang|camaro|supra|civic|wrx|sti|golf|evo/i.test(cleaned)) {
+          detectedMakeLabel = cleaned.trim().slice(0, 80);
+          offlineMakeIdentified = true;
+          break;
+        }
+      }
+    }
+  } else if (uniqueInferredModels.length === 1 && uniqueInferredModels[0] !== chassis.id) {
     chassisMatchVerified = false;
-    detectedMakeLabel = uniqueInferredModels[0].replace(/_/g, ' ').toUpperCase();
+    const cid = uniqueInferredModels[0];
+    detectedMakeLabel = CATALOG_DISPLAY_NAMES[cid] || cid.replace(/_/g, ' ').toUpperCase();
+    offlineMatchedCatalogId = cid in CATALOG_DISPLAY_NAMES ? cid : null;
     chassisMatchSummary = `Uploaded photo (${detectedMakeLabel}) does not match the expected ${chassis.make_model} (${chassis.name}). Select the matching chassis or upload photos of ${chassis.make_model}.`;
   } else {
     for (const p of cappedPhotos) {
@@ -758,18 +1021,23 @@ Return STRICT JSON with keys:
     detected: presetTagUnion.has(f.id),
   }));
 
+  const offlineCategory = inferVehicleCategoryFromText(detectedMakeLabel, undefined, presetTagUnion);
+  const offlineCatOpt = getVehicleCategoryOption(offlineCategory);
+  const offlineStaticCda = isOpenMode && offlineCatOpt ? offlineCatOpt.cdaRefM2 : chassis.cda_ref_m2;
+  const offlineArea = isOpenMode && offlineCatOpt ? offlineCatOpt.frontalAreaM2 : baseArea;
+
   const initial: VisionPriorAssessment = {
     engine_badge: 'BUILT-IN CAR PHOTO AERO CHECK',
-    detected_vehicle: `${chassis.name} (${cappedPhotos.length} Photo${
-      cappedPhotos.length > 1 ? 's' : ''
-    })`,
-    confidence_pct: hasPresetTags ? 95 : 88,
-    static_cda_m2: chassis.cda_ref_m2,
-    estimated_cd: Number((chassis.cda_ref_m2 / baseArea).toFixed(3)),
-    estimated_frontal_area_m2: baseArea,
-    overwritten_cda_m2: chassis.cda_ref_m2,
-    recommended_bound_pct: hasPresetTags ? 0.08 : 0.10,
-    static_mod_factor: chassis.default_mod_factor,
+    detected_vehicle: isOpenMode
+      ? detectedMakeLabel || `Unlisted Vehicle (${cappedPhotos.length} Photo${cappedPhotos.length > 1 ? 's' : ''})`
+      : `${chassis.name} (${cappedPhotos.length} Photo${cappedPhotos.length > 1 ? 's' : ''})`,
+    confidence_pct: hasPresetTags ? 95 : offlineMakeIdentified ? 86 : 45,
+    static_cda_m2: offlineStaticCda,
+    estimated_cd: Number((offlineStaticCda / Math.max(offlineArea, 1.2)).toFixed(3)),
+    estimated_frontal_area_m2: offlineArea,
+    overwritten_cda_m2: offlineStaticCda,
+    recommended_bound_pct: isOpenMode ? 0.18 : hasPresetTags ? 0.08 : 0.10,
+    static_mod_factor: isOpenMode && offlineCatOpt ? offlineCatOpt.defaultModFactor : chassis.default_mod_factor,
     recommended_mod_factor: currentModFactor,
     aero_features: features,
     reasoning_summary: '',
@@ -781,8 +1049,12 @@ Return STRICT JSON with keys:
     same_vehicle_summary: sameVehicleSummary,
     chassis_match_verified: chassisMatchVerified,
     chassis_match_summary: chassisMatchSummary,
-    expected_make_model: chassis.make_model,
+    expected_make_model: isOpenMode ? (detectedMakeLabel || 'Auto-Detect') : chassis.make_model,
     detected_make_model: detectedMakeLabel,
+    open_identification_mode: isOpenMode,
+    matched_catalog_chassis_id: offlineMatchedCatalogId,
+    inferred_vehicle_category: offlineCategory,
+    make_model_identified: offlineMakeIdentified,
     occluded_feature_ids: Array.from(occludedOffline),
   };
 

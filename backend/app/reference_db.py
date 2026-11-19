@@ -1,5 +1,53 @@
-from typing import Dict, List
+from typing import Dict, List, Optional
 from .models import ChassisProfile, NasaClassRule
+
+VEHICLE_CATEGORY_SPECS: Dict[str, Dict[str, object]] = {
+    "mid_engine_compact": {
+        "label": "Lightweight Mid-Engine / Compact Sports",
+        "cda_ref_m2": 0.650,
+        "frontal_area_m2": 1.78,
+        "drivetrain_loss_pct": 13.0,
+        "fuel_tank_lbs": 70.0,
+        "default_class": "ST4",
+        "default_mod_factor": 0.0,
+    },
+    "sports_coupe": {
+        "label": "Sports Coupe / GT",
+        "cda_ref_m2": 0.735,
+        "frontal_area_m2": 2.06,
+        "drivetrain_loss_pct": 14.0,
+        "fuel_tank_lbs": 100.0,
+        "default_class": "ST3",
+        "default_mod_factor": 0.0,
+    },
+    "sedan_hatch": {
+        "label": "Sport Sedan / Hot Hatch",
+        "cda_ref_m2": 0.765,
+        "frontal_area_m2": 2.18,
+        "drivetrain_loss_pct": 14.5,
+        "fuel_tank_lbs": 90.0,
+        "default_class": "ST4",
+        "default_mod_factor": 0.2,
+    },
+    "open_top_roadster": {
+        "label": "Open-Top Roadster / Convertible",
+        "cda_ref_m2": 0.740,
+        "frontal_area_m2": 1.82,
+        "drivetrain_loss_pct": 13.5,
+        "fuel_tank_lbs": 75.0,
+        "default_class": "ST5",
+        "default_mod_factor": 0.3,
+    },
+    "prototype_open_wheel": {
+        "label": "Track Prototype / Radical / Open-Wheel",
+        "cda_ref_m2": 0.820,
+        "frontal_area_m2": 1.55,
+        "drivetrain_loss_pct": 11.5,
+        "fuel_tank_lbs": 65.0,
+        "default_class": "ST1",
+        "default_mod_factor": -0.6,
+    },
+}
 
 NASA_2026_CLASSES: Dict[str, NasaClassRule] = {
     "ST1": NasaClassRule(
@@ -221,7 +269,57 @@ CHASSIS_DB: Dict[str, ChassisProfile] = {
             "5": 0.81,
         },
     ),
+    "other": ChassisProfile(
+        id="other",
+        car_number="OTH",
+        name="Other (Auto-Detect from Photos)",
+        make_model="Unlisted Vehicle",
+        default_class="ST4",
+        default_weight_lbs=2850.0,
+        default_mod_factor=0.0,
+        cda_ref_m2=0.735,
+        ref_mass_kg=1292.7,
+        drivetrain_loss_pct=14.0,
+        fuel_tank_lbs=90.0,
+        declared_gear_ratios={},
+        default_cda_bound_pct=0.18,
+    ),
 }
+
+
+def resolve_chassis_profile(
+    chassis_id: str,
+    custom_make_model: Optional[str] = None,
+    custom_vehicle_category: Optional[str] = None,
+) -> ChassisProfile:
+    base = CHASSIS_DB.get(chassis_id, CHASSIS_DB["bmw_e36_e46_m3"])
+    if base.id != "other":
+        return base
+
+    cat_spec = VEHICLE_CATEGORY_SPECS.get(custom_vehicle_category or "")
+    cleaned_model = (custom_make_model or "").strip()[:120]
+
+    cda_ref = float(cat_spec["cda_ref_m2"]) if cat_spec else base.cda_ref_m2
+    dt_loss = float(cat_spec["drivetrain_loss_pct"]) if cat_spec else base.drivetrain_loss_pct
+    fuel_lbs = float(cat_spec["fuel_tank_lbs"]) if cat_spec else base.fuel_tank_lbs
+    def_cls = str(cat_spec["default_class"]) if cat_spec else base.default_class
+    def_mod = float(cat_spec["default_mod_factor"]) if cat_spec else base.default_mod_factor
+
+    return ChassisProfile(
+        id="other",
+        car_number="OTH",
+        name=cleaned_model if cleaned_model else "Other (Unlisted Vehicle)",
+        make_model=cleaned_model if cleaned_model else "Unlisted Vehicle",
+        default_class=def_cls,
+        default_weight_lbs=base.default_weight_lbs,
+        default_mod_factor=def_mod,
+        cda_ref_m2=cda_ref,
+        ref_mass_kg=base.ref_mass_kg,
+        drivetrain_loss_pct=dt_loss,
+        fuel_tank_lbs=fuel_lbs,
+        declared_gear_ratios={},
+        default_cda_bound_pct=0.18,
+    )
 
 
 def get_chassis_list() -> List[ChassisProfile]:

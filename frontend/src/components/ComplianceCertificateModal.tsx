@@ -201,6 +201,7 @@ export const ComplianceCertificateModal: React.FC<ComplianceCertificateModalProp
     [data, acceptedWhpLimit, corrScale]
   );
 
+  const isGpsOnly = Boolean(data.gps_only_mode);
   const dispPeakWhp = compliance.peak_whp * corrScale;
   const dispAvgWhp = compliance.nasa_6pt_whp * corrScale;
   const lapWindowLabel = data.lap_window_label || `${data.flying_laps_count} Flying Laps`;
@@ -217,22 +218,22 @@ export const ComplianceCertificateModal: React.FC<ComplianceCertificateModalProp
     const W = 760;
     const H = 268;
     const padL = 54;
-    const padR = 56;
+    const padR = isGpsOnly ? 24 : 56;
     const padT = 20;
     const padB = 36;
     const plotW = W - padL - padR;
     const plotH = H - padT - padB;
 
     const minRpm = pts[0].rpm;
-    const maxRpm = Math.max(minRpm + 250, pts[pts.length - 1].rpm);
-    const has5252Crossover = minRpm <= 5252 && maxRpm >= 5252;
+    const maxRpm = Math.max(minRpm + (isGpsOnly ? 10 : 250), pts[pts.length - 1].rpm);
+    const has5252Crossover = !isGpsOnly && minRpm <= 5252 && maxRpm >= 5252;
 
     let minVal = Infinity;
     let maxVal = -Infinity;
     for (const p of pts) {
-      minVal = Math.min(minVal, p.whp_ci_low, p.whp, p.wtq_lbft);
-      maxVal = Math.max(maxVal, p.whp_ci_high, p.whp, p.wtq_lbft);
-      if (teamTorqueMode) {
+      minVal = Math.min(minVal, p.whp_ci_low, p.whp, isGpsOnly ? p.whp : p.wtq_lbft);
+      maxVal = Math.max(maxVal, p.whp_ci_high, p.whp, isGpsOnly ? p.whp : p.wtq_lbft);
+      if (teamTorqueMode && !isGpsOnly) {
         minVal = Math.min(minVal, p.cap_wtq_lbft);
         maxVal = Math.max(maxVal, p.cap_wtq_lbft, acceptedWhpLimit * 1.04);
       }
@@ -241,10 +242,11 @@ export const ComplianceCertificateModal: React.FC<ComplianceCertificateModalProp
       for (const bp of pinnedBaseline.dyno_smooth_50rpm) {
         if (bp.rpm >= minRpm && bp.rpm <= maxRpm) {
           const bWhp = bp.whp * baseCorrScale;
-          const bWtq =
-            bp.wtq_lbft !== undefined
-              ? bp.wtq_lbft * baseCorrScale
-              : hpToTorqueLbFt(bWhp, bp.rpm);
+          const bWtq = isGpsOnly
+            ? bWhp
+            : bp.wtq_lbft !== undefined
+            ? bp.wtq_lbft * baseCorrScale
+            : hpToTorqueLbFt(bWhp, bp.rpm);
           minVal = Math.min(minVal, bWhp, bWtq);
           maxVal = Math.max(maxVal, bWhp, bWtq);
         }
@@ -300,8 +302,9 @@ export const ComplianceCertificateModal: React.FC<ComplianceCertificateModalProp
     }
 
     const rpmTicks: number[] = [];
-    const firstTick = Math.ceil(minRpm / 500) * 500;
-    for (let r = firstTick; r <= maxRpm; r += 500) {
+    const tickStep = isGpsOnly ? 10 : 500;
+    const firstTick = Math.ceil(minRpm / tickStep) * tickStep;
+    for (let r = firstTick; r <= maxRpm; r += tickStep) {
       rpmTicks.push(r);
     }
 
@@ -312,7 +315,7 @@ export const ComplianceCertificateModal: React.FC<ComplianceCertificateModalProp
     const tqTicks = hpTicks;
 
     const fallbackPt =
-      pts.find((p) => Math.abs(p.rpm - compliance.peak_rpm) <= 25) ||
+      pts.find((p) => Math.abs(p.rpm - compliance.peak_rpm) <= (isGpsOnly ? 1 : 25)) ||
       pts.reduce((best, cur) => (cur.whp > best.whp ? cur : best), pts[0]);
     const peakPt = {
       ...fallbackPt,
@@ -351,6 +354,7 @@ export const ComplianceCertificateModal: React.FC<ComplianceCertificateModalProp
     };
   }, [
     enrichedSmooth,
+    isGpsOnly,
     teamTorqueMode,
     acceptedWhpLimit,
     pinnedBaseline,
@@ -617,7 +621,7 @@ ${certEl.innerHTML}
                   <div className="text-xl sm:text-2xl font-black text-amber-700">
                     {dispPeakWhp.toFixed(1)} WHP{' '}
                     <span className="text-xs font-semibold text-slate-600 whitespace-nowrap">
-                      @ {compliance.peak_rpm.toLocaleString()} RPM
+                      @ {compliance.peak_rpm.toLocaleString()} {isGpsOnly ? 'mph' : 'RPM'}
                     </span>
                   </div>
                   <div className="text-[11px] text-slate-600">
@@ -630,18 +634,34 @@ ${certEl.innerHTML}
                   <div className="text-[10px] uppercase tracking-wider font-bold text-slate-500">
                     Peak Wheel Torque ({modeMeta.shortLabel})
                   </div>
-                  <div className="text-xl sm:text-2xl font-black text-sky-700">
-                    {tqSummary.peakWtqLbFt.toFixed(1)} lb-ft{' '}
-                    <span className="text-xs font-semibold text-slate-600 whitespace-nowrap">
-                      @ {tqSummary.peakWtqRpm.toLocaleString()} RPM
-                    </span>
-                  </div>
-                  <div className="text-[11px] text-slate-600">
-                    Midrange Avg: <strong>{tqSummary.midrangeAvgWtqLbFt.toFixed(1)} lb-ft</strong>{' '}
-                    &bull;{' '}
-                    {(compliance.scale_weight_lbs / Math.max(tqSummary.peakWtqLbFt, 1)).toFixed(2)}{' '}
-                    lbs/lb-ft
-                  </div>
+                  {isGpsOnly ? (
+                    <>
+                      <div className="text-xl sm:text-2xl font-black text-slate-400">
+                        &mdash; lb-ft{' '}
+                        <span className="text-xs font-semibold text-sky-700 whitespace-nowrap">
+                          GPS-Only Mode
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-slate-600">
+                        OBD-II / CAN Engine RPM required
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      <div className="text-xl sm:text-2xl font-black text-sky-700">
+                        {tqSummary.peakWtqLbFt.toFixed(1)} lb-ft{' '}
+                        <span className="text-xs font-semibold text-slate-600 whitespace-nowrap">
+                          @ {tqSummary.peakWtqRpm.toLocaleString()} RPM
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-slate-600">
+                        Midrange Avg: <strong>{tqSummary.midrangeAvgWtqLbFt.toFixed(1)} lb-ft</strong>{' '}
+                        &bull;{' '}
+                        {(compliance.scale_weight_lbs / Math.max(tqSummary.peakWtqLbFt, 1)).toFixed(2)}{' '}
+                        lbs/lb-ft
+                      </div>
+                    </>
+                  )}
                 </div>
               </div>
             </div>
@@ -878,7 +898,7 @@ ${certEl.innerHTML}
                     fontWeight="bold"
                     fill="#475569"
                   >
-                    Engine Speed (RPM)
+                    {isGpsOnly ? 'Road Speed (mph)' : 'Engine Speed (RPM)'}
                   </text>
                   <text
                     x={14}
@@ -891,19 +911,21 @@ ${certEl.innerHTML}
                   >
                     {modeMeta.axisLabel}
                   </text>
-                  <text
-                    x={svgChart.W - 10}
-                    y={svgChart.padT + svgChart.plotH / 2}
-                    textAnchor="middle"
-                    fontSize="10"
-                    fontWeight="bold"
-                    fill="#0369A1"
-                    transform={`rotate(90 ${svgChart.W - 10} ${
-                      svgChart.padT + svgChart.plotH / 2
-                    })`}
-                  >
-                    {modeMeta.torqueAxisLabel}
-                  </text>
+                  {!isGpsOnly && (
+                    <text
+                      x={svgChart.W - 10}
+                      y={svgChart.padT + svgChart.plotH / 2}
+                      textAnchor="middle"
+                      fontSize="10"
+                      fontWeight="bold"
+                      fill="#0369A1"
+                      transform={`rotate(90 ${svgChart.W - 10} ${
+                        svgChart.padT + svgChart.plotH / 2
+                      })`}
+                    >
+                      {modeMeta.torqueAxisLabel}
+                    </text>
+                  )}
 
                   {/* 95% OLS Confidence Band */}
                   <polygon points={svgChart.ciPolygon} fill="rgba(217, 119, 6, 0.16)" />
@@ -931,7 +953,7 @@ ${certEl.innerHTML}
                   )}
 
                   {/* Optional Max Cap Torque Ceiling */}
-                  {teamTorqueMode && svgChart.capTqPath && (
+                  {teamTorqueMode && !isGpsOnly && svgChart.capTqPath && (
                     <path
                       d={svgChart.capTqPath}
                       fill="none"
@@ -942,7 +964,9 @@ ${certEl.innerHTML}
                   )}
 
                   {/* Primary Wheel Torque Curve */}
-                  <path d={svgChart.wtqPath} fill="none" stroke="#0284C7" strokeWidth="2.4" />
+                  {!isGpsOnly && (
+                    <path d={svgChart.wtqPath} fill="none" stroke="#0284C7" strokeWidth="2.4" />
+                  )}
 
                   {/* Primary Wheel HP Curve */}
                   <path d={svgChart.whpPath} fill="none" stroke="#D97706" strokeWidth="2.8" />
@@ -951,7 +975,7 @@ ${certEl.innerHTML}
                   {(() => {
                     const px = svgChart.xOf(svgChart.peakPt.rpm);
                     const py = svgChart.yHp(svgChart.peakPt.whp);
-                    const labelText = `Peak ${svgChart.peakPt.whp.toFixed(1)} WHP @ ${svgChart.peakPt.rpm.toLocaleString()} RPM`;
+                    const labelText = `Peak ${svgChart.peakPt.whp.toFixed(1)} WHP @ ${svgChart.peakPt.rpm.toLocaleString()} ${isGpsOnly ? 'mph' : 'RPM'}`;
                     const boxW = Math.round(labelText.length * 6.3 + 12);
                     const boxH = 18;
                     const placeBelow = py + 28 <= svgChart.padT + svgChart.plotH;
@@ -984,36 +1008,40 @@ ${certEl.innerHTML}
 
                     return (
                       <g>
-                        <circle
-                          cx={tx}
-                          cy={ty}
-                          r="4.5"
-                          fill="#0284C7"
-                          stroke="#FFFFFF"
-                          strokeWidth="1.5"
-                        />
-                        <rect
-                          x={tqBoxX}
-                          y={tqBoxY}
-                          width={tqBoxW}
-                          height={boxH}
-                          rx="3.5"
-                          fill="#FFFFFF"
-                          fillOpacity="0.95"
-                          stroke="#0284C7"
-                          strokeWidth="1"
-                        />
-                        <text
-                          x={tqBoxX + tqBoxW / 2}
-                          y={tqBoxY + 12.5}
-                          textAnchor="middle"
-                          fontSize="10.2"
-                          fontWeight="bold"
-                          fontFamily="monospace"
-                          fill="#0369A1"
-                        >
-                          {tqLabelText}
-                        </text>
+                        {!isGpsOnly && (
+                          <>
+                            <circle
+                              cx={tx}
+                              cy={ty}
+                              r="4.5"
+                              fill="#0284C7"
+                              stroke="#FFFFFF"
+                              strokeWidth="1.5"
+                            />
+                            <rect
+                              x={tqBoxX}
+                              y={tqBoxY}
+                              width={tqBoxW}
+                              height={boxH}
+                              rx="3.5"
+                              fill="#FFFFFF"
+                              fillOpacity="0.95"
+                              stroke="#0284C7"
+                              strokeWidth="1"
+                            />
+                            <text
+                              x={tqBoxX + tqBoxW / 2}
+                              y={tqBoxY + 12.5}
+                              textAnchor="middle"
+                              fontSize="10.2"
+                              fontWeight="bold"
+                              fontFamily="monospace"
+                              fill="#0369A1"
+                            >
+                              {tqLabelText}
+                            </text>
+                          </>
+                        )}
 
                         <circle
                           cx={px}
@@ -1192,11 +1220,13 @@ ${certEl.innerHTML}
                 <table className="w-full text-left border-collapse font-mono text-[10px] sm:text-[11px] whitespace-nowrap">
                   <thead>
                     <tr className="bg-slate-100 text-slate-700 border-b border-slate-300">
-                      <th className="py-1.5 px-1.5 sm:px-2.5 border border-slate-300">Engine RPM</th>
+                      <th className="py-1.5 px-1.5 sm:px-2.5 border border-slate-300">
+                        {isGpsOnly ? 'Road Speed' : 'Engine RPM'}
+                      </th>
                       <th className="py-1.5 px-1.5 sm:px-2.5 border border-slate-300">Wheel HP</th>
                       <th className="py-1.5 px-1.5 sm:px-2.5 border border-slate-300">WHP 95% CI</th>
                       <th className="py-1.5 px-1.5 sm:px-2.5 border border-slate-300">Wheel Torque</th>
-                      {teamTorqueMode ? (
+                      {teamTorqueMode && !isGpsOnly ? (
                         <>
                           <th className="py-1.5 px-1.5 sm:px-2.5 border border-slate-300">Max Torque @ Cap</th>
                           <th className="py-1.5 px-1.5 sm:px-2.5 border border-slate-300">
@@ -1207,7 +1237,9 @@ ${certEl.innerHTML}
                         <>
                           <th className="py-1.5 px-1.5 sm:px-2.5 border border-slate-300">Torque 95% CI</th>
                           <th className="py-1.5 px-1.5 sm:px-2.5 border border-slate-300">Est. Crank BHP</th>
-                          <th className="py-1.5 px-1.5 sm:px-2.5 border border-slate-300">4th Gear MPH</th>
+                          <th className="py-1.5 px-1.5 sm:px-2.5 border border-slate-300">
+                            {isGpsOnly ? 'Mode' : '4th Gear MPH'}
+                          </th>
                         </>
                       )}
                       {scheduleGranularity === '250rpm' && (
@@ -1220,7 +1252,7 @@ ${certEl.innerHTML}
                       ? enrichedBins.map((b) => (
                           <tr key={b.rpm} className="border-b border-slate-200">
                             <td className="py-1 px-1.5 sm:px-2.5 border border-slate-200 font-semibold text-slate-900">
-                              {b.rpm} RPM
+                              {b.rpm} {isGpsOnly ? 'mph' : 'RPM'}
                             </td>
                             <td className="py-1 px-1.5 sm:px-2.5 border border-slate-200 font-bold text-amber-800">
                               {b.whp.toFixed(1)} WHP
@@ -1229,9 +1261,9 @@ ${certEl.innerHTML}
                               [{b.whp_ci_low.toFixed(1)}, {b.whp_ci_high.toFixed(1)}]
                             </td>
                             <td className="py-1 px-1.5 sm:px-2.5 border border-slate-200 font-bold text-sky-800">
-                              {b.wtq_lbft.toFixed(1)} lb-ft
+                              {isGpsOnly ? '—' : `${b.wtq_lbft.toFixed(1)} lb-ft`}
                             </td>
-                            {teamTorqueMode ? (
+                            {teamTorqueMode && !isGpsOnly ? (
                               <>
                                 <td className="py-1 px-1.5 sm:px-2.5 border border-slate-200 text-emerald-800">
                                   {b.cap_wtq_lbft.toFixed(1)} lb-ft
@@ -1248,13 +1280,13 @@ ${certEl.innerHTML}
                             ) : (
                               <>
                                 <td className="py-1 px-1.5 sm:px-2.5 border border-slate-200 text-slate-600">
-                                  [{b.wtq_ci_low.toFixed(1)}, {b.wtq_ci_high.toFixed(1)}]
+                                  {isGpsOnly ? '—' : `[${b.wtq_ci_low.toFixed(1)}, ${b.wtq_ci_high.toFixed(1)}]`}
                                 </td>
                                 <td className="py-1 px-1.5 sm:px-2.5 border border-slate-200 text-slate-800">
                                   {b.bhp.toFixed(1)} BHP
                                 </td>
                                 <td className="py-1 px-1.5 sm:px-2.5 border border-slate-200 text-slate-600">
-                                  {estimate4thGearMph(b.rpm, data).toFixed(0)} mph
+                                  {isGpsOnly ? 'GPS-Only' : `${estimate4thGearMph(b.rpm, data).toFixed(0)} mph`}
                                 </td>
                               </>
                             )}
@@ -1264,7 +1296,7 @@ ${certEl.innerHTML}
                       : enrichedSmooth.map((row) => (
                           <tr key={row.rpm} className="border-b border-slate-200">
                             <td className="py-1 px-1.5 sm:px-2.5 border border-slate-200 font-semibold text-slate-900">
-                              {row.rpm} RPM
+                              {row.rpm} {isGpsOnly ? 'mph' : 'RPM'}
                             </td>
                             <td className="py-1 px-1.5 sm:px-2.5 border border-slate-200 font-bold text-amber-800">
                               {row.whp.toFixed(1)} WHP
@@ -1273,9 +1305,9 @@ ${certEl.innerHTML}
                               [{row.whp_ci_low.toFixed(1)}, {row.whp_ci_high.toFixed(1)}]
                             </td>
                             <td className="py-1 px-1.5 sm:px-2.5 border border-slate-200 font-bold text-sky-800">
-                              {row.wtq_lbft.toFixed(1)} lb-ft
+                              {isGpsOnly ? '—' : `${row.wtq_lbft.toFixed(1)} lb-ft`}
                             </td>
-                            {teamTorqueMode ? (
+                            {teamTorqueMode && !isGpsOnly ? (
                               <>
                                 <td className="py-1 px-1.5 sm:px-2.5 border border-slate-200 text-emerald-800">
                                   {hpToTorqueLbFt(acceptedWhpLimit, row.rpm).toFixed(1)} lb-ft
@@ -1292,13 +1324,13 @@ ${certEl.innerHTML}
                             ) : (
                               <>
                                 <td className="py-1 px-1.5 sm:px-2.5 border border-slate-200 text-slate-600">
-                                  [{row.wtq_ci_low.toFixed(1)}, {row.wtq_ci_high.toFixed(1)}]
+                                  {isGpsOnly ? '—' : `[${row.wtq_ci_low.toFixed(1)}, ${row.wtq_ci_high.toFixed(1)}]`}
                                 </td>
                                 <td className="py-1 px-1.5 sm:px-2.5 border border-slate-200 text-slate-800">
                                   {row.bhp.toFixed(1)} BHP
                                 </td>
                                 <td className="py-1 px-1.5 sm:px-2.5 border border-slate-200 text-slate-600">
-                                  {estimate4thGearMph(row.rpm, data).toFixed(0)} mph
+                                  {isGpsOnly ? 'GPS-Only' : `${estimate4thGearMph(row.rpm, data).toFixed(0)} mph`}
                                 </td>
                               </>
                             )}

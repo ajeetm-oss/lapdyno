@@ -11,5 +11,9 @@ __pycache__/
 frontend/.env*
 backend/.env*
 frontend/dist/
+exported_vehicle_photos/
+.firebase/
+data/nick/
+data/RS3/
 .DS_Store
 *.log

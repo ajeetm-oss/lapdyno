@@ -13,6 +13,14 @@ class NasaClassRule(BaseModel):
 
 
 TireCompound = Literal["street", "hoosier_rces", "r_comp_200tw", "slick"]
+VehicleCategory = Literal[
+    "mid_engine_compact",
+    "sports_coupe",
+    "sedan_hatch",
+    "open_top_roadster",
+    "prototype_open_wheel",
+    "catalog_preset",
+]
 
 
 class ChassisProfile(BaseModel):
@@ -235,6 +243,7 @@ class AnalysisResponse(BaseModel):
     wot_samples: int
     solve_time_ms: float
     chassis: ChassisProfile
+    gps_only_mode: bool = False
     effective_cda_ref_m2: Optional[float] = None
     cda_bound_pct: Optional[float] = None
     vision_override_active: bool = False

@@ -40,11 +40,13 @@ BINARY_LOGGER_HINTS: Dict[str, str] = {
 # RaceChrono Pro, TrackAddict, Harry's LapTimer, Apex Pro, SoloStorm, MegaSquirt, Haltech/Link/M1
 CHANNEL_ALIASES: Dict[str, List[str]] = {
     "velocity_kmh": [
-        "velocity", "gps_speed", "ground speed", "ground_speed", "corr speed",
+        "velocity", "velocity kmh", "velocity_kmh", "velocity kph", "velocity_kph",
+        "velocity mph", "velocity_mph", "gps_speed", "ground speed", "ground_speed", "corr speed",
         "speed", "speed (mph)", "speed (km/h)", "speed_kmh", "speed_kph", "speed_mph",
-        "gps speed", "indicated_vehicle_speed", "vehspeed", "v_gps",
-        "veh_gnd_vel", "veh_gnd_vel_imperial", "vehicle speed", "vehicle_speed",
-        "ground_velocity", "gps vel", "gps_vel", "vspd", "wheel_speed",
+        "gps speed", "gpsspeed", "gps_spd", "speed_gps", "speed_obd",
+        "indicated_vehicle_speed", "vehspeed", "v_gps",
+        "veh_gnd_vel", "veh_gnd_vel_imperial", "vehicle speed", "vehicle_speed", "vehiclespeed",
+        "vehiclespeed(mph)", "vehiclespeed(km/h)", "ground_velocity", "gps vel", "gps_vel", "vspd", "wheel_speed",
         "can_speed", "obd_speed", "speed_mps", "speed_kts", "v_kmh", "v_mph",
         "vel_kmh", "vel_mph", "gps_speed_kmh", "gps_speed_mph", "gps_speed_mps",
         "ground_speed_kph", "ground_speed_mph", "vss", "vss1",
@@ -53,17 +55,17 @@ CHANNEL_ALIASES: Dict[str, List[str]] = {
     ],
     "lat_deg": [
         "latitude", "gps_lat", "gps latitude", "lat", "latitude (deg)", "lat (deg)",
-        "poslat", "gps_latitude", "lat_wgs84", "latitude_wgs84", "pos_lat", "position_lat",
+        "poslat", "gps_latitude", "gpslatitude", "lat_wgs84", "latitude_wgs84", "pos_lat", "position_lat",
         "gnss_lat", "latitude_deg", "gps_lat_deg", "gps_y",
     ],
     "lon_deg": [
         "longitude", "gps_lon", "gps_long", "gps longitude", "long", "lon",
-        "longitude (deg)", "lon (deg)", "poslong", "gps_longitude", "lon_wgs84",
+        "longitude (deg)", "lon (deg)", "poslong", "gps_longitude", "gpslongitude", "lon_wgs84",
         "longitude_wgs84", "lng", "gps_lng", "pos_lon", "pos_long", "position_lon",
         "position_long", "gnss_lon", "longitude_deg", "gps_lon_deg", "gps_x",
     ],
     "alt_m": [
-        "height", "altitude", "gps_altitude", "gps altitude", "elevation",
+        "height", "altitude", "gps_altitude", "gps altitude", "gpsaltitude", "elevation",
         "elevation (m)", "elevation (ft)", "alt", "altitude (m)", "gps_alt",
         "gnss_alt", "gnss_alt_ft", "gnss_altitude", "gps height", "gps_height",
         "alt_ft", "alt_m", "altitude_ft", "altitude_m", "altitude_msl",
@@ -78,48 +80,55 @@ CHANNEL_ALIASES: Dict[str, List[str]] = {
     "rpm": [
         "engine_speed", "engine speed", "engine speed (rpm)", "rpm",
         "engine rpm", "engine_rpm", "eng_rpm", "nmot", "revs", "rpm (obd)",
-        "crankshaft_spd", "crank_rpm", "engspd", "eng_spd", "engine_spd", "enginespeed",
-        "motec_rpm", "ecu_rpm", "can_rpm", "obd_rpm", "obd_engine_rpm",
+        "crankshaft_spd", "crank_rpm", "engspd", "eng_spd", "engspeed", "engine_spd", "enginespeed",
+        "motec_rpm", "ecu_rpm", "can_rpm", "obd_rpm", "obdrpm", "rpm_obd", "obd_engine_rpm",
         "can_engine_rpm", "rpm_ecu", "rpm_value", "engine_revs", "tach",
     ],
     # True throttle blade / plate aliases MUST precede accelerator pedal aliases
     "tps_pct": [
         "dbw_throttle_blade", "throttle_blade", "throttle blade", "throttle_plate",
-        "throttle plate", "throttle_position", "throttle position",
-        "throttle position (%)", "tps", "tps (%)", "tps_pct", "tps_main",
+        "throttle plate", "rel_tps", "relative_throttle", "relative throttle",
+        "relative_throttle_position", "throttle_position", "throttle position",
+        "throttle position (%)", "throttleposition", "throttleposition(%)", "tps", "tps (%)", "tps_pct", "tps_main",
         "tps1", "tps_sensor", "throttle_pos_pct", "throttle pos",
-        "throttle_pos", "throttle", "throttle (%)", "throttle_angle", "tp",
-        "ect_tps", "ethrottle", "e_throttle", "obd_throttle",
-        "pedalpos", "pedal_pos", "pedal_position", "aps", "pps",
-        "accel_pedal", "accel_pedal_pos", "accelerator_pedal", "pedal_demand",
+        "throttle_pos", "throttlepos", "throttlepct", "throttle", "throttle (%)", "throttle_angle", "tp",
+        "ect_tps", "ethrottle", "e_throttle", "obd_throttle", "obd_tps",
+        "abs_tps", "absolute_throttle", "absolute throttle", "absolute_throttle_position",
+        "ecu_throttle_pos", "ecu_throttlepos", "ecu_tps", "ecu_throttle",
+        "can_tps", "can_throttle", "can_throttle_pos",
+        "pedalpos", "pedal_pos", "pedal_position", "pedalforce", "pedal_force", "pedal force",
+        "aps", "pps", "accel_pedal", "accel_pedal_pos", "accelpedal",
+        "accelerator_pedal", "acceleratorpedal", "accelerator pedal", "pedal_demand",
         "pedal_demand_raw", "driver_demand", "throttle_pedal",
     ],
     "brake_bar": [
-        "brake_pressure", "brake pressure", "brake_press",
+        "brake_pressure", "brake pressure", "brakepressure", "brake_press", "brakepress",
         "brake pres front", "brake_pres_front", "hyd_line_press",
         "brake_line_pressure", "brake_press_front", "brake_pressure_front",
         "brake (psi)", "brake_pressure_psi", "pbrake_f", "p_brake", "p_brake_f",
         "brake_press_(calc)", "brk_press", "brk_psi", "brk_bar", "brake_kpa",
-        "brake_psi", "brake_bar", "brake", "brake (%)", "brake_position",
+        "brake_psi", "brake_bar", "brakeforce", "brake_force", "brake force",
+        "brake", "brake (%)", "brake (calculated)", "brake(calc)", "brake_calc", "brakecalc", "brake_position",
         "brake position", "brake_pedal", "brake_sw", "brake_switch", "braketrigger",
     ],
     "lat_g": [
         "indicated_lateral_acceleration", "indicated lateral acceleration",
         "lateralacceleration", "lateral acceleration", "lateral_acceleration",
         "lateralacc", "lateral_acc", "gps_latacc", "gps_lateralacc",
-        "g force lat", "g_force_lat", "lateral g", "lat_g", "ay", "gforcey",
+        "g force lat", "g_force_lat", "lateral g", "lat_g", "latg", "lateralg", "ay", "gforcey",
         "acc_lat", "lat_g_sensor", "lat_accel", "accel_lat",
         "lateral_g", "latacc", "imu_lat_g", "ay_g", "g_lat", "lateral accel",
         "gps_lat_acc", "accely", "accel_y", "lateral",
     ],
     "steer_deg": [
-        "steering_angle", "steer_angle", "steer_deg", "steering angle", "steering angle (degrees)",
+        "steering_angle", "steeringangle", "steer_angle", "steerangle", "steer_deg",
+        "steering angle", "steering angle (degrees)",
         "steer", "steering (deg)", "steering (degrees)", "steered angle", "swa",
-        "steer_ang", "steering_wheel_angle", "handwheel_angle", "str_ang", "can_steer",
+        "steer_ang", "steering_wheel_angle", "steeringwheelangle", "handwheel_angle", "str_ang", "can_steer",
     ],
     "time_s": [
         "elapsedtimeseconds", "elapsed_time", "elapsed time", "elapsed time (s)",
-        "time", "time (s)", "session_time", "session time", "session_clock_sec",
+        "time", "time (s)", "session_time", "session time", "sessiontime", "session_clock_sec",
         "timestamp", "utc time", "utc_time", "utc_timestamp", "log_time",
         "run_time", "time_sec", "timesec", "datetime", "date_time", "iso_time",
         "gps_time", "gpstime", "sample_time",
@@ -135,7 +144,7 @@ CHANNEL_ALIASES: Dict[str, List[str]] = {
         "fuel_lvl", "fuel_remaining", "fuel_tank_pct", "can_fuel",
     ],
     "gear_raw": [
-        "gear", "gear_pos", "engaged_gear", "trans_gear",
+        "gear", "gear_pos", "engaged_gear", "trans_gear", "currentgear", "current_gear", "current gear",
     ],
     "lap_col": [
         "lap", "lap_number", "lapnum", "lap #", "lap number", "lap_count",
@@ -562,19 +571,43 @@ def _map_and_normalize_dataframe(
                     selected[canon] = col_slug_lookup[_slug_col(target)]
                     overridden_keys.add(canon)
 
+    def _is_live_tps_col(col_name: str) -> bool:
+        arr = _to_numeric_array(raw_df[col_name], decimal_comma=decimal_comma)
+        fv = arr[np.isfinite(arr)]
+        if len(fv) < 5:
+            return False
+        mx = float(np.max(fv))
+        sp = float(mx - np.min(fv))
+        return (0.5 < mx <= 1.05 and sp > 0.25) or (mx > 15.0 and sp > 5.0)
+
+    def _is_live_rpm_col(col_name: str) -> bool:
+        arr = _to_numeric_array(raw_df[col_name], decimal_comma=decimal_comma)
+        fv = arr[np.isfinite(arr)]
+        if len(fv) < 10:
+            return False
+        u_cand = units_map.get(col_name, "").strip().strip("[]()").lower()
+        mx = float(np.max(fv)) * (1000.0 if u_cand == "krpm" else 1.0)
+        return mx >= 500.0
+
     for canon, aliases in CHANNEL_ALIASES.items():
         if canon in selected:
             continue
         for alias in aliases:
+            cand_col: Optional[str] = None
             if alias in col_lookup:
-                selected[canon] = col_lookup[alias]
-                break
-            if alias in col_base_lookup:
-                selected[canon] = col_base_lookup[alias]
-                break
-            alias_slug = _slug_col(alias)
-            if alias_slug in col_slug_lookup:
-                selected[canon] = col_slug_lookup[alias_slug]
+                cand_col = col_lookup[alias]
+            elif alias in col_base_lookup:
+                cand_col = col_base_lookup[alias]
+            else:
+                alias_slug = _slug_col(alias)
+                if alias_slug in col_slug_lookup:
+                    cand_col = col_slug_lookup[alias_slug]
+            if cand_col is not None:
+                if canon == "tps_pct" and not _is_live_tps_col(cand_col):
+                    continue
+                if canon == "rpm" and not _is_live_rpm_col(cand_col):
+                    continue
+                selected[canon] = cand_col
                 break
 
     out = pd.DataFrame(index=raw_df.index)
@@ -605,12 +638,7 @@ def _map_and_normalize_dataframe(
             "TrackDyno requires 2D GPS coordinates to map track grade and verify speed. "
             'If your log uses custom headers, click "Car Photo & Columns" -> "Custom Column Mapper".'
         )
-    if "rpm" not in selected:
-        raise ValueError(
-            "Telemetry file is missing an Engine Speed (RPM) column. "
-            "Per 2026 NASA ST/TT rules, OBD-II/CAN RPM logging is required, or click "
-            '"Car Photo & Columns" -> "Custom Column Mapper" for custom RPM headers.'
-        )
+    has_rpm_col = "rpm" in selected
 
     # Check if VBO coordinates are in arc-minutes vs decimal degrees using Latitude (> 90 deg implies arc-minutes)
     c_lat, c_lon = selected["lat_deg"], selected["lon_deg"]
@@ -715,18 +743,24 @@ def _map_and_normalize_dataframe(
             canonical_name="GPS Satellites", source_column="Assumed Lock (>=10)", source_unit="num", target_unit="num", status="fallback"
         ))
 
-    # 5. Engine_Speed -> RPM
-    col_rpm = selected["rpm"]
-    u_rpm = get_unit(col_rpm, "rpm").lower()
-    rpm_arr = _to_numeric_array(raw_df[col_rpm], decimal_comma=decimal_comma)
-    if u_rpm == "krpm":
-        rpm_arr = rpm_arr * 1000.0
-    out["rpm"] = rpm_arr
-    mappings.append(ChannelMappingInfo(
-        canonical_name="Engine Speed", source_column=col_rpm, source_unit=u_rpm or "rpm", target_unit="rpm", status=status_for("rpm")
-    ))
+    # 5. Engine_Speed -> RPM (or NaN in GPS-Only WHP Mode when OBD/CAN RPM is absent)
+    if has_rpm_col:
+        col_rpm = selected["rpm"]
+        u_rpm = get_unit(col_rpm, "rpm").lower()
+        rpm_arr = _to_numeric_array(raw_df[col_rpm], decimal_comma=decimal_comma)
+        if u_rpm == "krpm":
+            rpm_arr = rpm_arr * 1000.0
+        out["rpm"] = rpm_arr
+        mappings.append(ChannelMappingInfo(
+            canonical_name="Engine Speed", source_column=col_rpm, source_unit=u_rpm or "rpm", target_unit="rpm", status=status_for("rpm")
+        ))
+    else:
+        out["rpm"] = np.full(len(raw_df), np.nan, dtype=float)
+        mappings.append(ChannelMappingInfo(
+            canonical_name="Engine Speed", source_column="GPS-Only Mode (No OBD RPM)", source_unit="mph", target_unit="mph", status="fallback"
+        ))
 
-    # 6. Throttle_Position -> %
+    # 6. Throttle_Position -> % (including OBD-II Mode 01 PID 0x11 ~12-20%..78-89% butterfly stop normalization)
     if "tps_pct" in selected:
         col = selected["tps_pct"]
         u_tps = get_unit(col, "tps_pct").lower()
@@ -736,9 +770,29 @@ def _map_and_normalize_dataframe(
             len(valid_tps) > 0 and np.max(valid_tps) <= 1.05 and np.max(valid_tps) > 0.5
         ):
             tps = tps * 100.0
+            valid_tps = tps[~np.isnan(tps)]
+        tps_src_label = col
+        tps_status = status_for("tps_pct")
+        if "tps_pct" not in overridden_keys and len(valid_tps) >= 50:
+            min_t = float(np.min(valid_tps))
+            max_t = float(np.max(valid_tps))
+            p02_t = float(np.percentile(valid_tps, 2))
+            p995_t = float(np.percentile(valid_tps, 99.5))
+            high_cnt_t = int(np.sum(valid_tps >= p995_t - 2.5))
+            if (
+                min_t >= 5.0
+                and 8.0 <= p02_t <= 24.0
+                and 74.0 <= p995_t <= 91.0
+                and max_t <= 92.0
+                and (p995_t - p02_t) >= 50.0
+                and high_cnt_t >= 15
+            ):
+                tps = np.clip((tps - p02_t) / (p995_t - p02_t) * 100.0, 0.0, 100.0)
+                tps_src_label = f"{col} (OBD Abs TPS -> 0-100%)"
+                tps_status = "derived"
         out["tps_pct"] = np.where(np.isnan(tps), 0.0, tps)
         mappings.append(ChannelMappingInfo(
-            canonical_name="Throttle Position", source_column=col, source_unit=u_tps or "%", target_unit="%", status=status_for("tps_pct")
+            canonical_name="Throttle Position", source_column=tps_src_label, source_unit=u_tps or "%", target_unit="%", status=tps_status
         ))
     else:
         out["tps_pct"] = np.full(len(raw_df), 100.0, dtype=float)
@@ -796,17 +850,61 @@ def _map_and_normalize_dataframe(
     if "steer_deg" in selected:
         out["_raw_steer"] = _to_numeric_array(raw_df[selected["steer_deg"]], decimal_comma=decimal_comma)
 
+    # Optional TrackAddict / smartphone-OBD auxiliary columns: explicit GPS_Update flag & secondary OBD Vehicle Speed
+    gps_upd_col: Optional[str] = None
+    for ga in ("gps_update", "gps update", "gpsupdate"):
+        if ga in col_lookup:
+            gps_upd_col = col_lookup[ga]
+            break
+        if ga in col_slug_lookup:
+            gps_upd_col = col_slug_lookup[ga]
+            break
+    if gps_upd_col is not None:
+        out["_gps_upd"] = _to_numeric_array(raw_df[gps_upd_col], decimal_comma=decimal_comma)
+
+    obd_vel_col: Optional[str] = None
+    if "velocity_kmh" not in overridden_keys:
+        for oa in (
+            "vehicle speed", "vehicle_speed", "vehiclespeed", "speed_obd", "obd_speed",
+            "can_speed", "wheel_speed", "vss", "vss_mph", "vss_kph", "vss_kmh",
+        ):
+            cand_o = col_lookup.get(oa) or col_base_lookup.get(oa) or col_slug_lookup.get(_slug_col(oa))
+            if cand_o and cand_o != col_vel:
+                obd_vel_col = cand_o
+                break
+        if obd_vel_col is None:
+            for orig_c in raw_df.columns:
+                if orig_c == col_vel:
+                    continue
+                low_c = str(orig_c).lower()
+                if "obd" in low_c and "speed" in low_c and "engine" not in low_c:
+                    obd_vel_col = orig_c
+                    break
+    if obd_vel_col is not None:
+        u_obd_v = get_unit(obd_vel_col, "velocity_kmh").lower()
+        v_obd_raw = _to_numeric_array(raw_df[obd_vel_col], decimal_comma=decimal_comma)
+        if u_obd_v in ("mph", "mi/h", "miles/h"):
+            out["_obd_vel_kmh"] = v_obd_raw * 1.609344
+        elif u_obd_v in ("m/s", "ms", "mps", "m/sec"):
+            out["_obd_vel_kmh"] = v_obd_raw * 3.6
+        elif u_obd_v in ("knots", "kts", "kn", "kt"):
+            out["_obd_vel_kmh"] = v_obd_raw * 1.852
+        else:
+            out["_obd_vel_kmh"] = v_obd_raw
+
     valid_mask = (
         np.isfinite(out["velocity_kmh"].to_numpy())
         & np.isfinite(out["lat_deg"].to_numpy())
         & np.isfinite(out["lon_deg"].to_numpy())
-        & np.isfinite(out["rpm"].to_numpy())
+        & (np.isfinite(out["rpm"].to_numpy()) if has_rpm_col else True)
         & np.isfinite(out["time_s"].to_numpy())
         & (np.abs(out["lat_deg"].to_numpy()) > 0.001)
     )
     out = out.loc[valid_mask].reset_index(drop=True)
     if len(out) == 0:
-        raise ValueError("No valid numeric GPS + Engine RPM rows found in telemetry file.")
+        raise ValueError("No valid numeric GPS telemetry rows found in file.")
+    gps_upd_arr = out.pop("_gps_upd").to_numpy(dtype=float) if "_gps_upd" in out.columns else None
+    obd_vel_arr = out.pop("_obd_vel_kmh").to_numpy(dtype=float) if "_obd_vel_kmh" in out.columns else None
 
     # 9. Lateral Acceleration -> g
     if "lat_g" in selected:
@@ -906,6 +1004,208 @@ def _map_and_normalize_dataframe(
             canonical_name="Fuel Level", source_column="Linear Burn Model", source_unit="%", target_unit="%", status="fallback"
         ))
 
+    # 13. True GPS Update Rate Detection & Phone-GPS + OBD Wheel-Speed Fusion (e.g. TrackAddict 20 Hz IMU + 1 Hz GPS + OBD)
+    if len(out) >= 40 and "velocity_kmh" not in overridden_keys:
+        t_full = out["time_s"].to_numpy()
+        dur_full = float(t_full[-1] - t_full[0])
+        raw_diffs = np.diff(t_full)
+        valid_diffs = raw_diffs[(raw_diffs > 0.004) & (raw_diffs <= 2.5)]
+        nom_hz = (1.0 / float(np.median(valid_diffs))) if len(valid_diffs) >= 5 else 10.0
+
+        v_full = out["velocity_kmh"].to_numpy()
+        lat_full = out["lat_deg"].to_numpy()
+        lon_full = out["lon_deg"].to_numpy()
+        true_gps_hz = nom_hz
+        implicit_chg_mask: Optional[np.ndarray] = None
+
+        if gps_upd_arr is not None:
+            upd_mask = np.isfinite(gps_upd_arr) & (gps_upd_arr >= 0.5)
+            if int(np.sum(upd_mask)) >= 3 and dur_full >= 5.0:
+                g_diffs = np.diff(t_full[upd_mask])
+                vg_diffs = g_diffs[(g_diffs > 0.02) & (g_diffs <= 5.0)]
+                true_gps_hz = (
+                    (1.0 / float(np.median(vg_diffs)))
+                    if len(vg_diffs) >= 3
+                    else float(np.sum(upd_mask)) / max(dur_full, 1.0)
+                )
+        elif not is_vbo and nom_hz >= 6.0 and dur_full >= 5.0:
+            mov_step = (v_full[1:] > 35.0) & (raw_diffs > 0.004)
+            if int(np.sum(mov_step)) >= 80:
+                chg_step = (np.abs(np.diff(lat_full)) > 1e-7) | (np.abs(np.diff(lon_full)) > 1e-7)
+                if float(np.mean(chg_step[mov_step])) < 0.28:
+                    implicit_chg_mask = np.concatenate([[True], chg_step])
+                    g_diffs = np.diff(t_full[implicit_chg_mask])
+                    vg_diffs = g_diffs[(g_diffs > 0.05) & (g_diffs <= 5.0)]
+                    true_gps_hz = (
+                        (1.0 / float(np.median(vg_diffs)))
+                        if len(vg_diffs) >= 3
+                        else nom_hz * float(np.mean(chg_step[mov_step]))
+                    )
+        elif is_vbo and nom_hz >= 10.0 and dur_full >= 5.0:
+            mov_vbo = v_full > 45.0
+            if int(np.sum(mov_vbo)) >= 200 and len(lat_full) >= 210:
+                d2_lat = np.abs(np.diff(lat_full, 2))[mov_vbo[1:-1]]
+                lin_frac = float(np.mean(d2_lat < 3.5e-7)) if len(d2_lat) > 0 else 0.0
+                if lin_frac >= 0.82:
+                    true_gps_hz = max(0.5, (1.0 - lin_frac) * nom_hz)
+
+        if true_gps_hz < 3.0 and dur_full >= 5.0:
+            has_live_obd_vel = False
+            if obd_vel_arr is not None:
+                fin_ov = obd_vel_arr[np.isfinite(obd_vel_arr)]
+                if len(fin_ov) >= 50 and float(np.max(fin_ov)) >= 40.0:
+                    ov_clean = pd.Series(obd_vel_arr).ffill().bfill().fillna(0.0).to_numpy(dtype=float)
+                    ov_chg_hz = float(np.sum(np.abs(np.diff(ov_clean)) > 1e-3)) / max(dur_full, 1.0)
+                    if is_vbo or ov_chg_hz >= 1.5:
+                        has_live_obd_vel = True
+
+            if has_rpm_col and has_live_obd_vel and obd_vel_arr is not None and obd_vel_col is not None:
+                # Collapse simultaneous/sub-2ms async packet rows (keeping last row per cluster so fresh OBD/GPS packets win)
+                keep_idx: List[int] = []
+                last_kept_t = -1e12
+                n_rows = len(t_full)
+                for i_r in range(n_rows):
+                    if i_r + 1 < n_rows and (t_full[i_r + 1] - t_full[i_r]) <= 0.002:
+                        continue
+                    if t_full[i_r] > last_kept_t + 1e-6:
+                        keep_idx.append(i_r)
+                        last_kept_t = float(t_full[i_r])
+                if len(keep_idx) >= 30:
+                    k_arr = np.array(keep_idx, dtype=int)
+                    t_d = t_full[k_arr]
+                    v_gps_d = v_full[k_arr]
+                    ov_d = pd.Series(obd_vel_arr).ffill().bfill().fillna(0.0).to_numpy(dtype=float)[k_arr]
+                    lat_d = lat_full[k_arr]
+                    lon_d = lon_full[k_arr]
+                    alt_d = out["alt_m"].to_numpy()[k_arr]
+                    rpm_d = pd.Series(out["rpm"].to_numpy()).ffill().bfill().fillna(0.0).to_numpy(dtype=float)[k_arr]
+                    tps_d = out["tps_pct"].to_numpy()[k_arr]
+                    brk_d = out["brake_bar"].to_numpy()[k_arr]
+                    latg_d = out["lat_g"].to_numpy()[k_arr]
+                    steer_d = out["steer_deg"].to_numpy()[k_arr]
+                    sats_d = out["satellites"].to_numpy()[k_arr]
+                    fuel_d = out["fuel_pct"].to_numpy()[k_arr]
+                    lap_d = out["lap_col"].to_numpy()[k_arr] if "lap_col" in out.columns else None
+
+                    if gps_upd_arr is not None:
+                        # Mark cluster as GPS update if any row collapsed into it had GPS_Update >= 0.5
+                        g_flag = np.zeros(len(k_arr), dtype=bool)
+                        prev_i = 0
+                        for pos_k, end_i in enumerate(keep_idx):
+                            seg_u = gps_upd_arr[prev_i : end_i + 1]
+                            g_flag[pos_k] = bool(np.any(np.isfinite(seg_u) & (seg_u >= 0.5)))
+                            prev_i = end_i + 1
+                    else:
+                        g_flag = np.concatenate(
+                            [[True], (np.abs(np.diff(lat_d)) > 1e-7) | (np.abs(np.diff(lon_d)) > 1e-7)]
+                        )
+                    g_flag[0] = True
+                    g_flag[-1] = True
+
+                    hi_cal = g_flag & (v_gps_d > 65.0) & (ov_d > 50.0)
+                    cal_factor = 1.0
+                    if int(np.sum(hi_cal)) >= 10:
+                        ratios = v_gps_d[hi_cal] / ov_d[hi_cal]
+                        ratios = ratios[(ratios >= 0.85) & (ratios <= 1.15)]
+                        if len(ratios) >= 8:
+                            cal_factor = float(np.clip(np.median(ratios), 0.92, 1.08))
+
+                    if is_vbo:
+                        idx_g = np.arange(len(t_d))
+                        idx_v = np.arange(len(t_d))
+                        idx_r = np.arange(len(t_d))
+                        lat_k, lon_k, alt_k = lat_d, lon_d, alt_d
+                    else:
+                        idx_g = np.where(g_flag)[0]
+                        v_chg = np.concatenate([[True], np.abs(np.diff(ov_d)) > 1e-3])
+                        v_chg[-1] = True
+                        r_chg = np.concatenate([[True], np.abs(np.diff(rpm_d)) > 1e-3])
+                        r_chg[-1] = True
+                        idx_v = np.where(v_chg)[0]
+                        idx_r = np.where(r_chg)[0]
+                        lat_k = pd.Series(lat_d[idx_g]).rolling(3, center=True, min_periods=1).mean().to_numpy()
+                        lon_k = pd.Series(lon_d[idx_g]).rolling(3, center=True, min_periods=1).mean().to_numpy()
+                        alt_k = pd.Series(alt_d[idx_g]).rolling(3, center=True, min_periods=1).mean().to_numpy()
+
+                    tg = np.arange(float(t_d[0]), float(t_d[-1]) + 1e-6, 0.10)
+                    v_10 = (
+                        pd.Series(np.interp(tg, t_d[idx_v], ov_d[idx_v] * cal_factor))
+                        .rolling(5, center=True, min_periods=1)
+                        .mean()
+                        .to_numpy()
+                    )
+                    r_10 = (
+                        pd.Series(np.interp(tg, t_d[idx_r], rpm_d[idx_r]))
+                        .rolling(5, center=True, min_periods=1)
+                        .mean()
+                        .to_numpy()
+                    )
+                    lat_10 = np.interp(tg, t_d[idx_g], lat_k)
+                    lon_10 = np.interp(tg, t_d[idx_g], lon_k)
+                    alt_10 = np.interp(tg, t_d[idx_g], alt_k)
+                    tps_10 = np.interp(tg, t_d, tps_d)
+                    brk_10 = np.interp(tg, t_d, brk_d)
+                    latg_10 = np.interp(tg, t_d, latg_d)
+                    steer_10 = (
+                        np.interp(tg, t_d, steer_d)
+                        if "steer_deg" in selected
+                        else np.clip(latg_10 * 25.0, -45.0, 45.0)
+                    )
+                    ins_idx = np.clip(np.searchsorted(t_d, tg), 0, len(t_d) - 1)
+                    prev_nn = np.maximum(0, ins_idx - 1)
+                    nn_idx = np.where(
+                        np.abs(tg - t_d[prev_nn]) <= np.abs(t_d[ins_idx] - tg), prev_nn, ins_idx
+                    )
+                    sats_10 = sats_d[nn_idx]
+                    fuel_10 = (
+                        np.interp(tg, t_d, pd.Series(fuel_d).ffill().bfill().to_numpy())
+                        if np.any(np.isfinite(fuel_d))
+                        else np.full(len(tg), np.nan)
+                    )
+                    dist_10 = np.cumsum(np.concatenate([[0.0], (v_10[:-1] / 3.6) * 0.10]))
+
+                    resampled_dict: Dict[str, Any] = {
+                        "velocity_kmh": v_10,
+                        "lat_deg": lat_10,
+                        "lon_deg": lon_10,
+                        "alt_m": alt_10,
+                        "satellites": sats_10,
+                        "rpm": r_10,
+                        "tps_pct": tps_10,
+                        "brake_bar": brk_10,
+                        "time_s": tg,
+                        "lat_g": latg_10,
+                        "steer_deg": steer_10,
+                        "dist_m": dist_10,
+                        "fuel_pct": fuel_10,
+                    }
+                    if lap_d is not None:
+                        resampled_dict["lap_col"] = lap_d[nn_idx]
+                    out = pd.DataFrame(resampled_dict)
+                    u_obd_lbl = get_unit(obd_vel_col, "velocity_kmh").lower() or "mph"
+                    for m_idx, m_info in enumerate(mappings):
+                        if m_info.canonical_name == "Velocity":
+                            mappings[m_idx] = ChannelMappingInfo(
+                                canonical_name="Velocity",
+                                source_column=f"{obd_vel_col} (GPS-Calibrated OBD)",
+                                source_unit=u_obd_lbl,
+                                target_unit="km/h",
+                                status="derived",
+                            )
+                            break
+            elif nom_hz >= 3.0:
+                # Bare-phone 1-2 Hz GPS masked inside a 10-25 Hz IMU/interpolated stream without live OBD speed+RPM:
+                # collapse down to true GPS fix cadence so sample_rate_hz reports the actual ~1.0 Hz GPS rate.
+                if gps_upd_arr is not None:
+                    g_keep = np.isfinite(gps_upd_arr) & (gps_upd_arr >= 0.5)
+                    if int(np.sum(g_keep)) >= 10:
+                        out = out.loc[g_keep].reset_index(drop=True)
+                elif implicit_chg_mask is not None and int(np.sum(implicit_chg_mask)) >= 10:
+                    out = out.loc[implicit_chg_mask].reset_index(drop=True)
+                elif is_vbo:
+                    stride = max(2, int(round(nom_hz / max(true_gps_hz, 0.5))))
+                    out = out.iloc[::stride].reset_index(drop=True)
+
     return out, mappings
 
 
@@ -986,12 +1286,14 @@ def _parse_vbox_csv_text(text: str) -> Tuple[pd.DataFrame, Dict[str, str], bool]
     return df, units_map, decimal_comma
 
 
-def _parse_vbo_text(text: str) -> Tuple[pd.DataFrame, Dict[str, str]]:
+def _parse_vbo_text(text: str, filename: str = "") -> Tuple[str, pd.DataFrame, Dict[str, str]]:
     lines = text.splitlines()
     section = None
     cols: List[str] = []
+    header_names: List[str] = []
     units: List[str] = []
     data_lines: List[str] = []
+    meta_lines: List[str] = []
 
     for line in lines:
         s = line.strip()
@@ -1000,15 +1302,53 @@ def _parse_vbo_text(text: str) -> Tuple[pd.DataFrame, Dict[str, str]]:
         if s.startswith("[") and s.endswith("]"):
             section = s.lower()
             continue
-        if section == "[column names]":
+        if section in ("[comments]", "[header]", None):
+            if len(meta_lines) < 40:
+                meta_lines.append(s.lower())
+        if section == "[header]":
+            header_names.append(s)
+        elif section == "[column names]":
             cols.extend(s.split())
         elif section in ("[channel units]", "[units]"):
             units.extend(s.split())
         elif section == "[data]":
             data_lines.append(s)
 
+    if not cols and header_names:
+        cols = list(header_names)
+
     if not cols or not data_lines:
         raise ValueError("Invalid VBO file: missing [column names] or [data].")
+
+    if header_names and len(header_names) == len(cols):
+        known_aliases = {a for lst in CHANNEL_ALIASES.values() for a in lst}
+        for i in range(len(cols)):
+            c_norm = cols[i].strip().lower()
+            h_norm = header_names[i].strip().lower()
+            if c_norm not in known_aliases and h_norm in known_aliases:
+                cols[i] = header_names[i].strip()
+            if i >= len(units) or not units[i]:
+                while len(units) <= i:
+                    units.append("")
+                for u_tok in ("mph", "kmh", "kph", "km/h", "ft", "psi", "bar"):
+                    if h_norm.endswith(f" {u_tok}") or h_norm.endswith(f"({u_tok})") or h_norm.endswith(f"[{u_tok}]"):
+                        units[i] = "km/h" if u_tok in ("kmh", "kph") else u_tok
+                        break
+
+    meta_blob = f"{filename.lower()} " + " ".join(meta_lines)
+    vbo_platform = "Racelogic VBOX (.VBO)"
+    if "porsche" in meta_blob or "track precision" in meta_blob:
+        vbo_platform = "Porsche Track Precision (.VBO)"
+    elif "trackaddict" in meta_blob or "racerender" in meta_blob:
+        vbo_platform = "TrackAddict (.VBO)"
+    elif "harry" in meta_blob or "laptimer" in meta_blob:
+        vbo_platform = "Harry's LapTimer (.VBO)"
+    elif "track attack" in meta_blob or "trackattack" in meta_blob:
+        vbo_platform = "Track Attack (.VBO)"
+    elif "racechrono" in meta_blob:
+        vbo_platform = "RaceChrono Pro (.VBO)"
+    elif "racebox" in meta_blob:
+        vbo_platform = "RaceBox Pro (.VBO)"
 
     seen: Dict[str, int] = {}
     clean_cols: List[str] = []
@@ -1024,7 +1364,7 @@ def _parse_vbo_text(text: str) -> Tuple[pd.DataFrame, Dict[str, str]]:
     units_map = {clean_cols[i]: (units[i] if i < len(units) else "") for i in range(len(clean_cols))}
     buf = io.StringIO("\n".join(data_lines))
     df = pd.read_csv(buf, sep=r"\s+", names=clean_cols, header=None, engine="c")
-    return df, units_map
+    return vbo_platform, df, units_map
 
 
 def _is_numeric_cell(val: str, decimal_comma: bool) -> bool:
@@ -1073,8 +1413,12 @@ def _parse_motec_or_aim_or_generic_csv(
         platform = "RaceChrono Pro (CSV)"
     elif "racerender" in head_lower or "trackaddict" in head_lower or "trackaddict" in lower_name:
         platform = "TrackAddict (CSV)"
-    elif "harry" in head_lower or "laptimer" in head_lower:
+    elif "porsche track precision" in head_lower or "track precision" in head_lower or "ptpa" in lower_name:
+        platform = "Porsche Track Precision (CSV)"
+    elif "harry" in head_lower or "laptimer" in head_lower or "laptimergpsrecdb" in lower_name:
         platform = "Harry's LapTimer (CSV)"
+    elif "track attack" in head_lower or "trackattack" in head_lower or "trackattack" in lower_name:
+        platform = "Track Attack (CSV)"
     elif "solostorm" in head_lower or "solostorm" in lower_name:
         platform = "SoloStorm (CSV)"
     elif "apex pro" in head_lower or "apexpro" in lower_name:
@@ -1246,6 +1590,8 @@ def _parse_motec_or_aim_or_generic_csv(
             platform = "RaceChrono Pro (CSV)"
         elif "predicted lap time" in colset:
             platform = "TrackAddict (CSV)"
+        elif "pedalforce" in colset or ("enginespeed" in colset and "brakepressure" in colset and "steeringangle" in colset):
+            platform = "Porsche Track Precision (CSV)"
         elif "braketrigger" in colset or "avi sync time (s)" in colset or "dual antenna status" in colset:
             platform = "Racelogic VBOX (Circuit Tools CSV)"
         elif delimiter == "\t":
@@ -1370,11 +1716,13 @@ def _parse_single_file_bytes(
     first_chunk = text[:1600].lower()
 
     if lower_name.endswith(".vbo") or ("[column names]" in first_chunk and "[data]" in text[:8000].lower()):
-        raw_df, units_map = _parse_vbo_text(text)
+        vbo_platform, raw_df, units_map = _parse_vbo_text(text, filename)
         norm_df, mappings = _map_and_normalize_dataframe(
             raw_df, units_map, is_vbo=True, decimal_comma=False, channel_overrides=channel_overrides
         )
-        return "Racelogic VBOX (.VBO)", norm_df, mappings, []
+        if channel_overrides:
+            vbo_platform = f"{vbo_platform} (Custom Mapped)"
+        return vbo_platform, norm_df, mappings, []
 
     if "[column name]" in first_chunk:
         raw_df, units_map, dec_comma = _parse_vbox_csv_text(text)
@@ -1396,7 +1744,7 @@ def _estimate_sample_rate(laps: Dict[int, pd.DataFrame]) -> float:
     dts = []
     for d in list(laps.values())[:5]:
         diffs = np.diff(d["time_s"].to_numpy())
-        valid = diffs[(diffs > 0.004) & (diffs < 1.0)]
+        valid = diffs[(diffs > 0.004) & (diffs <= 2.5)]
         if len(valid) > 10:
             dts.append(float(np.median(valid)))
     if not dts:
@@ -1479,6 +1827,18 @@ def load_uploaded_bytes(
                 "ZIP archive contains no supported telemetry logs (.csv, .vbo, .xrk, .xrz, .tsv, .msl, .txt)."
             )
 
+        # Exclude auxiliary lap/car/track summary DB tables in Harry's LapTimer / PTPA multi-CSV ZIP exports
+        summary_table_names = {
+            "laptimerdb.csv", "laptimercardb.csv", "laptimertrackdb.csv",
+            "laptimereventdb.csv", "session_summary.csv", "lap_summary.csv",
+        }
+        if len(member_names) > 1:
+            filtered_members = [
+                n for n in member_names if os.path.basename(n).lower() not in summary_table_names
+            ]
+            if filtered_members:
+                member_names = filtered_members
+
         member_names.sort(
             key=lambda n: (0, int(re.search(r"Lap\s*(\d+)", os.path.basename(n), re.I).group(1)), n)
             if re.search(r"Lap\s*(\d+)", os.path.basename(n), re.I)
@@ -1497,13 +1857,20 @@ def load_uploaded_bytes(
         mappings: List[ChannelMappingInfo] = []
         platform = "Racelogic VBOX (ZIP Archive)"
         auto_lap = 1
-        for idx, member in enumerate(member_names):
-            plat, norm_df, maps, beacons = _parse_single_file_bytes(
-                zf.read(member), os.path.basename(member), channel_overrides=channel_overrides
-            )
-            if idx == 0:
+        last_parse_err: Optional[Exception] = None
+        valid_file_count = 0
+        for member in member_names:
+            try:
+                plat, norm_df, maps, beacons = _parse_single_file_bytes(
+                    zf.read(member), os.path.basename(member), channel_overrides=channel_overrides
+                )
+            except ValueError as err:
+                last_parse_err = err
+                continue
+            if valid_file_count == 0:
                 platform = f"{plat} Archive"
                 mappings = maps
+            valid_file_count += 1
             m_lap = re.search(r"Lap\s*(\d+)", os.path.basename(member), re.I)
             dur_s = float(norm_df["time_s"].iloc[-1] - norm_df["time_s"].iloc[0]) if len(norm_df) > 1 else 0.0
             if not m_lap and dur_s >= 160.0:
@@ -1521,6 +1888,8 @@ def load_uploaded_bytes(
                     laps[lap_num] = norm_df
 
         if not laps:
+            if last_parse_err is not None and valid_file_count == 0:
+                raise last_parse_err
             raise ValueError("No valid telemetry laps (>= 40 samples) found inside ZIP archive.")
 
         hz = _estimate_sample_rate(laps)

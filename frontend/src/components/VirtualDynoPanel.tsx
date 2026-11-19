@@ -119,6 +119,8 @@ export const VirtualDynoPanel: React.FC<VirtualDynoPanelProps> = ({
   const [hoverRpm, setHoverRpm] = useState<number | null>(null);
 
   const { compliance: c, dyno_smooth_50rpm, dyno_bins } = data;
+  const isGpsOnly = Boolean(data.gps_only_mode);
+  const effectiveShowTorque = !isGpsOnly && showTorqueCurve;
   const corrScale = getCorrectionScale(c, correctionMode);
   const activeCf = resolveCorrectionFactor(c, correctionMode);
   const modeMeta = getCorrectionModeMeta(correctionMode);
@@ -189,25 +191,29 @@ export const VirtualDynoPanel: React.FC<VirtualDynoPanelProps> = ({
     return data.wot_scatter_samples.slice(0, 160).map((s) => ({
       ...s,
       whp: Number((s.whp * corrScale).toFixed(1)),
-      wtq_lbft: Number((s.wtq_lbft * corrScale).toFixed(1)),
+      wtq_lbft: s.wtq_lbft !== undefined ? Number((s.wtq_lbft * corrScale).toFixed(1)) : 0,
     }));
   }, [showWotScatter, data.wot_scatter_samples, corrScale]);
 
   const peakPoint = useMemo(() => {
+    const tol = isGpsOnly ? 1 : 25;
     const baseSmooth =
-      enrichedSmooth.find((p) => Math.abs(p.rpm - c.peak_rpm) <= 25) ||
+      enrichedSmooth.find((p) => Math.abs(p.rpm - c.peak_rpm) <= tol) ||
       enrichedSmooth.reduce(
         (best, cur) => (cur.whp > (best?.whp ?? -Infinity) ? cur : best),
         enrichedSmooth[0]
       );
     if (!baseSmooth) return undefined;
-    const matchBin = enrichedBins.find((b) => Math.abs(b.rpm - c.peak_rpm) <= 25);
+    const matchBin = enrichedBins.find((b) => Math.abs(b.rpm - c.peak_rpm) <= (isGpsOnly ? 2.5 : 25));
     const authWhp = Number((c.peak_whp * corrScale).toFixed(1));
-    const authWtq =
-      matchBin?.wtq_lbft !== undefined
-        ? matchBin.wtq_lbft
-        : Number(hpToTorqueLbFt(authWhp, c.peak_rpm).toFixed(1));
-    const authCapWtq = Number(hpToTorqueLbFt(acceptedWhpLimit, c.peak_rpm).toFixed(1));
+    const authWtq = isGpsOnly
+      ? 0
+      : matchBin?.wtq_lbft !== undefined
+      ? matchBin.wtq_lbft
+      : Number(hpToTorqueLbFt(authWhp, c.peak_rpm).toFixed(1));
+    const authCapWtq = isGpsOnly
+      ? 0
+      : Number(hpToTorqueLbFt(acceptedWhpLimit, c.peak_rpm).toFixed(1));
     const baseAtPeak = pinnedBaseline
       ? sampleBaselineAtRpm(pinnedBaseline.dyno_smooth_50rpm, c.peak_rpm, baseCorrScale)
       : null;
@@ -230,6 +236,7 @@ export const VirtualDynoPanel: React.FC<VirtualDynoPanelProps> = ({
   }, [
     enrichedSmooth,
     enrichedBins,
+    isGpsOnly,
     c.peak_rpm,
     c.peak_whp,
     c.peak_bhp_rounded,
@@ -285,14 +292,14 @@ export const VirtualDynoPanel: React.FC<VirtualDynoPanelProps> = ({
     for (const p of enrichedSmooth) {
       minVal = Math.min(minVal, p.whp_ci_low, p.whp);
       maxVal = Math.max(maxVal, p.whp_ci_high, p.whp);
-      if (showTorqueCurve || teamTorqueMode) {
+      if (effectiveShowTorque || (!isGpsOnly && teamTorqueMode)) {
         minVal = Math.min(minVal, p.wtq_lbft);
         maxVal = Math.max(maxVal, p.wtq_lbft);
       }
       if (showCrankBhp && !teamTorqueMode) {
         maxVal = Math.max(maxVal, p.bhp);
       }
-      if (teamTorqueMode) {
+      if (teamTorqueMode && !isGpsOnly) {
         minVal = Math.min(minVal, p.cap_wtq_lbft);
         maxVal = Math.max(maxVal, p.cap_wtq_lbft, acceptedWhpLimit * 1.04);
       }
@@ -300,7 +307,7 @@ export const VirtualDynoPanel: React.FC<VirtualDynoPanelProps> = ({
         minVal = Math.min(minVal, p.baseWhp);
         maxVal = Math.max(maxVal, p.baseWhp);
       }
-      if ((showTorqueCurve || teamTorqueMode) && p.baseWtq !== null) {
+      if ((effectiveShowTorque || (!isGpsOnly && teamTorqueMode)) && p.baseWtq !== null) {
         minVal = Math.min(minVal, p.baseWtq);
         maxVal = Math.max(maxVal, p.baseWtq);
       }
@@ -313,7 +320,7 @@ export const VirtualDynoPanel: React.FC<VirtualDynoPanelProps> = ({
     const floor = Math.max(0, Math.floor((minVal - 15) / 20) * 20);
     const ceil = Math.max(floor + 60, Math.ceil((maxVal + 15) / 20) * 20);
     return [floor, ceil];
-  }, [enrichedSmooth, scaledScatter, showTorqueCurve, showCrankBhp, teamTorqueMode, acceptedWhpLimit]);
+  }, [enrichedSmooth, scaledScatter, effectiveShowTorque, isGpsOnly, showCrankBhp, teamTorqueMode, acceptedWhpLimit]);
 
   const has5252Crossover = useMemo(() => {
     if (!enrichedSmooth.length) return false;
@@ -355,8 +362,15 @@ export const VirtualDynoPanel: React.FC<VirtualDynoPanelProps> = ({
             <h3 className="text-lg sm:text-xl font-bold text-[#F8FAFC]">
               {teamTorqueMode
                 ? 'Cap Optimizer — Wheel HP, Torque & Headroom Envelope'
+                : isGpsOnly
+                ? 'Wheel Horsepower vs. Road Speed (GPS-Only Dyno)'
                 : 'Wheel Horsepower & Torque Dyno'}
             </h3>
+            {isGpsOnly && (
+              <span className="text-xs font-mono font-semibold px-2.5 py-0.5 rounded-full bg-sky-500/15 border border-sky-500/35 text-sky-300">
+                GPS-ONLY MODE
+              </span>
+            )}
             <span className="text-xs font-mono font-semibold px-2.5 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/35 text-amber-300">
               {modeMeta.fullName} ({resolveCorrectionFactor(c, correctionMode).toFixed(3)}x)
             </span>
@@ -402,7 +416,7 @@ export const VirtualDynoPanel: React.FC<VirtualDynoPanelProps> = ({
                   officialView === 'table' ? 'bg-[#1E293B] text-[#F1F5F9]' : 'text-[#94A3B8] hover:text-white'
                 }`}
               >
-                RPM Table
+                {isGpsOnly ? 'Speed Table' : 'RPM Table'}
               </button>
             </div>
           ) : (
@@ -508,7 +522,7 @@ export const VirtualDynoPanel: React.FC<VirtualDynoPanelProps> = ({
         <div className="mb-3.5 rounded-xl border border-slate-800 bg-[#0A0E15] p-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex flex-wrap items-center gap-3">
-              {!teamTorqueMode && officialView === 'chart' && (
+              {!teamTorqueMode && !isGpsOnly && officialView === 'chart' && (
                 <label className="flex items-center gap-2 text-sm text-[#CBD5E1] cursor-pointer select-none px-3 py-1.5 rounded-lg bg-[#0C1017] border border-[#2C3A4E]">
                   <input
                     type="checkbox"
@@ -662,9 +676,17 @@ export const VirtualDynoPanel: React.FC<VirtualDynoPanelProps> = ({
             </span>
 
             <span>
-              <span className="text-[#94A3B8]">RPM:</span>{' '}
-              <strong className="text-[#F8FAFC]">{readoutPt.rpm.toLocaleString()}</strong>{' '}
-              <span className="text-[#64748B]">(~{readoutMph4.toFixed(0)} mph in 4th)</span>
+              <span className="text-[#94A3B8]">{isGpsOnly ? 'Speed:' : 'RPM:'}</span>{' '}
+              <strong className="text-[#F8FAFC]">
+                {readoutPt.rpm.toLocaleString()}
+                {isGpsOnly ? ' mph' : ''}
+              </strong>
+              {!isGpsOnly && (
+                <>
+                  {' '}
+                  <span className="text-[#64748B]">(~{readoutMph4.toFixed(0)} mph in 4th)</span>
+                </>
+              )}
             </span>
 
             <span>
@@ -682,20 +704,22 @@ export const VirtualDynoPanel: React.FC<VirtualDynoPanelProps> = ({
               )}
             </span>
 
-            <span>
-              <span className="text-[#94A3B8]">Torque:</span>{' '}
-              <strong className="text-sky-300">{readoutPt.wtq_lbft.toFixed(1)} lb-ft</strong>
-              {readoutPt.deltaWtq !== null && (
-                <span
-                  className={`ml-1.5 font-semibold ${
-                    readoutPt.deltaWtq >= 0 ? 'text-emerald-400' : 'text-rose-400'
-                  }`}
-                >
-                  ({readoutPt.deltaWtq >= 0 ? '+' : ''}
-                  {readoutPt.deltaWtq.toFixed(1)})
-                </span>
-              )}
-            </span>
+            {!isGpsOnly && (
+              <span>
+                <span className="text-[#94A3B8]">Torque:</span>{' '}
+                <strong className="text-sky-300">{readoutPt.wtq_lbft.toFixed(1)} lb-ft</strong>
+                {readoutPt.deltaWtq !== null && (
+                  <span
+                    className={`ml-1.5 font-semibold ${
+                      readoutPt.deltaWtq >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                    }`}
+                  >
+                    ({readoutPt.deltaWtq >= 0 ? '+' : ''}
+                    {readoutPt.deltaWtq.toFixed(1)})
+                  </span>
+                )}
+              </span>
+            )}
 
             <span className="hidden lg:inline">
               <span className="text-[#94A3B8]">95% CI:</span>{' '}
@@ -760,20 +784,20 @@ export const VirtualDynoPanel: React.FC<VirtualDynoPanelProps> = ({
                 data={enrichedSmooth}
                 onMouseMove={handleChartMouseMove}
                 onMouseLeave={handleChartMouseLeave}
-                margin={{ top: 10, right: showTorqueCurve ? 12 : 18, bottom: 8, left: 2 }}
+                margin={{ top: 10, right: effectiveShowTorque ? 12 : 18, bottom: 8, left: 2 }}
               >
                 <CartesianGrid stroke="#1E293B" strokeDasharray="3 3" />
                 <XAxis
                   dataKey="rpm"
                   type="number"
-                  domain={['dataMin - 100', 'dataMax + 100']}
-                  tickFormatter={(v) => `${v}`}
+                  domain={isGpsOnly ? ['dataMin - 2', 'dataMax + 2'] : ['dataMin - 100', 'dataMax + 100']}
+                  tickFormatter={(v) => (isGpsOnly ? `${v} mph` : `${v}`)}
                   stroke="#94A3B8"
                   tick={{ fontSize: 13, fontFamily: 'JetBrains Mono' }}
                 />
                 <YAxis
                   yAxisId="hp"
-                  domain={showTorqueCurve ? sharedDualDomain : ['auto', 'auto']}
+                  domain={effectiveShowTorque ? sharedDualDomain : ['auto', 'auto']}
                   stroke="#F59E0B"
                   tick={{ fontSize: 13, fontFamily: 'JetBrains Mono' }}
                   width={54}
@@ -785,7 +809,7 @@ export const VirtualDynoPanel: React.FC<VirtualDynoPanelProps> = ({
                     fontSize: 12,
                   }}
                 />
-                {showTorqueCurve && (
+                {effectiveShowTorque && (
                   <YAxis
                     yAxisId="tq"
                     orientation="right"
@@ -813,7 +837,7 @@ export const VirtualDynoPanel: React.FC<VirtualDynoPanelProps> = ({
                 />
 
                 {/* Classic 5,252 RPM WHP = Torque Crossover Reference */}
-                {showTorqueCurve && has5252Crossover && (
+                {effectiveShowTorque && has5252Crossover && (
                   <ReferenceLine
                     yAxisId="hp"
                     x={5252}
@@ -857,7 +881,7 @@ export const VirtualDynoPanel: React.FC<VirtualDynoPanelProps> = ({
                 />
 
                 {/* Torque Repeatability Range Shaded Area */}
-                {showTorqueCurve && (
+                {effectiveShowTorque && (
                   <Area
                     yAxisId="tq"
                     type="monotone"
@@ -906,7 +930,7 @@ export const VirtualDynoPanel: React.FC<VirtualDynoPanelProps> = ({
                       connectNulls
                       isAnimationActive={false}
                     />
-                    {showTorqueCurve && (
+                    {effectiveShowTorque && (
                       <Line
                         yAxisId="tq"
                         type="monotone"
@@ -939,7 +963,7 @@ export const VirtualDynoPanel: React.FC<VirtualDynoPanelProps> = ({
                 )}
 
                 {/* Wheel Torque Curve (Equal Co-Star) */}
-                {showTorqueCurve && (
+                {effectiveShowTorque && (
                   <Line
                     yAxisId="tq"
                     type="monotone"
@@ -965,7 +989,7 @@ export const VirtualDynoPanel: React.FC<VirtualDynoPanelProps> = ({
                 />
 
                 {/* Peak Wheel Torque Marker */}
-                {showTorqueCurve && peakTorquePoint && (
+                {effectiveShowTorque && peakTorquePoint && (
                   <ReferenceDot
                     yAxisId="tq"
                     x={peakTorquePoint.rpm}
@@ -1011,7 +1035,7 @@ export const VirtualDynoPanel: React.FC<VirtualDynoPanelProps> = ({
                   tableGranularity === '250rpm' ? 'bg-[#1E293B] text-[#F1F5F9]' : 'text-[#94A3B8]'
                 }`}
               >
-                250-RPM Bins
+                {isGpsOnly ? '5-mph Bins' : '250-RPM Bins'}
               </button>
               <button
                 type="button"
@@ -1020,7 +1044,7 @@ export const VirtualDynoPanel: React.FC<VirtualDynoPanelProps> = ({
                   tableGranularity === '50rpm' ? 'bg-[#1E293B] text-[#F1F5F9]' : 'text-[#94A3B8]'
                 }`}
               >
-                50-RPM Grid
+                {isGpsOnly ? '1-mph Grid' : '50-RPM Grid'}
               </button>
             </div>
           </div>
@@ -1029,24 +1053,29 @@ export const VirtualDynoPanel: React.FC<VirtualDynoPanelProps> = ({
             <table className="w-full text-left border-collapse text-xs font-mono">
               <thead className="sticky top-0 bg-[#141B26] text-[#94A3B8] border-b border-[#2C3A4E]">
                 <tr>
-                  <th className="py-2 px-3">Engine RPM</th>
+                  <th className="py-2 px-3">{isGpsOnly ? 'Road Speed' : 'Engine RPM'}</th>
                   <th className="py-2 px-3">Wheel HP</th>
-                  <th className="py-2 px-3">Wheel Torque</th>
-                  {pinnedBaseline && <th className="py-2 px-3">&Delta;WHP / &Delta;TQ</th>}
+                  {!isGpsOnly && <th className="py-2 px-3">Wheel Torque</th>}
+                  {pinnedBaseline && (
+                    <th className="py-2 px-3">{isGpsOnly ? 'ΔWHP' : 'ΔWHP / ΔTQ'}</th>
+                  )}
                   <th className="py-2 px-3">WHP 95% CI</th>
-                  <th className="py-2 px-3">Torque 95% CI</th>
+                  {!isGpsOnly && <th className="py-2 px-3">Torque 95% CI</th>}
                   <th className="py-2 px-3">Est. Crank</th>
-                  <th className="py-2 px-3">4th Gear MPH</th>
+                  {!isGpsOnly && <th className="py-2 px-3">4th Gear MPH</th>}
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#1A2230]">
                 {(tableGranularity === '250rpm' ? enrichedBins : enrichedSmooth).map((row) => {
                   const isPeakWhp =
                     peakPoint &&
-                    (tableGranularity === '250rpm'
+                    (isGpsOnly
+                      ? Math.abs(row.rpm - peakPoint.rpm) <= (tableGranularity === '250rpm' ? 2 : 0.5)
+                      : tableGranularity === '250rpm'
                       ? Math.abs(row.rpm - peakPoint.rpm) <= 10
                       : Math.abs(row.rpm - peakPoint.rpm) <= 25);
                   const isPeakWtq =
+                    !isGpsOnly &&
                     peakTorquePoint &&
                     (tableGranularity === '250rpm'
                       ? Math.abs(row.rpm - peakTorquePoint.rpm) <= 10
@@ -1069,15 +1098,18 @@ export const VirtualDynoPanel: React.FC<VirtualDynoPanelProps> = ({
                     >
                       <td className="py-1.5 px-3 font-semibold whitespace-nowrap">
                         {row.rpm.toLocaleString()}
+                        {isGpsOnly ? ' mph' : ''}
                         {isPeakWhp ? ' • PK HP' : ''}
                         {isPeakWtq ? ' • PK TQ' : ''}
                       </td>
                       <td className="py-1.5 px-3 font-bold text-amber-400 whitespace-nowrap">
                         {row.whp.toFixed(1)} WHP
                       </td>
-                      <td className="py-1.5 px-3 font-bold text-sky-300 whitespace-nowrap">
-                        {row.wtq_lbft.toFixed(1)} lb-ft
-                      </td>
+                      {!isGpsOnly && (
+                        <td className="py-1.5 px-3 font-bold text-sky-300 whitespace-nowrap">
+                          {row.wtq_lbft.toFixed(1)} lb-ft
+                        </td>
+                      )}
                       {pinnedBaseline && (
                         <td
                           className={`py-1.5 px-3 font-semibold whitespace-nowrap ${
@@ -1088,7 +1120,11 @@ export const VirtualDynoPanel: React.FC<VirtualDynoPanelProps> = ({
                                 : 'text-rose-400'
                           }`}
                         >
-                          {dWhp === null || dWtq === null
+                          {dWhp === null
+                            ? '—'
+                            : isGpsOnly
+                            ? `${dWhp >= 0 ? '+' : ''}${dWhp.toFixed(1)} HP`
+                            : dWtq === null
                             ? '—'
                             : `${dWhp >= 0 ? '+' : ''}${dWhp.toFixed(1)} HP / ${dWtq >= 0 ? '+' : ''}${dWtq.toFixed(1)} lb-ft`}
                         </td>
@@ -1096,15 +1132,21 @@ export const VirtualDynoPanel: React.FC<VirtualDynoPanelProps> = ({
                       <td className="py-1.5 px-3 text-[#94A3B8] whitespace-nowrap">
                         [{row.whp_ci_low.toFixed(1)}, {row.whp_ci_high.toFixed(1)}]
                       </td>
-                      <td className="py-1.5 px-3 text-[#94A3B8] whitespace-nowrap">
-                        [{row.wtq_ci_low.toFixed(1)}, {row.wtq_ci_high.toFixed(1)}]
-                      </td>
+                      {!isGpsOnly && (
+                        <td className="py-1.5 px-3 text-[#94A3B8] whitespace-nowrap">
+                          [{row.wtq_ci_low.toFixed(1)}, {row.wtq_ci_high.toFixed(1)}]
+                        </td>
+                      )}
                       <td className="py-1.5 px-3 text-[#E2E8F0] whitespace-nowrap">
-                        {row.bhp.toFixed(0)} BHP / {row.ctq_lbft.toFixed(0)} lb-ft
+                        {isGpsOnly
+                          ? `${row.bhp.toFixed(0)} BHP`
+                          : `${row.bhp.toFixed(0)} BHP / ${row.ctq_lbft.toFixed(0)} lb-ft`}
                       </td>
-                      <td className="py-1.5 px-3 text-[#94A3B8] whitespace-nowrap">
-                        {estimate4thGearMph(row.rpm, data).toFixed(0)} mph
-                      </td>
+                      {!isGpsOnly && (
+                        <td className="py-1.5 px-3 text-[#94A3B8] whitespace-nowrap">
+                          {estimate4thGearMph(row.rpm, data).toFixed(0)} mph
+                        </td>
+                      )}
                     </tr>
                   );
                 })}

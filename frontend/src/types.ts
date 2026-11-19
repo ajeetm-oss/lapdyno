@@ -55,6 +55,121 @@ export function getTireCompoundOption(
   return TIRE_COMPOUND_OPTIONS.find((opt) => opt.value === compound);
 }
 
+export type VehicleCategory =
+  | 'mid_engine_compact'
+  | 'sports_coupe'
+  | 'sedan_hatch'
+  | 'open_top_roadster'
+  | 'prototype_open_wheel'
+  | 'catalog_preset';
+
+export type CustomVehicleCategory = Exclude<VehicleCategory, 'catalog_preset'>;
+
+export interface VehicleCategoryOption {
+  value: CustomVehicleCategory;
+  label: string;
+  shortLabel: string;
+  cdaRefM2: number;
+  frontalAreaM2: number;
+  drivetrainLossPct: number;
+  fuelTankLbs: number;
+  defaultClass: string;
+  defaultModFactor: number;
+  examples: string;
+}
+
+export const VEHICLE_CATEGORY_OPTIONS: VehicleCategoryOption[] = [
+  {
+    value: 'mid_engine_compact',
+    label: 'Lightweight Mid-Engine / Compact Sports',
+    shortLabel: 'Mid-Engine / Compact',
+    cdaRefM2: 0.65,
+    frontalAreaM2: 1.78,
+    drivetrainLossPct: 13.0,
+    fuelTankLbs: 70.0,
+    defaultClass: 'ST4',
+    defaultModFactor: 0.0,
+    examples: 'Lotus Elise/Exige, Alfa 4C, MR2, Cayman/Boxster',
+  },
+  {
+    value: 'sports_coupe',
+    label: 'Sports Coupe / GT',
+    shortLabel: 'Sports Coupe / GT',
+    cdaRefM2: 0.735,
+    frontalAreaM2: 2.06,
+    drivetrainLossPct: 14.0,
+    fuelTankLbs: 100.0,
+    defaultClass: 'ST3',
+    defaultModFactor: 0.0,
+    examples: 'Supra, Mustang, Camaro, M2/M4, 911, 350Z/370Z',
+  },
+  {
+    value: 'sedan_hatch',
+    label: 'Sport Sedan / Hot Hatch',
+    shortLabel: 'Sedan / Hot Hatch',
+    cdaRefM2: 0.765,
+    frontalAreaM2: 2.18,
+    drivetrainLossPct: 14.5,
+    fuelTankLbs: 90.0,
+    defaultClass: 'ST4',
+    defaultModFactor: 0.2,
+    examples: 'Civic Type R, WRX STI, Evo, Golf R/GTI, Elantra N',
+  },
+  {
+    value: 'open_top_roadster',
+    label: 'Open-Top Roadster / Convertible',
+    shortLabel: 'Open-Top Roadster',
+    cdaRefM2: 0.74,
+    frontalAreaM2: 1.82,
+    drivetrainLossPct: 13.5,
+    fuelTankLbs: 75.0,
+    defaultClass: 'ST5',
+    defaultModFactor: 0.3,
+    examples: 'Open-top Miata/S2000/Boxster, Caterham, Exocet',
+  },
+  {
+    value: 'prototype_open_wheel',
+    label: 'Track Prototype / Radical / Open-Wheel',
+    shortLabel: 'Prototype / Open-Wheel',
+    cdaRefM2: 0.82,
+    frontalAreaM2: 1.55,
+    drivetrainLossPct: 11.5,
+    fuelTankLbs: 65.0,
+    defaultClass: 'ST1',
+    defaultModFactor: -0.6,
+    examples: 'Radical SR3/SR8, Rush SR, Spec Racer Ford, Formula',
+  },
+];
+
+export function getVehicleCategoryOption(
+  category?: string | null
+): VehicleCategoryOption | undefined {
+  return VEHICLE_CATEGORY_OPTIONS.find((opt) => opt.value === category);
+}
+
+export function buildCustomChassisProfile(
+  baseOther: ChassisProfile,
+  customMakeModel?: string | null,
+  customVehicleCategory?: string | null
+): ChassisProfile {
+  const catOpt = getVehicleCategoryOption(customVehicleCategory);
+  const cleanedModel = (customMakeModel || '').trim().slice(0, 120);
+  return {
+    ...baseOther,
+    id: 'other',
+    car_number: 'OTH',
+    name: cleanedModel || 'Other (Unlisted Vehicle)',
+    make_model: cleanedModel || 'Unlisted Vehicle',
+    default_class: catOpt ? catOpt.defaultClass : baseOther.default_class,
+    default_mod_factor: catOpt ? catOpt.defaultModFactor : baseOther.default_mod_factor,
+    cda_ref_m2: catOpt ? catOpt.cdaRefM2 : baseOther.cda_ref_m2,
+    drivetrain_loss_pct: catOpt ? catOpt.drivetrainLossPct : baseOther.drivetrain_loss_pct,
+    fuel_tank_lbs: catOpt ? catOpt.fuelTankLbs : baseOther.fuel_tank_lbs,
+    declared_gear_ratios: {},
+    default_cda_bound_pct: 0.18,
+  };
+}
+
 export interface ChassisProfile {
   id: string;
   car_number: string;
@@ -244,7 +359,7 @@ export interface WotScatterSample {
   rpm: number;
   p_spec_w_kg: number;
   whp: number;
-  wtq_lbft: number;
+  wtq_lbft?: number;
   gear: number;
   lap: number;
 }
@@ -335,6 +450,7 @@ export interface AnalysisResponse {
   track_map: TrackMapStation[];
   laps: LapSummary[];
   anticheat_gates: AntiCheatGateResult[];
+  gps_only_mode?: boolean;
 }
 
 export interface ChannelOverrideSpec {
@@ -364,6 +480,8 @@ export interface SolveParams {
   cda_override_m2?: number | null;
   cda_bound_pct?: number;
   vision_override_label?: string | null;
+  custom_make_model?: string | null;
+  custom_vehicle_category?: VehicleCategory | null;
   channel_overrides?: Record<string, ChannelOverrideSpec>;
 }
 
@@ -422,6 +540,10 @@ export interface VisionPriorAssessment {
   chassis_match_summary?: string;
   expected_make_model?: string;
   detected_make_model?: string;
+  open_identification_mode?: boolean;
+  matched_catalog_chassis_id?: string | null;
+  inferred_vehicle_category?: CustomVehicleCategory;
+  make_model_identified?: boolean;
   photo_viewpoints?: VisionPhotoViewpoint[];
   occluded_feature_ids?: string[];
 }
