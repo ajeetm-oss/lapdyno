@@ -1,0 +1,98 @@
+"""Paddock server tests: storage, inbox assignment, drop upload, outbox gate, CSV export."""
+
+import importlib
+import os
+import time
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+
+@pytest.fixture()
+def client(tmp_path, monkeypatch):
+    monkeypatch.setenv("PADDOCK_DATA_DIR", str(tmp_path / "data"))
+    import paddock.server as srv
+
+    srv = importlib.reload(srv)
+    watch = tmp_path / "watch"
+    watch.mkdir()
+    c = TestClient(srv.app)
+    c.put("/api/paddock/event", json={"watch_folders": [str(watch)], "drop_pin": "0105"})
+    c.watch = watch  # type: ignore[attr-defined]
+    return c
+
+
+def test_checkin_and_update(client):
+    r = client.post("/api/paddock/cars", json={"car_number": "46", "driver_name": "Tony Rodriguez", "email": "t@x.com", "consent": True})
+    assert r.status_code == 200
+    car = r.json()
+    assert car["car_number"] == "46"
+    r = client.put(f"/api/paddock/cars/{car['id']}", json={"weight_lbs": 3150, "id": "hack"})
+    assert r.json()["weight_lbs"] == 3150 and r.json()["id"] == car["id"]
+    assert len(client.get("/api/paddock/cars").json()) == 1
+
+
+def test_watch_folder_assign_and_half_written_guard(client):
+    car = client.post("/api/paddock/cars", json={"car_number": "7", "driver_name": "A"}).json()
+    f = client.watch / "Spec E46_Thunderhill East_Race.xrk"
+    f.write_bytes(b"\x00" * 5000)
+    items = client.get("/api/paddock/inbox").json()["items"]
+    assert len(items) == 1 and items[0]["stable"] is False  # just written
+    old = time.time() - 60
+    os.utime(f, (old, old))
+    items = client.get("/api/paddock/inbox").json()["items"]
+    assert items[0]["stable"] is True
+    r = client.post("/api/paddock/inbox/assign", json={"key": items[0]["key"], "car_id": car["id"]})
+    assert r.status_code == 200
+    car2 = r.json()["car"]
+    assert car2["selected_files"] == [f.name]
+    assert f.exists()  # watch-folder files are copied, never moved
+    assert client.get("/api/paddock/inbox").json()["items"][0]["assigned_to"] == car["id"]
+    dl = client.get(f"/api/paddock/cars/{car['id']}/files/{f.name}")
+    assert dl.status_code == 200 and len(dl.content) == 5000
+
+
+def test_drop_upload_pin_and_filter(client):
+    files = {"files": ("session.csv", b"a,b\n" * 1000, "text/csv")}
+    assert client.post("/api/paddock/inbox/upload", data={"car_number": "12", "pin": "bad"}, files=files).status_code == 403
+    files = {"files": ("session.csv", b"a,b\n" * 1000, "text/csv")}
+    r = client.post("/api/paddock/inbox/upload", data={"car_number": "12", "pin": "0105"}, files=files)
+    assert r.status_code == 200 and r.json()["saved"] == ["car12_session.csv"]
+    files = {"files": ("movie.mp4", b"x" * 10, "video/mp4")}
+    assert client.post("/api/paddock/inbox/upload", data={"car_number": "12", "pin": "0105"}, files=files).status_code == 400
+    names = [i["name"] for i in client.get("/api/paddock/inbox").json()["items"]]
+    assert "car12_session.csv" in names
+
+
+def test_path_traversal_names_are_sanitized(client):
+    car = client.post("/api/paddock/cars", json={"car_number": "1", "driver_name": "B"}).json()
+    files = {"files": ("../../evil.csv", b"x" * 3000, "text/csv")}
+    r = client.post(f"/api/paddock/cars/{car['id']}/files", files=files)
+    assert r.json()["added"][0]["name"] == "evil.csv"
+
+
+def test_outbox_requires_review_and_email(client):
+    car = client.post("/api/paddock/cars", json={"car_number": "9", "driver_name": "C", "email": "c@x.com", "consent": True}).json()
+    r = client.post(f"/api/paddock/cars/{car['id']}/outbox", json={"subject": "s", "body_md": "b"})
+    assert r.status_code == 400
+    client.put(f"/api/paddock/cars/{car['id']}", json={"review": {"status": "ok", "notes": ""}})
+    r = client.post(f"/api/paddock/cars/{car['id']}/outbox", json={"subject": "s", "body_md": "b"})
+    assert r.status_code == 200 and r.json()["to"] == "c@x.com"
+    assert client.get(f"/api/paddock/cars/{car['id']}").json()["email_status"] == "ready"
+    assert len(client.get("/api/paddock/outbox").json()) == 1
+
+
+def test_export_csv_and_backup(client, tmp_path):
+    car = client.post("/api/paddock/cars", json={"car_number": "3", "driver_name": "D"}).json()
+    client.put(f"/api/paddock/cars/{car['id']}", json={
+        "dyno": {"correction": "std", "pulls": [{"whp": 250}, {"whp": 252.5}]},
+        "result": {"peak_whp": 255.0},
+        "comparison": {"delta_whp": 2.5, "delta_pct": 0.99, "flagged": False},
+    })
+    csv_text = client.get("/api/paddock/export.csv").text
+    assert "252.5" in csv_text and "255.0" in csv_text
+    dest = tmp_path / "usb"
+    dest.mkdir()
+    r = client.post("/api/paddock/backup", json={"dest": str(dest)})
+    assert r.status_code == 200 and Path(r.json()["path"]).exists()

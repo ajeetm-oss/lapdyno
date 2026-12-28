@@ -1,0 +1,4 @@
+# Paddock server only — no numpy/scipy needed (all solving happens in the browser).
+fastapi>=0.110
+uvicorn>=0.27
+python-multipart>=0.0.9

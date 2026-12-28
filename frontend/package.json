@@ -8,6 +8,7 @@
     "build": "tsc -b && vite build",
     "build:hosting": "npm run build && rm -rf ../docs/assets && cp -R dist/* ../docs/ && cp dist/index.html ../docs/404.html",
     "deploy:firebase": "npm run build:hosting && cd .. && npx -y firebase-tools@latest deploy --only hosting",
+    "build:paddock": "tsc -b && vite build --mode paddock",
     "lint": "oxlint",
     "preview": "vite preview"
   },

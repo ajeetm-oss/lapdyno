@@ -1,0 +1,296 @@
+/**
+ * Paddock solving: always uses the in-browser TypeScript engine (never the Python backend),
+ * so every number in the WTCC comparison comes from the same engine as lapdyno.web.app.
+ */
+import { generateDynoSheetPdfBytes } from '../dynoSheetPdf';
+import { getCorrectionModeMeta, getCorrectionScale, resolveCorrectionFactor } from '../exportDynoCsv';
+import {
+  expandUploadedTelemetryFiles,
+  getOfflineCatalog,
+  MIN_WOT_DURATION_S,
+  parseAndSolveUploadedFile,
+} from '../offlineEngine';
+import type { AnalysisResponse, ChassisProfile, CorrectionDisplayMode, SolveParams } from '../types';
+import { getVehicleCategoryOption } from '../types';
+import { recognizeWeatherAndCircuitFromFile } from '../weatherCircuitEngine';
+import { paddockApi } from './paddockApi';
+import type {
+  PaddockCar,
+  PaddockComparison,
+  PaddockEvent,
+  PaddockResult,
+  PaddockWeather,
+} from './paddockTypes';
+import { bestDynoPull } from './paddockTypes';
+
+export function catalogChassis(): ChassisProfile[] {
+  return getOfflineCatalog().chassis_list.filter((c) => c.id !== 'other');
+}
+
+export function vehicleLabel(car: PaddockCar): string {
+  const v = car.vehicle || {};
+  if (v.mode === 'stock' && v.stock) return v.stock.makeModel;
+  if (v.mode === 'catalog' && v.chassis_id) {
+    const c = catalogChassis().find((x) => x.id === v.chassis_id);
+    return c?.make_model || c?.name || v.chassis_id;
+  }
+  return '';
+}
+
+/** Problems that block a solve, in plain words. */
+export function solveBlockers(car: PaddockCar): string[] {
+  const out: string[] = [];
+  if (!car.selected_files?.length) out.push('Attach a logger file');
+  if (!car.vehicle?.mode) out.push('Pick the car model');
+  if (!car.tires) out.push('Pick tires');
+  if (!car.weight_lbs || car.weight_lbs < 1200 || car.weight_lbs > 5500) out.push('Enter weight with driver');
+  return out;
+}
+
+export function buildSolveParams(car: PaddockCar, weather: PaddockWeather): Omit<SolveParams, 'preset_id' | 'use_last_upload'> {
+  const v = car.vehicle;
+  const base: Omit<SolveParams, 'preset_id' | 'use_last_upload'> = {
+    chassis_id: 'bmw_e36_e46_m3',
+    target_class: 'ST4',
+    scale_weight_lbs: Number(car.weight_lbs),
+    mod_factor: 0,
+    ambient_temp_f: Number(weather.ambient_temp_f),
+    baro_inhg: Number(weather.baro_inhg),
+    humidity_pct: Number(weather.humidity_pct ?? 40),
+    wind_speed_mph: Number(weather.wind_speed_mph ?? 0),
+    wind_dir_deg: weather.wind_dir_deg ?? null,
+    lap_window_mode: 'all',
+    lap_range_start: null,
+    lap_range_end: null,
+    filing_mode: 'nasa_6pt',
+    bound_cda_prior: true,
+    use_dynamic_fuel_mass: true,
+    tire_compound: car.tires || undefined,
+    cda_override_m2: null,
+    cda_bound_pct: 0.14,
+    vision_override_label: null,
+    custom_make_model: null,
+    custom_vehicle_category: null,
+    custom_drivetrain_loss_pct: null,
+    custom_fuel_tank_lbs: null,
+  };
+  if (v.mode === 'catalog' && v.chassis_id) {
+    const c = catalogChassis().find((x) => x.id === v.chassis_id);
+    if (c) {
+      base.chassis_id = c.id;
+      base.target_class = c.default_class;
+      base.mod_factor = c.default_mod_factor;
+      base.cda_bound_pct = c.default_cda_bound_pct ?? 0.14;
+    }
+  } else if (v.mode === 'stock' && v.stock) {
+    const cat = getVehicleCategoryOption(v.stock.category);
+    base.chassis_id = 'other';
+    base.target_class = cat?.defaultClass || 'ST4';
+    base.mod_factor = cat?.defaultModFactor ?? 0;
+    base.cda_override_m2 = v.stock.cdaM2;
+    base.cda_bound_pct = 0.1;
+    base.vision_override_label = `Stock Spec: ${v.stock.makeModel}`;
+    base.custom_make_model = v.stock.makeModel;
+    base.custom_vehicle_category = v.stock.category;
+    base.custom_drivetrain_loss_pct = v.stock.drivetrainLossPct;
+    base.custom_fuel_tank_lbs = v.stock.fuelTankLbs;
+  }
+  return base;
+}
+
+export function weatherComplete(w: PaddockWeather | undefined): boolean {
+  return Boolean(w && Number(w.ambient_temp_f) > -20 && Number(w.baro_inhg) > 20 && Number(w.baro_inhg) < 32);
+}
+
+async function loadTelemetryFile(car: PaddockCar): Promise<File> {
+  const files = await Promise.all(car.selected_files.map((n) => paddockApi.fetchCarFile(car.id, n)));
+  // Handles .zip archives, per-lap VBOX CSVs (stitched into one session) and MoTeC .ld + .ldx pairs.
+  const expanded = await expandUploadedTelemetryFiles(files);
+  if (!expanded.files.length) throw new Error('No readable telemetry in the selected file(s).');
+  return expanded.files[0];
+}
+
+export async function autoWeatherForCar(car: PaddockCar): Promise<{ weather: PaddockWeather; sessionTime: string; sessionDate: string | null }> {
+  const file = await loadTelemetryFile(car);
+  const rec = await recognizeWeatherAndCircuitFromFile(file);
+  if (!rec) throw new Error('Could not read GPS position / time from this file. Enter track weather by hand.');
+  return {
+    weather: {
+      ambient_temp_f: Number(rec.ambient_temp_f.toFixed(1)),
+      baro_inhg: Number(rec.baro_inhg.toFixed(2)),
+      humidity_pct: Math.round(rec.humidity_pct),
+      wind_speed_mph: rec.wind_mph != null ? Number(rec.wind_mph.toFixed(1)) : 0,
+      wind_dir_deg: rec.wind_dir_deg ?? null,
+      source: 'auto',
+      source_label: `${rec.source_badge || 'Auto'} · ${rec.circuit_name || ''} ${rec.session_time_label || ''}`.trim(),
+    },
+    sessionTime: rec.session_time_label || '',
+    sessionDate: rec.session_local_ymd ?? (rec.session_timestamp_utc ? rec.session_timestamp_utc.slice(0, 10) : null),
+  };
+}
+
+export interface SolveOutcome {
+  analysis: AnalysisResponse;
+  result: PaddockResult;
+  comparison: PaddockComparison | null;
+  weather: PaddockWeather;
+}
+
+export function correctionFor(car: PaddockCar, ev: PaddockEvent | null): CorrectionDisplayMode {
+  return car.dyno?.correction || ev?.default_correction || 'sae_j1349';
+}
+
+export function computeComparison(car: PaddockCar, result: PaddockResult, ev: PaddockEvent | null): PaddockComparison | null {
+  const best = bestDynoPull(car.dyno);
+  if (!best) return null;
+  const dynoWhp = Number(best.whp);
+  const delta = result.peak_whp - dynoWhp;
+  const pct = (delta / dynoWhp) * 100;
+  const six = Number(car.dyno?.six_pt_whp);
+  const threshold = ev?.flag_threshold_pct ?? 5;
+  return {
+    dyno_best_whp: dynoWhp,
+    delta_whp: Number(delta.toFixed(1)),
+    delta_pct: Number(pct.toFixed(2)),
+    six_pt_delta_pct: six > 0 ? Number((((result.six_pt_whp - six) / six) * 100).toFixed(2)) : null,
+    flagged: Math.abs(pct) > threshold,
+    threshold_pct: threshold,
+  };
+}
+
+export async function solveCar(car: PaddockCar, ev: PaddockEvent | null): Promise<SolveOutcome> {
+  const blockers = solveBlockers(car);
+  if (blockers.length) throw new Error(blockers.join(' · '));
+  const file = await loadTelemetryFile(car);
+
+  let weather = car.track_weather || {};
+  let sessionTime = '';
+  let sessionDate: string | null = null;
+  try {
+    const rec = await recognizeWeatherAndCircuitFromFile(file);
+    if (rec) {
+      sessionTime = rec.session_time_label || '';
+      sessionDate = rec.session_local_ymd ?? (rec.session_timestamp_utc ? rec.session_timestamp_utc.slice(0, 10) : null);
+      if (!weatherComplete(weather)) {
+        weather = {
+          ambient_temp_f: Number(rec.ambient_temp_f.toFixed(1)),
+          baro_inhg: Number(rec.baro_inhg.toFixed(2)),
+          humidity_pct: Math.round(rec.humidity_pct),
+          wind_speed_mph: rec.wind_mph != null ? Number(rec.wind_mph.toFixed(1)) : 0,
+          wind_dir_deg: rec.wind_dir_deg ?? null,
+          source: 'auto',
+          source_label: `${rec.source_badge || 'Auto'} · ${rec.session_time_label || ''}`.trim(),
+        };
+      }
+    }
+  } catch {
+    /* offline or no GPS time — fall through to manual weather check */
+  }
+  if (!weatherComplete(weather)) {
+    throw new Error('Track weather is missing (auto weather unavailable). Enter temperature and barometer for the session.');
+  }
+
+  const params = buildSolveParams(car, weather);
+  const analysis = await parseAndSolveUploadedFile(file, params);
+  const mode = correctionFor(car, ev);
+  const scale = getCorrectionScale(analysis.compliance, mode);
+  const cf = mode === 'uncorrected' ? 1 : resolveCorrectionFactor(analysis.compliance, mode);
+  const c = analysis.compliance;
+  const wotSeconds = analysis.sample_rate_hz > 0 ? analysis.wot_samples / analysis.sample_rate_hz : 0;
+
+  const warnings: string[] = [];
+  if (wotSeconds < MIN_WOT_DURATION_S) warnings.push(`Only ${wotSeconds.toFixed(0)} s of clean full-throttle data`);
+  if (analysis.gps_only_mode) warnings.push('No RPM channel — GPS-only power, no torque');
+  if (ev?.date && sessionDate && sessionDate !== ev.date) warnings.push(`Session date ${sessionDate} is not the event day (${ev.date})`);
+  if (c.tamper_flagged) warnings.push('Log integrity gate flagged — check before trusting');
+  if (weather.source !== 'manual' && weather.source !== 'auto') warnings.push('Weather source unknown');
+
+  const result: PaddockResult = {
+    peak_whp: Number((c.peak_whp * scale).toFixed(1)),
+    peak_wtq: c.peak_wtq_lbft != null && !analysis.gps_only_mode ? Number((c.peak_wtq_lbft * scale).toFixed(1)) : null,
+    six_pt_whp: Number((c.nasa_6pt_whp * scale).toFixed(1)),
+    peak_rpm: Math.round(c.peak_rpm),
+    correction: mode,
+    correction_cf: Number(cf.toFixed(4)),
+    solved_at: new Date().toISOString(),
+    platform: analysis.detected_platform,
+    laps: analysis.total_laps,
+    flying_laps: analysis.flying_laps_count,
+    wot_seconds: Number(wotSeconds.toFixed(1)),
+    gps_only: Boolean(analysis.gps_only_mode),
+    session_time: sessionTime,
+    session_date: sessionDate,
+    files: [...car.selected_files],
+    weight_lbs: Number(car.weight_lbs),
+    vehicle_label: vehicleLabel(car),
+    warnings,
+  };
+  return { analysis, result, comparison: computeComparison(car, result, ev), weather };
+}
+
+export function buildSheetPdf(analysis: AnalysisResponse, mode: CorrectionDisplayMode): Uint8Array {
+  return generateDynoSheetPdfBytes({ data: analysis, correctionMode: mode });
+}
+
+export function sheetFilename(car: PaddockCar): string {
+  const n = (car.car_number || 'car').replace(/[^A-Za-z0-9]/g, '');
+  const d = (car.driver_name || '').replace(/[^A-Za-z0-9]+/g, '_');
+  return `LapDyno_${n}_${d}.pdf`;
+}
+
+/** Review checks shown before a car can be marked Reviewed. */
+export function reviewChecks(car: PaddockCar, ev: PaddockEvent | null): { label: string; ok: boolean }[] {
+  const r = car.result;
+  const corrLabel = getCorrectionModeMeta(correctionFor(car, ev)).shortLabel;
+  return [
+    { label: `Dyno sheet correction recorded (${car.dyno?.correction ? corrLabel : 'not set'})`, ok: Boolean(car.dyno?.correction) },
+    { label: 'LapDyno uses the same correction as the dyno sheet', ok: Boolean(r && car.dyno?.correction && r.correction === car.dyno.correction) },
+    { label: 'Session is from the event day', ok: Boolean(r && (!r.session_date || !ev?.date || r.session_date === ev.date)) },
+    { label: 'Car not changed between session and dyno', ok: !car.car_changed },
+    { label: 'Enough full-throttle data', ok: Boolean(r && r.wot_seconds >= MIN_WOT_DURATION_S) },
+    { label: 'Weight with driver entered', ok: Boolean(car.weight_lbs && car.weight_lbs >= 1200) },
+    {
+      label: `Gap within ±${car.comparison?.threshold_pct ?? ev?.flag_threshold_pct ?? 5}% (else review with Tony)`,
+      ok: Boolean(car.comparison && !car.comparison.flagged),
+    },
+  ];
+}
+
+export function defaultEmail(car: PaddockCar, ev: PaddockEvent | null): { subject: string; body_md: string } {
+  const r = car.result;
+  const cmp = car.comparison;
+  const best = bestDynoPull(car.dyno);
+  const corr = getCorrectionModeMeta(correctionFor(car, ev)).shortLabel;
+  const first = (car.driver_name || '').split(' ')[0] || 'there';
+  const evName = ev?.name || 'the test day';
+  const lines: string[] = [];
+  lines.push(`Hi ${first},`);
+  lines.push('');
+  lines.push(
+    `Thanks for letting us pull your logger data at ${evName}. We compared LapDyno (our virtual dyno that works from logger data) against your dyno sheet. Here's how car #${car.car_number} came out (${corr} corrected):`
+  );
+  lines.push('');
+  if (r && best) {
+    lines.push(`- **Dyno peak:** ${Number(best.whp).toFixed(1)} WHP${best.wtq ? ` / ${Number(best.wtq).toFixed(1)} lb-ft` : ''}`);
+    lines.push(`- **LapDyno peak:** ${r.peak_whp.toFixed(1)} WHP${r.peak_wtq ? ` / ${r.peak_wtq.toFixed(1)} lb-ft` : ''} @ ${r.peak_rpm} RPM`);
+    if (cmp) lines.push(`- **Difference:** ${cmp.delta_whp >= 0 ? '+' : ''}${cmp.delta_whp.toFixed(1)} WHP (${cmp.delta_pct >= 0 ? '+' : ''}${cmp.delta_pct.toFixed(1)}%)`);
+    if (car.dyno?.six_pt_whp) lines.push(`- **6-point average:** dyno ${Number(car.dyno.six_pt_whp).toFixed(1)} vs LapDyno ${r.six_pt_whp.toFixed(1)} WHP`);
+  }
+  lines.push('');
+  if (car.review?.status === 'ok_with_note' && car.review.notes) {
+    lines.push(`**A note on your result:** ${car.review.notes}`);
+    lines.push('');
+  }
+  lines.push('Your full LapDyno sheet is attached.');
+  lines.push('');
+  lines.push(
+    "This is an early beta test, so the numbers are for comparison only. If anything looks off or you have feedback, just reply. It really helps."
+  );
+  lines.push('');
+  lines.push('Thanks,');
+  lines.push('AJ');
+  return {
+    subject: `Your LapDyno vs dyno results — car #${car.car_number}, ${evName}`,
+    body_md: lines.join('\n'),
+  };
+}

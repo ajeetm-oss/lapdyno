@@ -20,4 +20,3 @@ data/RS3/
 
 # Paddock mode (local event data, participant telemetry)
 paddock_data/
-frontend/dist-paddock/

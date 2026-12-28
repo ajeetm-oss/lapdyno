@@ -1,0 +1,746 @@
+import React, { useMemo, useRef, useState } from 'react';
+import { getCorrectionModeMeta } from '../exportDynoCsv';
+import { computeEffectiveStockCdaM2, DEFAULT_DRIVER_GEAR_WEIGHT_LBS, lookupStockVehicleSpecs } from '../stockSpecLookup';
+import type { AnalysisResponse, TireCompound } from '../types';
+import { TIRE_COMPOUND_OPTIONS } from '../types';
+import { paddockApi } from './paddockApi';
+import {
+  autoWeatherForCar,
+  buildSheetPdf,
+  catalogChassis,
+  computeComparison,
+  correctionFor,
+  defaultEmail,
+  reviewChecks,
+  sheetFilename,
+  solveBlockers,
+  solveCar,
+  vehicleLabel,
+} from './paddockSolve';
+import type { DynoPull, PaddockCar, PaddockEvent, PaddockWeather, ReviewStatus } from './paddockTypes';
+import { bestDynoPull, carStage, DYNO_CORRECTION_OPTIONS, LOGGER_OPTIONS } from './paddockTypes';
+import { Badge, Btn, fmtBytes, fmtTime, inputCls, selectCls, labelCls, mutedCls, numOrNull, Section, StageBadge } from './ui';
+
+/** Number input that keeps the typed text while editing and commits on blur / Enter. */
+const NumField: React.FC<{
+  id: string;
+  value: number | null | undefined;
+  onCommit: (v: number | null) => void;
+  placeholder?: string;
+  suffix?: string;
+  step?: string;
+}> = ({ id, value, onCommit, placeholder, suffix, step }) => {
+  const [text, setText] = useState<string | null>(null);
+  const shown = text ?? (value == null ? '' : String(value));
+  return (
+    <div className="relative">
+      <input
+        id={id}
+        type="text"
+        inputMode="decimal"
+        step={step}
+        value={shown}
+        placeholder={placeholder}
+        onChange={(e) => setText(e.target.value)}
+        onBlur={() => {
+          if (text !== null) onCommit(numOrNull(text));
+          setText(null);
+        }}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter') (e.target as HTMLInputElement).blur();
+        }}
+        className={`${inputCls} font-mono ${suffix ? 'pr-14' : ''}`}
+      />
+      {suffix && (
+        <span className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-sm text-[var(--text-muted)]">
+          {suffix}
+        </span>
+      )}
+    </div>
+  );
+};
+
+/** Text input that commits on blur (avoids a save per keystroke). */
+const TextField: React.FC<{
+  id: string;
+  value: string | undefined;
+  onCommit: (v: string) => void;
+  placeholder?: string;
+  type?: string;
+}> = ({ id, value, onCommit, placeholder, type = 'text' }) => {
+  const [text, setText] = useState<string | null>(null);
+  return (
+    <input
+      id={id}
+      type={type}
+      value={text ?? value ?? ''}
+      placeholder={placeholder}
+      onChange={(e) => setText(e.target.value)}
+      onBlur={() => {
+        if (text !== null && text !== (value ?? '')) onCommit(text.trim());
+        setText(null);
+      }}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter') (e.target as HTMLInputElement).blur();
+      }}
+      className={inputCls}
+    />
+  );
+};
+
+interface CarDetailProps {
+  car: PaddockCar;
+  event: PaddockEvent | null;
+  onPatch: (patch: Partial<PaddockCar>) => Promise<PaddockCar | void>;
+  onReplace: (car: PaddockCar) => void;
+  onDelete: () => void;
+  analysisCache: React.MutableRefObject<Map<string, AnalysisResponse>>;
+  inboxSuggestions: number;
+}
+
+export const CarDetail: React.FC<CarDetailProps> = ({
+  car,
+  event,
+  onPatch,
+  onReplace,
+  onDelete,
+  analysisCache,
+  inboxSuggestions,
+}) => {
+  const [busy, setBusy] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [stockQuery, setStockQuery] = useState('');
+  const [stockMsg, setStockMsg] = useState<string | null>(null);
+  const [emailDraft, setEmailDraft] = useState<{ subject: string; body_md: string } | null>(null);
+  const fileRef = useRef<HTMLInputElement | null>(null);
+  const photoRef = useRef<HTMLInputElement | null>(null);
+
+  const stage = carStage(car);
+  const chassisList = useMemo(() => catalogChassis(), []);
+  const corrMode = correctionFor(car, event);
+  const corrLabel = getCorrectionModeMeta(corrMode).shortLabel;
+  const best = bestDynoPull(car.dyno);
+  const blockers = solveBlockers(car);
+  const checks = reviewChecks(car, event);
+  const allChecksOk = checks.every((c) => c.ok);
+
+  const run = async (label: string, fn: () => Promise<void>) => {
+    setBusy(label);
+    setError(null);
+    try {
+      await fn();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const setDyno = (patch: Partial<PaddockCar['dyno']>) => {
+    const dyno = { ...car.dyno, pulls: car.dyno?.pulls || [], ...patch };
+    const next: Partial<PaddockCar> = { dyno };
+    if (car.result) next.comparison = computeComparison({ ...car, dyno }, car.result, event);
+    void onPatch(next);
+  };
+
+  const setPull = (i: number, patch: Partial<DynoPull>) => {
+    const pulls = [...(car.dyno?.pulls || [])];
+    while (pulls.length <= i) pulls.push({});
+    pulls[i] = { ...pulls[i], ...patch };
+    setDyno({ pulls });
+  };
+
+  const setWeather = (patch: Partial<PaddockWeather>) =>
+    void onPatch({ track_weather: { ...car.track_weather, ...patch, source: 'manual', source_label: 'Entered by hand' } });
+
+  const handleSolve = () =>
+    run('solve', async () => {
+      const out = await solveCar(car, event);
+      analysisCache.current.set(car.id, out.analysis);
+      const updated = await onPatch({ result: out.result, comparison: out.comparison, track_weather: out.weather });
+      const pdf = buildSheetPdf(out.analysis, out.result.correction);
+      const withSheet = await paddockApi.uploadSheet(car.id, pdf, sheetFilename(car));
+      onReplace({ ...(updated || car), ...withSheet });
+    });
+
+  const handleLookupStock = () =>
+    run('lookup', async () => {
+      setStockMsg(null);
+      const spec = await lookupStockVehicleSpecs(stockQuery);
+      const cda = computeEffectiveStockCdaM2(spec.stock_cda_m2, false);
+      await onPatch({
+        vehicle: {
+          mode: 'stock',
+          label: spec.canonical_name,
+          stock: {
+            makeModel: spec.canonical_name,
+            category: spec.vehicle_category,
+            cdaM2: cda,
+            drivetrainLossPct: spec.drivetrain_loss_pct,
+            fuelTankLbs: spec.fuel_tank_lbs,
+          },
+        },
+      });
+      setStockMsg(
+        `${spec.canonical_name} · CdA ${cda.toFixed(2)} m² · ${spec.drivetrain} · est. ${Math.round(
+          spec.curb_weight_lbs + DEFAULT_DRIVER_GEAR_WEIGHT_LBS
+        )} lbs with driver (stock)`
+      );
+    });
+
+  const toggleSelected = (name: string) => {
+    const sel = new Set(car.selected_files || []);
+    if (sel.has(name)) sel.delete(name);
+    else sel.add(name);
+    void onPatch({ selected_files: [...sel] });
+  };
+
+  const setReview = (status: ReviewStatus) => void onPatch({ review: { ...car.review, status } });
+
+  const emailForEdit = emailDraft ?? car.email_draft ?? defaultEmail(car, event);
+
+  return (
+    <div className="space-y-4">
+      {/* Header */}
+      <div className="impound-panel p-4 sm:p-5 flex flex-wrap items-start justify-between gap-3">
+        <div className="min-w-0">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-3xl font-black font-mono text-[var(--text-primary)]">#{car.car_number || '—'}</span>
+            <span className="text-2xl font-bold text-[var(--text-primary)] truncate">{car.driver_name || 'Unnamed'}</span>
+            <StageBadge stage={stage} />
+          </div>
+          <div className={`${mutedCls} mt-1`}>
+            {vehicleLabel(car) || 'Car model not set'} · {car.email || 'no email'} ·{' '}
+            {car.consent ? 'OK to share' : 'NO consent yet'}
+          </div>
+        </div>
+        <Btn kind="ghost" small onClick={onDelete} title="Remove this car from the list (data is kept on disk)">
+          Remove
+        </Btn>
+      </div>
+
+      {error && (
+        <div role="alert" className="rounded-lg border border-red-400 bg-red-50 px-4 py-3 text-base text-red-800">
+          {error}
+        </div>
+      )}
+
+      {/* 1. Driver */}
+      <Section n={1} title="Driver" done={Boolean(car.driver_name && car.car_number && car.consent && car.email)}>
+        <div className="grid grid-cols-1 sm:grid-cols-2 2xl:grid-cols-4 gap-3 items-end">
+          <div>
+            <label className={labelCls} htmlFor="d-num">Car #</label>
+            <TextField id="d-num" value={car.car_number} onCommit={(v) => void onPatch({ car_number: v })} />
+          </div>
+          <div>
+            <label className={labelCls} htmlFor="d-name">Name</label>
+            <TextField id="d-name" value={car.driver_name} onCommit={(v) => void onPatch({ driver_name: v })} />
+          </div>
+          <div>
+            <label className={labelCls} htmlFor="d-email">Email</label>
+            <TextField id="d-email" type="email" value={car.email} onCommit={(v) => void onPatch({ email: v })} />
+          </div>
+          <div>
+            <label className={labelCls} htmlFor="d-logger">Logger</label>
+            <select
+              id="d-logger"
+              value={car.logger}
+              onChange={(e) => void onPatch({ logger: e.target.value as PaddockCar['logger'] })}
+              className={selectCls}
+            >
+              <option value="">—</option>
+              {LOGGER_OPTIONS.map((o) => (
+                <option key={o.value} value={o.value}>{o.label}</option>
+              ))}
+            </select>
+          </div>
+        </div>
+        <label className="mt-3 inline-flex items-center gap-2 text-base cursor-pointer">
+          <input
+            type="checkbox"
+            className="h-5 w-5 accent-emerald-600"
+            checked={car.consent}
+            onChange={(e) => void onPatch({ consent: e.target.checked })}
+          />
+          Driver said OK to use their data and email results
+        </label>
+      </Section>
+
+      {/* 2. Logger data */}
+      <Section
+        n={2}
+        title="Logger data"
+        done={car.selected_files.length > 0}
+        right={
+          <div className="flex gap-2">
+            <Btn small onClick={() => fileRef.current?.click()}>Add file…</Btn>
+          </div>
+        }
+      >
+        <input
+          ref={fileRef}
+          type="file"
+          multiple
+          className="hidden"
+          onChange={(e) => {
+            const list = e.target.files ? Array.from(e.target.files) : [];
+            e.target.value = '';
+            if (list.length)
+              void run('upload', async () => {
+                const r = await paddockApi.uploadCarFiles(car.id, list, 'file-picker');
+                onReplace(r.car);
+              });
+          }}
+        />
+        {car.files.length === 0 ? (
+          <p className="text-base text-[var(--text-secondary)]">
+            No file yet. Download the AiM in RaceStudio 3 and click <strong>Attach</strong> on the new file in the
+            Inbox{inboxSuggestions > 0 ? ` (${inboxSuggestions} new)` : ''}, or drag a file anywhere onto this window.
+          </p>
+        ) : (
+          <ul className="divide-y divide-[var(--border-subtle)]">
+            {car.files.map((f) => {
+              const sel = car.selected_files.includes(f.name);
+              return (
+                <li key={f.name} className="flex flex-wrap items-center gap-3 py-2">
+                  <label className="inline-flex items-center gap-2 cursor-pointer min-w-0 flex-1">
+                    <input
+                      type="checkbox"
+                      className="h-5 w-5 accent-amber-600"
+                      checked={sel}
+                      onChange={() => toggleSelected(f.name)}
+                    />
+                    <span className="font-mono text-base break-words min-w-0">{f.name}</span>
+                  </label>
+                  <span className={mutedCls}>
+                    {fmtBytes(f.size)} · {fmtTime(f.mtime)} · {f.source}
+                  </span>
+                  <Btn
+                    kind="ghost"
+                    small
+                    onClick={() =>
+                      void run('remove', async () => onReplace(await paddockApi.removeCarFile(car.id, f.name)))
+                    }
+                  >
+                    Remove
+                  </Btn>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+        {car.files.length > 1 && (
+          <p className={`${mutedCls} mt-2`}>
+            Tick the session to use. Tick several only for per-lap files from one session (VBOX laps, MoTeC .ld + .ldx).
+          </p>
+        )}
+      </Section>
+
+      {/* 3. Car setup */}
+      <Section n={3} title="Car setup" done={Boolean(car.vehicle?.mode && car.tires && car.weight_lbs)}>
+        <div className="grid grid-cols-1 2xl:grid-cols-2 gap-4">
+          <div className="space-y-2">
+            <label className={labelCls} htmlFor="v-catalog">Car model</label>
+            <select
+              id="v-catalog"
+              value={car.vehicle?.mode === 'catalog' ? car.vehicle.chassis_id : car.vehicle?.mode === 'stock' ? '__stock' : ''}
+              onChange={(e) => {
+                const id = e.target.value;
+                if (!id || id === '__stock') return;
+                const c = chassisList.find((x) => x.id === id);
+                void onPatch({ vehicle: { mode: 'catalog', chassis_id: id, label: c?.make_model } });
+              }}
+              className={selectCls}
+            >
+              <option value="">Pick a race car profile…</option>
+              {chassisList.map((c) => (
+                <option key={c.id} value={c.id}>{c.make_model} ({c.default_class})</option>
+              ))}
+              {car.vehicle?.mode === 'stock' && <option value="__stock">{car.vehicle.stock?.makeModel} (looked up)</option>}
+            </select>
+            <div className="flex gap-2">
+              <input
+                value={stockQuery}
+                onChange={(e) => setStockQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && stockQuery.trim()) handleLookupStock();
+                }}
+                placeholder="Not listed? Look up"
+                className={inputCls}
+              />
+              <Btn small className="whitespace-nowrap" disabled={!stockQuery.trim() || busy === 'lookup'} onClick={handleLookupStock}>
+                {busy === 'lookup' ? 'Looking…' : 'Look up'}
+              </Btn>
+            </div>
+            {stockMsg && <p className={mutedCls}>{stockMsg}</p>}
+          </div>
+          <div className="grid grid-cols-2 gap-3 content-start items-end">
+            <div>
+              <label className={labelCls} htmlFor="v-tires">Tires</label>
+              <select
+                id="v-tires"
+                value={car.tires || ''}
+                onChange={(e) => void onPatch({ tires: e.target.value as TireCompound })}
+                className={selectCls}
+              >
+                <option value="">Pick…</option>
+                {TIRE_COMPOUND_OPTIONS.map((t) => (
+                  <option key={t.value} value={t.value}>{t.shortLabel}</option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className={labelCls} htmlFor="v-weight">Weight w/ driver</label>
+              <NumField
+                id="v-weight"
+                value={car.weight_lbs}
+                onCommit={(v) => void onPatch({ weight_lbs: v })}
+                placeholder="3150"
+                suffix="lbs"
+              />
+            </div>
+            <label className="col-span-2 inline-flex items-center gap-2 text-base cursor-pointer">
+              <input
+                type="checkbox"
+                className="h-5 w-5 accent-red-600"
+                checked={Boolean(car.car_changed)}
+                onChange={(e) => void onPatch({ car_changed: e.target.checked })}
+              />
+              Car changed after session
+            </label>
+          </div>
+        </div>
+      </Section>
+
+      {/* 4. Dyno sheet */}
+      <Section
+        n={4}
+        title="Dyno sheet"
+        done={Boolean(best && car.dyno?.correction)}
+        right={<Btn small onClick={() => photoRef.current?.click()}>Add sheet photo…</Btn>}
+      >
+        <input
+          ref={photoRef}
+          type="file"
+          accept="image/*,.pdf,.heic"
+          multiple
+          className="hidden"
+          onChange={(e) => {
+            const list = e.target.files ? Array.from(e.target.files) : [];
+            e.target.value = '';
+            if (list.length) void run('photo', async () => onReplace(await paddockApi.uploadPhotos(car.id, list)));
+          }}
+        />
+        {car.photos?.length > 0 && (
+          <div className="flex flex-wrap gap-2 mb-3">
+            {car.photos.map((p) => (
+              <a
+                key={p.name}
+                href={paddockApi.photoUrl(car.id, p.name)}
+                target="_blank"
+                rel="noreferrer"
+                className="block rounded-md border border-[var(--border-subtle)] overflow-hidden"
+                title={p.name}
+              >
+                {/\.(jpe?g|png|webp)$/i.test(p.name) ? (
+                  <img src={paddockApi.photoUrl(car.id, p.name)} alt={p.name} className="h-24 w-auto object-cover" />
+                ) : (
+                  <span className="block px-3 py-8 text-sm font-mono">{p.name}</span>
+                )}
+              </a>
+            ))}
+          </div>
+        )}
+        <div className="grid grid-cols-2 xl:grid-cols-4 gap-3 items-end">
+          <div>
+            <label className={labelCls} htmlFor="dy-corr">Correction</label>
+            <select
+              id="dy-corr"
+              value={car.dyno?.correction || ''}
+              onChange={(e) => setDyno({ correction: (e.target.value || undefined) as PaddockCar['dyno']['correction'] })}
+              className={`${selectCls} ${car.dyno?.correction ? '' : 'border-amber-500!'}`}
+            >
+              <option value="">Pick SAE / STD…</option>
+              {DYNO_CORRECTION_OPTIONS.map((o) => (
+                <option key={o.value} value={o.value}>{o.label}</option>
+              ))}
+            </select>
+          </div>
+          <div>
+            <label className={labelCls} htmlFor="dy-cf">CF</label>
+            <NumField id="dy-cf" value={car.dyno?.cf} onCommit={(v) => setDyno({ cf: v })} placeholder="e.g. 1.02" />
+          </div>
+          <div>
+            <label className={labelCls} htmlFor="dy-gear">Gear</label>
+            <TextField id="dy-gear" value={car.dyno?.gear} onCommit={(v) => setDyno({ gear: v })} placeholder="e.g. 4th" />
+          </div>
+          <div>
+            <label className={labelCls} htmlFor="dy-make">Dyno</label>
+            <TextField
+              id="dy-make"
+              value={car.dyno?.make || event?.dyno_make}
+              onCommit={(v) => setDyno({ make: v })}
+              placeholder="Dynojet"
+            />
+          </div>
+        </div>
+        <div className="mt-4">
+          <div className="grid grid-cols-[3rem_1fr_1fr] sm:grid-cols-[4rem_10rem_10rem_1fr] gap-2 items-center">
+            <span className={labelCls}>Pull</span>
+            <span className={labelCls}>Peak WHP</span>
+            <span className={labelCls}>Peak WTQ</span>
+            <span className={`${labelCls} hidden sm:block`}>Note</span>
+            {[0, 1, 2, 3].map((i) => {
+              const p = car.dyno?.pulls?.[i] || {};
+              const isBest = best && p === best;
+              return (
+                <React.Fragment key={i}>
+                  <span className="font-mono text-base">
+                    {i + 1}
+                    {isBest ? ' ★' : ''}
+                  </span>
+                  <NumField id={`pull-whp-${i}`} value={p.whp} onCommit={(v) => setPull(i, { whp: v })} />
+                  <NumField id={`pull-wtq-${i}`} value={p.wtq} onCommit={(v) => setPull(i, { wtq: v })} />
+                  <div className="hidden sm:block">
+                    <TextField id={`pull-note-${i}`} value={p.note} onCommit={(v) => setPull(i, { note: v })} />
+                  </div>
+                </React.Fragment>
+              );
+            })}
+          </div>
+          <div className="mt-3 grid grid-cols-1 sm:grid-cols-[14rem] gap-2">
+            <div>
+              <label className={labelCls} htmlFor="dy-6pt">6-point avg WHP (optional)</label>
+              <NumField id="dy-6pt" value={car.dyno?.six_pt_whp} onCommit={(v) => setDyno({ six_pt_whp: v })} />
+            </div>
+          </div>
+          <p className={`${mutedCls} mt-2`}>★ = best pull, used for the comparison.</p>
+        </div>
+      </Section>
+
+      {/* 5. Track weather */}
+      <Section
+        n={5}
+        title="Track weather (at session time)"
+        done={Boolean(car.track_weather?.ambient_temp_f && car.track_weather?.baro_inhg)}
+        right={
+          <Btn
+            small
+            disabled={!car.selected_files.length || busy === 'weather'}
+            onClick={() =>
+              void run('weather', async () => {
+                const w = await autoWeatherForCar(car);
+                await onPatch({ track_weather: w.weather });
+              })
+            }
+          >
+            {busy === 'weather' ? 'Fetching…' : 'Auto from logger GPS + time'}
+          </Btn>
+        }
+      >
+        <div className="grid grid-cols-2 xl:grid-cols-4 gap-3 items-end">
+          <div>
+            <label className={labelCls} htmlFor="w-t">Temp</label>
+            <NumField id="w-t" value={car.track_weather?.ambient_temp_f} onCommit={(v) => setWeather({ ambient_temp_f: v })} suffix="°F" />
+          </div>
+          <div>
+            <label className={labelCls} htmlFor="w-b">Baro</label>
+            <NumField id="w-b" value={car.track_weather?.baro_inhg} onCommit={(v) => setWeather({ baro_inhg: v })} suffix="inHg" />
+          </div>
+          <div>
+            <label className={labelCls} htmlFor="w-h">Humidity</label>
+            <NumField id="w-h" value={car.track_weather?.humidity_pct} onCommit={(v) => setWeather({ humidity_pct: v })} suffix="%" />
+          </div>
+          <div>
+            <label className={labelCls} htmlFor="w-w">Wind</label>
+            <NumField id="w-w" value={car.track_weather?.wind_speed_mph} onCommit={(v) => setWeather({ wind_speed_mph: v })} suffix="mph" />
+          </div>
+        </div>
+        <p className={`${mutedCls} mt-2`}>
+          {car.track_weather?.source_label || 'Leave blank to auto-fill on solve.'} This is the weather on track, not
+          in the dyno bay.
+        </p>
+      </Section>
+
+      {/* 6. Compare & review */}
+      <Section
+        n={6}
+        title={`Compare (${corrLabel})`}
+        done={car.review?.status === 'ok' || car.review?.status === 'ok_with_note'}
+        right={
+          <Btn kind="primary" disabled={blockers.length > 0 || busy === 'solve'} onClick={handleSolve}>
+            {busy === 'solve' ? 'Solving…' : car.result ? 'Re-solve' : 'Solve LapDyno'}
+          </Btn>
+        }
+      >
+        {blockers.length > 0 && <p className="text-base text-amber-800 mb-3">Before solving: {blockers.join(' · ')}</p>}
+        {car.result && (
+          <>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-recessed)] p-3">
+                <div className={mutedCls}>Dyno best pull</div>
+                <div className="text-3xl font-black font-mono">{best ? Number(best.whp).toFixed(1) : '—'}</div>
+                <div className={mutedCls}>WHP {best?.wtq ? `· ${Number(best.wtq).toFixed(1)} lb-ft` : ''}</div>
+              </div>
+              <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-recessed)] p-3">
+                <div className={mutedCls}>LapDyno peak</div>
+                <div className="text-3xl font-black font-mono">{car.result.peak_whp.toFixed(1)}</div>
+                <div className={mutedCls}>
+                  WHP @ {car.result.peak_rpm} RPM{car.result.peak_wtq ? ` · ${car.result.peak_wtq.toFixed(1)} lb-ft` : ''}
+                </div>
+              </div>
+              <div
+                className={`rounded-lg border p-3 ${
+                  !car.comparison
+                    ? 'border-[var(--border-subtle)] bg-[var(--bg-recessed)]'
+                    : car.comparison.flagged
+                      ? 'border-red-400 bg-red-50'
+                      : 'border-emerald-400 bg-emerald-50'
+                }`}
+              >
+                <div className={mutedCls}>Difference</div>
+                <div className="text-3xl font-black font-mono">
+                  {car.comparison ? `${car.comparison.delta_pct >= 0 ? '+' : ''}${car.comparison.delta_pct.toFixed(1)}%` : '—'}
+                </div>
+                <div className={mutedCls}>
+                  {car.comparison
+                    ? `${car.comparison.delta_whp >= 0 ? '+' : ''}${car.comparison.delta_whp.toFixed(1)} WHP${
+                        car.comparison.flagged ? ' · FLAGGED' : ''
+                      }`
+                    : 'Enter dyno pulls'}
+                </div>
+              </div>
+            </div>
+            <div className={`${mutedCls} mt-2`}>
+              {car.result.platform} · {car.result.flying_laps}/{car.result.laps} laps · {car.result.wot_seconds}s full
+              throttle · 6-pt {car.result.six_pt_whp.toFixed(1)} WHP · {corrLabel} CF {car.result.correction_cf} ·{' '}
+              {car.result.session_time || 'session time unknown'}
+              {car.sheet_pdf && (
+                <>
+                  {' · '}
+                  <a className="underline text-sky-700" href={paddockApi.sheetUrl(car.id)} target="_blank" rel="noreferrer">
+                    LapDyno sheet (PDF)
+                  </a>
+                </>
+              )}
+            </div>
+            {car.result.warnings.length > 0 && (
+              <ul className="mt-2 space-y-1">
+                {car.result.warnings.map((w) => (
+                  <li key={w} className="text-base text-amber-800">⚠ {w}</li>
+                ))}
+              </ul>
+            )}
+
+            <div className="mt-4 rounded-lg border border-[var(--border-subtle)] p-3">
+              <div className="font-bold text-base mb-2">Review before sending</div>
+              <ul className="space-y-1">
+                {checks.map((c) => (
+                  <li key={c.label} className={`text-base ${c.ok ? 'text-emerald-800' : 'text-red-800'}`}>
+                    {c.ok ? '✓' : '✗'} {c.label}
+                  </li>
+                ))}
+              </ul>
+              <label className={`${labelCls} mt-3`} htmlFor="rv-notes">Review notes (shown in the email if "OK with note")</label>
+              <textarea
+                id="rv-notes"
+                defaultValue={car.review?.notes}
+                key={`${car.id}-notes`}
+                onBlur={(e) => void onPatch({ review: { ...car.review, notes: e.target.value } })}
+                rows={2}
+                className={inputCls}
+              />
+              <div className="mt-3 flex flex-wrap gap-2">
+                <Btn kind="success" disabled={!allChecksOk} onClick={() => setReview('ok')} title={allChecksOk ? '' : 'All checks must pass. Use "OK with note" after reviewing with Tony.'}>
+                  Reviewed OK
+                </Btn>
+                <Btn onClick={() => setReview('ok_with_note')} disabled={!car.review?.notes?.trim()} title="Send with an explanation (add review notes first)">
+                  OK with note
+                </Btn>
+                <Btn onClick={() => setReview('needs_tony')}>Review with Tony</Btn>
+                <Btn kind="danger" onClick={() => setReview('hold')}>Hold (don't send)</Btn>
+                <Badge tone={car.review?.status === 'ok' || car.review?.status === 'ok_with_note' ? 'emerald' : car.review?.status === 'pending' ? 'slate' : 'red'}>
+                  {{ pending: 'Not reviewed', ok: 'Reviewed OK', ok_with_note: 'OK with note', needs_tony: 'Needs Tony', hold: 'On hold' }[car.review?.status || 'pending']}
+                </Badge>
+              </div>
+            </div>
+          </>
+        )}
+      </Section>
+
+      {/* 7. Results email */}
+      <Section n={7} title="Results email" done={car.email_status !== 'none'}>
+        {!(car.review?.status === 'ok' || car.review?.status === 'ok_with_note') ? (
+          <p className="text-base text-[var(--text-secondary)]">Available after the comparison is reviewed. Nothing is sent on the day.</p>
+        ) : (
+          <div className="space-y-3">
+            <div>
+              <label className={labelCls} htmlFor="em-subj">Subject</label>
+              <input
+                id="em-subj"
+                value={emailForEdit.subject}
+                onChange={(e) => setEmailDraft({ ...emailForEdit, subject: e.target.value })}
+                className={inputCls}
+              />
+            </div>
+            <div>
+              <label className={labelCls} htmlFor="em-body">Body (Markdown)</label>
+              <textarea
+                id="em-body"
+                rows={14}
+                value={emailForEdit.body_md}
+                onChange={(e) => setEmailDraft({ ...emailForEdit, body_md: e.target.value })}
+                className={`${inputCls} font-mono text-sm`}
+              />
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <Btn
+                kind="primary"
+                disabled={!car.email || !car.sheet_pdf || busy === 'outbox'}
+                onClick={() =>
+                  void run('outbox', async () => {
+                    await onPatch({ email_draft: emailForEdit });
+                    await paddockApi.writeOutbox(car.id, emailForEdit.subject, emailForEdit.body_md);
+                    onReplace({ ...car, email_draft: emailForEdit, email_status: 'ready' });
+                  })
+                }
+              >
+                {car.email_status === 'none' ? 'Put in outbox' : 'Update outbox'}
+              </Btn>
+              <Btn small kind="ghost" onClick={() => setEmailDraft(defaultEmail(car, event))}>Reset text</Btn>
+              {car.email_status !== 'none' && (
+                <select
+                  value={car.email_status}
+                  onChange={(e) => void onPatch({ email_status: e.target.value as PaddockCar['email_status'] })}
+                  className="impound-input px-2 py-1 text-base"
+                  aria-label="Email status"
+                >
+                  <option value="ready">In outbox</option>
+                  <option value="drafted">Draft in Gmail</option>
+                  <option value="sent">Sent</option>
+                </select>
+              )}
+              {!car.email && <span className="text-base text-red-800">Add an email address in step 1.</span>}
+              {!car.sheet_pdf && <span className="text-base text-red-800">Solve first to make the PDF sheet.</span>}
+            </div>
+            <p className={mutedCls}>
+              Outbox emails become Gmail drafts when you ask Antigravity: <em>"Create Gmail drafts from the LapDyno
+              outbox."</em> You review and press send in Gmail.
+            </p>
+          </div>
+        )}
+      </Section>
+
+      <Section n={8} title="Notes">
+        <textarea
+          key={`${car.id}-carnotes`}
+          defaultValue={car.notes}
+          onBlur={(e) => void onPatch({ notes: e.target.value })}
+          rows={2}
+          placeholder="Anything worth remembering: tune, issues, weather, driver comments…"
+          className={inputCls}
+        />
+      </Section>
+    </div>
+  );
+};
