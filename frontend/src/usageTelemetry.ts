@@ -1,6 +1,16 @@
 import { doc, getFirestore, serverTimestamp, setDoc } from 'firebase/firestore/lite';
 import { getApps, initializeApp } from 'firebase/app';
 import { FIREBASE_WEB_CONFIG } from './firebaseRuntimeAi';
+import { STORAGE_KEYS } from './unitSystem';
+
+function isUxTelemetryOptedOut(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return window.localStorage.getItem(STORAGE_KEYS.uxTelemetryOptOut) === '1';
+  } catch {
+    return false;
+  }
+}
 
 export type UsabilityScreenId = 'upload' | 'setup' | 'solving' | 'results';
 
@@ -26,7 +36,7 @@ export interface UsabilityTelemetryEvent {
   ms: number;
 }
 
-const APP_VERSION = '2026.11.18';
+const APP_VERSION = '2026.11.24';
 const VISITOR_STORAGE_KEY = 'trackdyno_anon_visitor_v1';
 const LOCAL_HEATMAP_STORAGE_KEY = 'trackdyno_local_heatmap_events_v1';
 const MAX_BATCH_EVENTS = 50;
@@ -79,27 +89,41 @@ function clampPct(val: number): number {
 function describeTargetElement(target: EventTarget | null): {
   label: string;
   isInteractive: boolean;
+  isRepeatableControl: boolean;
 } {
-  if (!(target instanceof HTMLElement)) {
-    return { label: 'unknown', isInteractive: false };
+  if (!(target instanceof Node)) {
+    return { label: 'unknown', isInteractive: false, isRepeatableControl: false };
+  }
+  const elNode =
+    target instanceof HTMLElement ? target : (target.parentElement as HTMLElement | null);
+  if (!elNode) {
+    return { label: 'unknown', isInteractive: false, isRepeatableControl: false };
   }
 
-  const interactiveAncestor = target.closest(
-    'button, a, select, input, textarea, label, summary, [role="button"], [role="tab"]'
+  const interactiveAncestor = elNode.closest(
+    'button, a, select, input, textarea, label, summary, [role="button"], [role="tab"], svg'
   ) as HTMLElement | null;
 
-  const el = interactiveAncestor || target;
+  const isRepeatableControl = Boolean(
+    elNode.closest(
+      '#weight-step-down-btn, #weight-step-up-btn, [data-stepper="true"], input[type="number"], svg'
+    )
+  );
+
+  const el = interactiveAncestor || elNode;
   const tag = el.tagName.toLowerCase();
   const idPart = el.id ? `#${el.id}` : '';
   const aria = el.getAttribute('aria-label') || '';
 
   // Never log user-entered text values inside inputs/textareas
   let readableText = '';
-  if (tag !== 'input' && tag !== 'textarea' && tag !== 'select') {
+  if (tag !== 'input' && tag !== 'textarea' && tag !== 'select' && tag !== 'svg') {
     readableText = (el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 48);
   } else if (tag === 'input') {
     const inputType = (el as HTMLInputElement).type || 'text';
     readableText = `input[${inputType}]`;
+  } else if (tag === 'svg') {
+    readableText = 'interactive_chart';
   }
 
   const rawLabel = [
@@ -113,6 +137,7 @@ function describeTargetElement(target: EventTarget | null): {
   return {
     label: rawLabel || tag,
     isInteractive: Boolean(interactiveAncestor),
+    isRepeatableControl,
   };
 }
 
@@ -150,7 +175,7 @@ class UsabilityLogger {
       ms: Date.now(),
     });
 
-    const onPointerDown = (e: MouseEvent) => {
+    const onPointerDown = (e: PointerEvent) => {
       const vw = Math.max(1, window.innerWidth || 1);
       const vh = Math.max(1, window.innerHeight || 1);
       const docH = Math.max(
@@ -163,10 +188,10 @@ class UsabilityLogger {
       const yPct = clampPct((e.clientY / vh) * 100);
       const syPct = clampPct(((e.clientY + window.scrollY) / docH) * 100);
 
-      const { label, isInteractive } = describeTargetElement(e.target);
+      const { label, isInteractive, isRepeatableControl } = describeTargetElement(e.target);
       const now = Date.now();
 
-      // Detect rapid rage-clicks (3+ clicks within 900ms inside 36px radius)
+      // Detect rapid rage-clicks (3+ clicks within 900ms inside 36px radius, excluding steppers/charts)
       this.recentClicks = this.recentClicks.filter((c) => now - c.t <= 900);
       this.recentClicks.push({ t: now, xPx: e.clientX, yPx: e.clientY });
       const clusterCount = this.recentClicks.filter(
@@ -174,7 +199,11 @@ class UsabilityLogger {
       ).length;
 
       const eventType: UsabilityEventType =
-        clusterCount >= 3 ? 'rage_click' : isInteractive ? 'click' : 'dead_click';
+        clusterCount >= 3 && !isRepeatableControl
+          ? 'rage_click'
+          : isInteractive
+          ? 'click'
+          : 'dead_click';
 
       this.enqueue({
         t: eventType,
@@ -183,7 +212,7 @@ class UsabilityLogger {
         y: yPct,
         sy: syPct,
         el: label,
-        meta: clusterCount >= 3 ? `burst=${clusterCount}` : '',
+        meta: clusterCount >= 3 && !isRepeatableControl ? `burst=${clusterCount}` : '',
         ms: now,
       });
     };
@@ -224,16 +253,22 @@ class UsabilityLogger {
       void this.flushNow();
     };
 
-    window.addEventListener('mousedown', onPointerDown, { passive: true, capture: true });
+    const onOnline = () => {
+      void this.flushNow();
+    };
+
+    window.addEventListener('pointerdown', onPointerDown, { passive: true, capture: true });
     window.addEventListener('scroll', onScroll, { passive: true });
     document.addEventListener('visibilitychange', onVisibilityChange);
     window.addEventListener('pagehide', onPageHide);
+    window.addEventListener('online', onOnline);
 
     return () => {
-      window.removeEventListener('mousedown', onPointerDown, { capture: true });
+      window.removeEventListener('pointerdown', onPointerDown, { capture: true });
       window.removeEventListener('scroll', onScroll);
       document.removeEventListener('visibilitychange', onVisibilityChange);
       window.removeEventListener('pagehide', onPageHide);
+      window.removeEventListener('online', onOnline);
       this.initialized = false;
     };
   }
@@ -335,6 +370,7 @@ class UsabilityLogger {
   }
 
   private enqueue(ev: UsabilityTelemetryEvent): void {
+    if (isUxTelemetryOptedOut()) return;
     this.mirrorToLocalHeatmapBuffer(ev);
     this.pendingEvents.push(ev);
 
@@ -355,6 +391,10 @@ class UsabilityLogger {
     if (this.flushTimer) {
       clearTimeout(this.flushTimer);
       this.flushTimer = null;
+    }
+    if (isUxTelemetryOptedOut()) {
+      this.pendingEvents = [];
+      return;
     }
     if (this.isFlushing || this.pendingEvents.length === 0) return;
     if (typeof window === 'undefined' || navigator.onLine === false) return;
@@ -412,6 +452,90 @@ class UsabilityLogger {
       appVersion: APP_VERSION,
     };
   }
+
+  public getCurrentScreen(): UsabilityScreenId {
+    return this.currentScreen;
+  }
 }
 
 export const usabilityLogger = new UsabilityLogger();
+
+export type UserFeedbackCategory = 'candid_feedback' | 'feature_request' | 'bug_report';
+
+export interface SubmitUserFeedbackInput {
+  feedbackType: UserFeedbackCategory;
+  rating: number; // 0 = skipped, 1..5 = stars
+  message: string;
+  contact?: string;
+  contextSummary?: string;
+  activeScreen?: UsabilityScreenId;
+}
+
+export async function submitUserFeedback(input: SubmitUserFeedbackInput): Promise<void> {
+  const cleanMessage = (input.message || '').trim().slice(0, 3500);
+  if (cleanMessage.length < 3) {
+    throw new Error('Please enter at least a few words of feedback before submitting.');
+  }
+  if (typeof window !== 'undefined' && navigator.onLine === false) {
+    throw new Error('You appear to be offline. Please reconnect to the internet and try again.');
+  }
+
+  const { sessionId, visitorId, appVersion } = usabilityLogger.getIdentity();
+  const vw =
+    typeof window !== 'undefined'
+      ? Math.max(100, Math.min(10000, Math.round(window.innerWidth || 1280)))
+      : 1280;
+  const deviceType: 'desktop' | 'tablet' | 'mobile' =
+    vw < 640 ? 'mobile' : vw < 1024 ? 'tablet' : 'desktop';
+  const host =
+    typeof window !== 'undefined'
+      ? (window.location.hostname || 'unknown').slice(0, 120) || 'unknown'
+      : 'unknown';
+  const activeScreen: UsabilityScreenId =
+    input.activeScreen || usabilityLogger.getCurrentScreen() || 'upload';
+  const ratingInt = Math.max(0, Math.min(5, Math.round(Number(input.rating) || 0)));
+  const cleanContact = (input.contact || '').trim().slice(0, 160);
+  const cleanContext = (input.contextSummary || '').trim().slice(0, 300);
+  const uaShort =
+    typeof navigator !== 'undefined' ? (navigator.userAgent || '').trim().slice(0, 160) : '';
+
+  const nowMs = Date.now();
+  const feedbackId = `fb_${nowMs}_${randomHex(12)}`;
+  const db = getFirestoreDb();
+
+  await Promise.race([
+    setDoc(doc(db, 'user_feedback', feedbackId), {
+      session_id: sessionId.slice(0, 64),
+      visitor_id: visitorId.slice(0, 64),
+      app_version: appVersion.slice(0, 32),
+      host,
+      device_type: deviceType,
+      active_screen: activeScreen,
+      feedback_type: input.feedbackType,
+      rating: ratingInt,
+      message: cleanMessage,
+      contact: cleanContact,
+      context_summary: cleanContext,
+      user_agent_short: uaShort,
+      created_at_ms: nowMs,
+      created_at: serverTimestamp(),
+    }),
+    new Promise<never>((_, reject) =>
+      setTimeout(
+        () =>
+          reject(
+            new Error(
+              'Feedback request timed out. Please check your internet connection or ad-blocker and try again.'
+            )
+          ),
+        8000
+      )
+    ),
+  ]);
+
+  usabilityLogger.trackFunnel(
+    'feedback_submitted',
+    `type=${input.feedbackType};rating=${ratingInt || 'none'}`
+  );
+  void usabilityLogger.flushNow();
+}

@@ -34,6 +34,7 @@ import {
   isSaeCfOutOfBounds,
   resolveCorrectionFactor,
 } from '../exportDynoCsv';
+import { useAppPreferences } from '../preferencesContext';
 import {
   enrichDynoBins,
   enrichInterpolatedDynoPoints,
@@ -46,6 +47,20 @@ import type {
   PinnedBaselineRun,
   TargetCurvePoint,
 } from '../types';
+import {
+  convertSpeedFromMph,
+  convertTorque,
+  formatSpeedFromMph,
+  getGearColor,
+  getGearSymbol,
+  speedUnitLabel,
+  torqueUnitLabel,
+} from '../unitSystem';
+
+export interface DynoComparisonOption {
+  value: string;
+  label: string;
+}
 
 interface VirtualDynoPanelProps {
   data: AnalysisResponse;
@@ -56,6 +71,9 @@ interface VirtualDynoPanelProps {
   pinnedBaseline: PinnedBaselineRun | null;
   onPinBaseline: () => void;
   onClearBaseline: () => void;
+  comparisonOptions?: DynoComparisonOption[];
+  activeComparisonValue?: string;
+  onSelectComparison?: (val: string) => void;
   aiTargetCurve?: TargetCurvePoint[] | null;
   showAiTargetOverlay?: boolean;
 }
@@ -91,10 +109,8 @@ function sampleBaselineAtRpm(
   return null;
 }
 
-function gearScatterColor(gear: number): string {
-  if (gear <= 3) return '#38BDF8'; // 3rd gear: cyan
-  if (gear === 4) return '#F59E0B'; // 4th gear: amber
-  return '#34D399'; // 5th+ gear: emerald
+function gearScatterColor(gear: number, theme: 'dark' | 'daylight' = 'dark'): string {
+  return getGearColor(gear, theme);
 }
 
 export const VirtualDynoPanel: React.FC<VirtualDynoPanelProps> = ({
@@ -106,9 +122,15 @@ export const VirtualDynoPanel: React.FC<VirtualDynoPanelProps> = ({
   pinnedBaseline,
   onPinBaseline,
   onClearBaseline,
+  comparisonOptions = [],
+  activeComparisonValue = 'none',
+  onSelectComparison,
   aiTargetCurve = null,
   showAiTargetOverlay = false,
 }) => {
+  const { unitSystem, theme } = useAppPreferences();
+  const tqUnit = torqueUnitLabel(unitSystem);
+  const spdUnit = speedUnitLabel(unitSystem);
   const [showTorqueCurve, setShowTorqueCurve] = useState(true);
   const [showCrankBhp, setShowCrankBhp] = useState(false);
   const [showWotScatter, setShowWotScatter] = useState(false);
@@ -155,19 +177,28 @@ export const VirtualDynoPanel: React.FC<VirtualDynoPanelProps> = ({
       const baseSample = pinnedBaseline
         ? sampleBaselineAtRpm(pinnedBaseline.dyno_smooth_50rpm, pt.rpm, baseCorrScale)
         : null;
+      const wtqDisp = Number(convertTorque(pt.wtq_lbft, unitSystem).toFixed(1));
+      const wtqLoDisp = Number(convertTorque(pt.wtq_ci_low, unitSystem).toFixed(1));
+      const wtqHiDisp = Number(convertTorque(pt.wtq_ci_high, unitSystem).toFixed(1));
+      const ctqDisp = Number(convertTorque(pt.ctq_lbft, unitSystem).toFixed(1));
+      const baseWtqDisp = baseSample ? Number(convertTorque(baseSample.wtq, unitSystem).toFixed(1)) : null;
       return {
         ...pt,
+        wtq_lbft: wtqDisp,
+        wtq_ci_low: wtqLoDisp,
+        wtq_ci_high: wtqHiDisp,
+        ctq_lbft: ctqDisp,
         whpCiRange: [pt.whp_ci_low, pt.whp_ci_high] as [number, number],
-        wtqCiRange: [pt.wtq_ci_low, pt.wtq_ci_high] as [number, number],
+        wtqCiRange: [wtqLoDisp, wtqHiDisp] as [number, number],
         aiTargetWhp: targ ? Number((targ.target_whp * corrScale).toFixed(1)) : null,
-        aiTargetWtq: targ ? Number((targ.target_wtq_lbft * corrScale).toFixed(1)) : null,
+        aiTargetWtq: targ ? Number(convertTorque(targ.target_wtq_lbft * corrScale, unitSystem).toFixed(1)) : null,
         baseWhp: baseSample ? baseSample.whp : null,
-        baseWtq: baseSample ? baseSample.wtq : null,
+        baseWtq: baseWtqDisp,
         deltaWhp: baseSample ? Number((pt.whp - baseSample.whp).toFixed(1)) : null,
-        deltaWtq: baseSample ? Number((pt.wtq_lbft - baseSample.wtq).toFixed(1)) : null,
+        deltaWtq: baseWtqDisp !== null ? Number((wtqDisp - baseWtqDisp).toFixed(1)) : null,
       };
     });
-  }, [dyno_smooth_50rpm, acceptedWhpLimit, aiTargetCurve, corrScale, pinnedBaseline, baseCorrScale]);
+  }, [dyno_smooth_50rpm, acceptedWhpLimit, aiTargetCurve, corrScale, pinnedBaseline, baseCorrScale, unitSystem]);
 
   const enrichedBins = useMemo(() => {
     const scaledBins = dyno_bins.map((b) => ({
@@ -183,8 +214,14 @@ export const VirtualDynoPanel: React.FC<VirtualDynoPanelProps> = ({
         b.wtq_ci_high !== undefined ? Number((b.wtq_ci_high * corrScale).toFixed(1)) : undefined,
       ctq_lbft: b.ctq_lbft !== undefined ? Number((b.ctq_lbft * corrScale).toFixed(1)) : undefined,
     }));
-    return enrichDynoBins(scaledBins, acceptedWhpLimit);
-  }, [dyno_bins, acceptedWhpLimit, corrScale]);
+    return enrichDynoBins(scaledBins, acceptedWhpLimit).map((b) => ({
+      ...b,
+      wtq_lbft: Number(convertTorque(b.wtq_lbft, unitSystem).toFixed(1)),
+      wtq_ci_low: Number(convertTorque(b.wtq_ci_low, unitSystem).toFixed(1)),
+      wtq_ci_high: Number(convertTorque(b.wtq_ci_high, unitSystem).toFixed(1)),
+      ctq_lbft: Number(convertTorque(b.ctq_lbft, unitSystem).toFixed(1)),
+    }));
+  }, [dyno_bins, acceptedWhpLimit, corrScale, unitSystem]);
 
   const scaledScatter = useMemo(() => {
     if (!showWotScatter || !data.wot_scatter_samples?.length) return [];
@@ -210,13 +247,16 @@ export const VirtualDynoPanel: React.FC<VirtualDynoPanelProps> = ({
       ? 0
       : matchBin?.wtq_lbft !== undefined
       ? matchBin.wtq_lbft
-      : Number(hpToTorqueLbFt(authWhp, c.peak_rpm).toFixed(1));
+      : Number(convertTorque(hpToTorqueLbFt(authWhp, c.peak_rpm), unitSystem).toFixed(1));
     const authCapWtq = isGpsOnly
       ? 0
-      : Number(hpToTorqueLbFt(acceptedWhpLimit, c.peak_rpm).toFixed(1));
+      : Number(convertTorque(hpToTorqueLbFt(acceptedWhpLimit, c.peak_rpm), unitSystem).toFixed(1));
     const baseAtPeak = pinnedBaseline
       ? sampleBaselineAtRpm(pinnedBaseline.dyno_smooth_50rpm, c.peak_rpm, baseCorrScale)
       : null;
+    const baseWtqDisp = baseAtPeak
+      ? Number(convertTorque(baseAtPeak.wtq, unitSystem).toFixed(1))
+      : baseSmooth.baseWtq;
     return {
       ...baseSmooth,
       rpm: c.peak_rpm,
@@ -229,9 +269,9 @@ export const VirtualDynoPanel: React.FC<VirtualDynoPanelProps> = ({
       delta_cap_wtq_lbft: Number((authCapWtq - authWtq).toFixed(1)),
       p_spec_w_kg: c.peak_spec_w_kg,
       baseWhp: baseAtPeak ? baseAtPeak.whp : baseSmooth.baseWhp,
-      baseWtq: baseAtPeak ? baseAtPeak.wtq : baseSmooth.baseWtq,
+      baseWtq: baseWtqDisp,
       deltaWhp: baseAtPeak ? Number((authWhp - baseAtPeak.whp).toFixed(1)) : baseSmooth.deltaWhp,
-      deltaWtq: baseAtPeak ? Number((authWtq - baseAtPeak.wtq).toFixed(1)) : baseSmooth.deltaWtq,
+      deltaWtq: baseWtqDisp !== null ? Number((authWtq - baseWtqDisp).toFixed(1)) : baseSmooth.deltaWtq,
     };
   }, [
     enrichedSmooth,
@@ -245,6 +285,7 @@ export const VirtualDynoPanel: React.FC<VirtualDynoPanelProps> = ({
     acceptedWhpLimit,
     pinnedBaseline,
     baseCorrScale,
+    unitSystem,
   ]);
 
   const activeReadoutPoint = useMemo(() => {
@@ -354,56 +395,121 @@ export const VirtualDynoPanel: React.FC<VirtualDynoPanelProps> = ({
   const readoutMph4 = readoutPt ? estimate4thGearMph(readoutPt.rpm, data) : 0;
 
   return (
-    <div className="impound-panel p-5 sm:p-6 flex flex-col">
+    <div className="impound-panel p-4 sm:p-5 flex flex-col">
       {/* Row 1: Title + Clean Primary Toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-3 mb-3.5">
+      <div className="flex flex-wrap items-center justify-between gap-2.5 mb-3">
         <div>
-          <div className="flex items-center gap-2.5 flex-wrap">
-            <h3 className="text-lg sm:text-xl font-bold text-[#F8FAFC]">
+          <div className="flex items-center gap-2 flex-wrap">
+            <h2 className="text-base sm:text-lg font-bold text-[#F8FAFC]">
               {teamTorqueMode
                 ? 'Cap Optimizer — Wheel HP, Torque & Headroom Envelope'
                 : isGpsOnly
                 ? 'Wheel Horsepower vs. Road Speed (GPS-Only Dyno)'
                 : 'Wheel Horsepower & Torque Dyno'}
-            </h3>
+            </h2>
             {isGpsOnly && (
-              <span className="text-xs font-mono font-semibold px-2.5 py-0.5 rounded-full bg-sky-500/15 border border-sky-500/35 text-sky-300">
-                GPS-ONLY MODE
+              <span className="text-xs font-mono font-semibold px-2 py-0.5 rounded-full bg-sky-500/15 border border-sky-500/35 text-sky-300">
+                GPS-ONLY
               </span>
             )}
-            <span className="text-xs font-mono font-semibold px-2.5 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/35 text-amber-300">
-              {modeMeta.fullName} ({resolveCorrectionFactor(c, correctionMode).toFixed(3)}x)
+            <span className="text-xs font-mono font-semibold px-2 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/35 text-amber-300">
+              {modeMeta.shortLabel} ({resolveCorrectionFactor(c, correctionMode).toFixed(3)}x)
             </span>
             {teamTorqueMode && (
-              <span className="text-xs font-mono px-2.5 py-0.5 rounded-full bg-sky-500/15 border border-sky-400/40 text-sky-300">
+              <span className="text-xs font-mono px-2 py-0.5 rounded-full bg-sky-500/15 border border-sky-400/40 text-sky-300">
                 CAP CALIBRATION MODE
               </span>
             )}
             {cfOutOfBounds && (
               <span
-                title="High-altitude weather correction factor (>7%). Switch Weather Correction Standard above to Uncorr to view raw trackside power."
-                className="inline-flex items-center gap-1 text-xs font-medium px-2.5 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/40 text-amber-300"
+                title="High-altitude weather correction factor (>7%). Switch Dyno Standard above to Uncorr to view raw trackside power."
+                className="inline-flex items-center gap-1 text-xs font-medium px-2 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/40 text-amber-300"
               >
                 <AlertTriangle className="w-3.5 h-3.5" />
                 High-Altitude Adjustment
               </span>
             )}
           </div>
-          <p className="text-sm text-[#94A3B8] mt-1">
-            {data.wot_samples.toLocaleString()} full-throttle data points &bull; {lapWindowStamp} &bull;{' '}
+          <p className="text-xs sm:text-sm text-[#94A3B8] mt-0.5">
+            {data.wot_samples.toLocaleString()} full-throttle points &bull; {lapWindowStamp} &bull;{' '}
             {data.track_name}
           </p>
         </div>
 
-        {/* Clean Right Toolbar: View Switcher + Dynojet CSV + Full CSV + Chart Options Sub-Menu */}
+        {/* Clean Right Toolbar: 1-Click Setup/Baseline Compare + View Switcher + Chart Options */}
         <div className="flex flex-wrap items-center gap-2">
+          {/* 1-Click A/B Comparison Selector (Setups, Past Sessions, or Pin Current) */}
+          <div className="inline-flex items-center gap-1.5 rounded-lg bg-[#0C1017] px-2.5 py-1 border border-[#2C3A4E]">
+            <GitCompareArrows className="w-3.5 h-3.5 text-indigo-300 shrink-0" />
+            <label htmlFor="dyno-compare-select" className="text-xs font-medium text-[#94A3B8] shrink-0">
+              Compare:
+            </label>
+            {onSelectComparison && comparisonOptions.length > 0 ? (
+              <select
+                id="dyno-compare-select"
+                value={activeComparisonValue}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  if (val === '__pin_current__') {
+                    onPinBaseline();
+                  } else if (val === 'none') {
+                    onClearBaseline();
+                  } else {
+                    onSelectComparison(val);
+                  }
+                }}
+                className="bg-transparent text-xs font-semibold text-[#F1F5F9] focus:outline-none cursor-pointer max-w-[190px] truncate"
+              >
+                <option value="none" className="bg-[#0C1017] text-[#CBD5E1]">
+                  None
+                </option>
+                {comparisonOptions.map((opt) => (
+                  <option key={opt.value} value={opt.value} className="bg-[#0C1017] text-[#F1F5F9]">
+                    {opt.label}
+                  </option>
+                ))}
+                <option value="__pin_current__" className="bg-[#0C1017] text-amber-300">
+                  + Pin Current Curve…
+                </option>
+              </select>
+            ) : !pinnedBaseline ? (
+              <button
+                id="dyno-compare-select"
+                type="button"
+                onClick={onPinBaseline}
+                className="touch-inline text-xs font-semibold text-amber-300 hover:text-amber-200 cursor-pointer"
+              >
+                Pin Current Curve
+              </button>
+            ) : (
+              <span className="inline-flex items-center gap-1.5 text-xs font-mono text-indigo-200">
+                <span className="max-w-[160px] truncate" title={pinnedBaseline.label}>
+                  {pinnedBaseline.label}
+                </span>
+                <button
+                  type="button"
+                  aria-label="Clear pinned comparison curve"
+                  onClick={onClearBaseline}
+                  className="touch-inline p-0.5 text-indigo-300 hover:text-white cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </span>
+            )}
+          </div>
+
           {/* View Mode Switcher */}
           {!teamTorqueMode ? (
-            <div className="inline-flex rounded-lg bg-[#0C1017] p-0.5 border border-[#2C3A4E]">
+            <div
+              className="inline-flex rounded-lg bg-[#0C1017] p-0.5 border border-[#2C3A4E]"
+              role="group"
+              aria-label="Dyno display mode"
+            >
               <button
                 type="button"
+                aria-pressed={officialView === 'chart'}
                 onClick={() => setOfficialView('chart')}
-                className={`px-3 py-1.5 rounded-md text-sm font-semibold cursor-pointer transition-colors ${
+                className={`touch-inline px-3 py-1 rounded-md text-xs sm:text-sm font-semibold cursor-pointer transition-colors ${
                   officialView === 'chart' ? 'bg-[#1E293B] text-[#F1F5F9]' : 'text-[#94A3B8] hover:text-white'
                 }`}
               >
@@ -411,8 +517,9 @@ export const VirtualDynoPanel: React.FC<VirtualDynoPanelProps> = ({
               </button>
               <button
                 type="button"
+                aria-pressed={officialView === 'table'}
                 onClick={() => setOfficialView('table')}
-                className={`px-3 py-1.5 rounded-md text-sm font-semibold cursor-pointer transition-colors ${
+                className={`touch-inline px-3 py-1 rounded-md text-xs sm:text-sm font-semibold cursor-pointer transition-colors ${
                   officialView === 'table' ? 'bg-[#1E293B] text-[#F1F5F9]' : 'text-[#94A3B8] hover:text-white'
                 }`}
               >
@@ -420,11 +527,16 @@ export const VirtualDynoPanel: React.FC<VirtualDynoPanelProps> = ({
               </button>
             </div>
           ) : (
-            <div className="inline-flex rounded-lg bg-[#0C1017] p-0.5 border border-[#2C3A4E]">
+            <div
+              className="inline-flex rounded-lg bg-[#0C1017] p-0.5 border border-[#2C3A4E]"
+              role="group"
+              aria-label="Calibration display mode"
+            >
               <button
                 type="button"
+                aria-pressed={teamView === 'dual'}
                 onClick={() => setTeamView('dual')}
-                className={`px-3 py-1.5 rounded-md text-xs sm:text-sm font-semibold cursor-pointer ${
+                className={`touch-inline px-2.5 py-1 rounded-md text-xs font-semibold cursor-pointer ${
                   teamView === 'dual'
                     ? 'bg-sky-500/20 text-sky-200'
                     : 'text-[#94A3B8] hover:text-[#E2E8F0]'
@@ -434,8 +546,9 @@ export const VirtualDynoPanel: React.FC<VirtualDynoPanelProps> = ({
               </button>
               <button
                 type="button"
+                aria-pressed={teamView === 'envelope'}
                 onClick={() => setTeamView('envelope')}
-                className={`px-3 py-1.5 rounded-md text-xs sm:text-sm font-semibold cursor-pointer ${
+                className={`touch-inline px-2.5 py-1 rounded-md text-xs font-semibold cursor-pointer ${
                   teamView === 'envelope'
                     ? 'bg-emerald-500/20 text-emerald-200'
                     : 'text-[#94A3B8] hover:text-[#E2E8F0]'
@@ -445,8 +558,9 @@ export const VirtualDynoPanel: React.FC<VirtualDynoPanelProps> = ({
               </button>
               <button
                 type="button"
+                aria-pressed={teamView === 'table'}
                 onClick={() => setTeamView('table')}
-                className={`px-3 py-1.5 rounded-md text-xs sm:text-sm font-semibold cursor-pointer ${
+                className={`touch-inline px-2.5 py-1 rounded-md text-xs font-semibold cursor-pointer ${
                   teamView === 'table'
                     ? 'bg-[#1E293B] text-[#F1F5F9]'
                     : 'text-[#94A3B8] hover:text-[#E2E8F0]'
@@ -457,48 +571,14 @@ export const VirtualDynoPanel: React.FC<VirtualDynoPanelProps> = ({
             </div>
           )}
 
-          {/* 1-Click Dynojet WinPEP Compatible CSV Download */}
-          <button
-            id="btn-dynojet-winpep-csv"
-            type="button"
-            onClick={() =>
-              downloadDynojetWinpepCsv(data, {
-                correctionMode,
-              })
-            }
-            title={`Download clean Dynojet WinPEP-compatible CSV (Engine Speed, Power, Torque in ${modeMeta.shortLabel}) for Excel & series spreadsheets`}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm font-semibold bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-200 cursor-pointer transition-colors"
-          >
-            <FileSpreadsheet className="w-4 h-4 text-amber-300" />
-            Dynojet CSV
-          </button>
-
-          {/* 1-Click Full 50-RPM Engineering CSV Download */}
-          <button
-            id="btn-full-50rpm-csv"
-            type="button"
-            onClick={() =>
-              downloadDyno50RpmCsv(data, {
-                teamTorqueMode,
-                acceptedWhpLimit,
-                correctionMode,
-              })
-            }
-            title="Download full 50-RPM WHP & Torque engineering table with SAE/STD/DIN/Uncorrected & 95% CI"
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm font-semibold bg-[#0C1017] hover:bg-[#182232] border border-[#2C3A4E] text-emerald-300 cursor-pointer transition-colors"
-          >
-            <Download className="w-4 h-4" />
-            Full CSV
-          </button>
-
-          {/* Sub-Menu Toggle for Overlays & Baseline Pin */}
+          {/* Sub-Menu Toggle for Overlays & CSV Exports */}
           <button
             id="toggle-chart-options-btn"
             type="button"
+            aria-expanded={showChartOptions}
             onClick={() => setShowChartOptions((v) => !v)}
-            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm font-semibold border transition-colors cursor-pointer ${
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs sm:text-sm font-semibold border transition-colors cursor-pointer ${
               showChartOptions ||
-              pinnedBaseline ||
               showWotScatter ||
               showCrankBhp ||
               !showTorqueCurve
@@ -507,7 +587,7 @@ export const VirtualDynoPanel: React.FC<VirtualDynoPanelProps> = ({
             }`}
           >
             <Sliders className="w-4 h-4 text-sky-400" />
-            <span>Chart Options</span>
+            <span>Options</span>
             {showChartOptions ? (
               <ChevronUp className="w-4 h-4" />
             ) : (
@@ -517,25 +597,25 @@ export const VirtualDynoPanel: React.FC<VirtualDynoPanelProps> = ({
         </div>
       </div>
 
-      {/* Collapsible Sub-Menu: Curve Overlays & A/B Baseline Comparison */}
+      {/* Collapsible Sub-Menu: Curve Overlays & CSV Downloads */}
       {showChartOptions && (
-        <div className="mb-3.5 rounded-xl border border-slate-800 bg-[#0A0E15] p-4">
+        <div className="mb-3 rounded-xl border border-slate-800 bg-[#0A0E15] p-3.5">
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex flex-wrap items-center gap-3">
+            <div className="flex flex-wrap items-center gap-2.5">
               {!teamTorqueMode && !isGpsOnly && officialView === 'chart' && (
-                <label className="flex items-center gap-2 text-sm text-[#CBD5E1] cursor-pointer select-none px-3 py-1.5 rounded-lg bg-[#0C1017] border border-[#2C3A4E]">
+                <label className="flex items-center gap-2 text-xs sm:text-sm text-[#CBD5E1] cursor-pointer select-none px-3 py-1.5 rounded-lg bg-[#0C1017] border border-[#2C3A4E]">
                   <input
                     type="checkbox"
                     checked={showTorqueCurve}
                     onChange={(e) => setShowTorqueCurve(e.target.checked)}
                     className="accent-sky-400 w-4 h-4"
                   />
-                  Show Wheel Torque Curve (lb-ft)
+                  Show Wheel Torque ({tqUnit})
                 </label>
               )}
 
               {isChartVisible && (data.wot_scatter_samples?.length ?? 0) > 0 && (
-                <label className="flex items-center gap-2 text-sm text-[#CBD5E1] cursor-pointer select-none px-3 py-1.5 rounded-lg bg-[#0C1017] border border-[#2C3A4E]">
+                <label className="flex items-center gap-2 text-xs sm:text-sm text-[#CBD5E1] cursor-pointer select-none px-3 py-1.5 rounded-lg bg-[#0C1017] border border-[#2C3A4E]">
                   <input
                     type="checkbox"
                     checked={showWotScatter}
@@ -547,7 +627,7 @@ export const VirtualDynoPanel: React.FC<VirtualDynoPanelProps> = ({
               )}
 
               {!teamTorqueMode && officialView === 'chart' && (
-                <label className="flex items-center gap-2 text-sm text-[#CBD5E1] cursor-pointer select-none px-3 py-1.5 rounded-lg bg-[#0C1017] border border-[#2C3A4E]">
+                <label className="flex items-center gap-2 text-xs sm:text-sm text-[#CBD5E1] cursor-pointer select-none px-3 py-1.5 rounded-lg bg-[#0C1017] border border-[#2C3A4E]">
                   <input
                     type="checkbox"
                     checked={showCrankBhp}
@@ -559,40 +639,39 @@ export const VirtualDynoPanel: React.FC<VirtualDynoPanelProps> = ({
               )}
             </div>
 
-            {/* Pin A/B Baseline Overlay */}
-            <div>
-              {!pinnedBaseline ? (
-                <button
-                  type="button"
-                  onClick={onPinBaseline}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm font-medium bg-[#0C1017] hover:bg-[#17202E] border border-[#2C3A4E] text-[#CBD5E1] cursor-pointer transition-colors"
-                >
-                  <Pin className="w-4 h-4 text-amber-400" />
-                  Pin Curve to Compare Another Run
-                </button>
-              ) : (
-                <div className="inline-flex items-center gap-2 rounded-lg bg-indigo-950/45 border border-indigo-400/45 px-3 py-1.5 text-sm">
-                  <GitCompareArrows className="w-4 h-4 text-indigo-300 shrink-0" />
-                  <span className="font-mono text-indigo-200 max-w-[200px] truncate" title={pinnedBaseline.label}>
-                    Comparing vs {pinnedBaseline.label}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={onPinBaseline}
-                    className="px-2 py-0.5 rounded bg-indigo-500/25 hover:bg-indigo-500/40 text-xs font-semibold text-indigo-100 cursor-pointer"
-                  >
-                    Replace
-                  </button>
-                  <button
-                    type="button"
-                    onClick={onClearBaseline}
-                    title="Clear comparison curve"
-                    className="text-indigo-300 hover:text-white cursor-pointer"
-                  >
-                    <X className="w-4 h-4" />
-                  </button>
-                </div>
-              )}
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                id="btn-dynojet-winpep-csv"
+                type="button"
+                onClick={() => downloadDynojetWinpepCsv(data, { correctionMode })}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-200 cursor-pointer"
+              >
+                <FileSpreadsheet className="w-3.5 h-3.5 text-amber-300" />
+                Dynojet CSV
+              </button>
+              <button
+                id="btn-full-50rpm-csv"
+                type="button"
+                onClick={() =>
+                  downloadDyno50RpmCsv(data, {
+                    teamTorqueMode,
+                    acceptedWhpLimit,
+                    correctionMode,
+                  })
+                }
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-[#0C1017] hover:bg-[#182232] border border-[#2C3A4E] text-emerald-300 cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5" />
+                Full 50-RPM CSV
+              </button>
+              <button
+                type="button"
+                onClick={onPinBaseline}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-[#0C1017] hover:bg-[#17202E] border border-[#2C3A4E] text-[#CBD5E1] cursor-pointer"
+              >
+                <Pin className="w-3.5 h-3.5 text-amber-400" />
+                {pinnedBaseline ? 'Replace Pinned Curve' : 'Pin Current Curve'}
+              </button>
             </div>
           </div>
         </div>
@@ -602,10 +681,13 @@ export const VirtualDynoPanel: React.FC<VirtualDynoPanelProps> = ({
       {teamTorqueMode && (
         <div className="mb-3 p-3 rounded-lg bg-[#0B111A] border border-sky-500/30 flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-3">
-            <div className="flex items-center gap-1.5 text-xs font-semibold text-sky-200">
+            <label
+              htmlFor="accepted-whp-limit-input"
+              className="flex items-center gap-1.5 text-xs font-semibold text-sky-200"
+            >
               <Target className="w-4 h-4 text-emerald-400" />
               Target WHP Cap:
-            </div>
+            </label>
             <div className="flex items-center">
               <button
                 type="button"
@@ -661,30 +743,40 @@ export const VirtualDynoPanel: React.FC<VirtualDynoPanelProps> = ({
         </div>
       )}
 
-      {/* Stationary Crosshair Readout Strip (Always Shows Both WHP & Torque) */}
+      {/* Stationary Crosshair Readout Strip (Touch-Safe with 1-Tap Reset to Peak) */}
       {isChartVisible && readoutPt && (
-        <div className="mb-3 rounded-lg border border-[#1E2B3E] bg-[#0C1017] px-4 py-2.5 flex flex-wrap items-center justify-between gap-x-5 gap-y-1.5 text-sm font-mono">
-          <div className="flex flex-wrap items-center gap-x-5 gap-y-1">
-            <span
-              className={`px-2 py-0.5 rounded text-xs font-bold tracking-wider ${
-                activeReadoutPoint.isHover
-                  ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
-                  : 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
-              }`}
-            >
-              {activeReadoutPoint.isHover ? 'HOVER' : 'PEAK WHP'}
-            </span>
+        <div className="mb-3 rounded-lg border border-[#1E2B3E] bg-[#0C1017] px-3.5 py-2 flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5 text-xs sm:text-sm font-mono">
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+            {activeReadoutPoint.isHover ? (
+              <button
+                type="button"
+                onClick={() => setHoverRpm(null)}
+                title="Reset crosshair readout to Peak WHP"
+                className="touch-inline inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs font-bold bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border border-amber-500/45 cursor-pointer"
+              >
+                <span>CURSOR</span>
+                <X className="w-3 h-3" />
+                <span>Peak</span>
+              </button>
+            ) : (
+              <span className="px-2 py-0.5 rounded text-xs font-bold tracking-wider bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                PEAK WHP
+              </span>
+            )}
 
             <span>
               <span className="text-[#94A3B8]">{isGpsOnly ? 'Speed:' : 'RPM:'}</span>{' '}
               <strong className="text-[#F8FAFC]">
-                {readoutPt.rpm.toLocaleString()}
-                {isGpsOnly ? ' mph' : ''}
+                {isGpsOnly
+                  ? formatSpeedFromMph(readoutPt.rpm, unitSystem, 0)
+                  : readoutPt.rpm.toLocaleString()}
               </strong>
               {!isGpsOnly && (
                 <>
                   {' '}
-                  <span className="text-[#64748B]">(~{readoutMph4.toFixed(0)} mph in 4th)</span>
+                  <span className="text-[#8E9EB3]">
+                    (~{formatSpeedFromMph(readoutMph4, unitSystem, 0)} in 4th)
+                  </span>
                 </>
               )}
             </span>
@@ -695,11 +787,11 @@ export const VirtualDynoPanel: React.FC<VirtualDynoPanelProps> = ({
               {readoutPt.deltaWhp !== null && (
                 <span
                   className={`ml-1.5 font-semibold ${
-                    readoutPt.deltaWhp >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                    readoutPt.deltaWhp >= -0.04 ? 'text-emerald-400' : 'text-rose-400'
                   }`}
                 >
-                  ({readoutPt.deltaWhp >= 0 ? '+' : ''}
-                  {readoutPt.deltaWhp.toFixed(1)})
+                  ({readoutPt.deltaWhp >= -0.04 ? '+' : ''}
+                  {(Math.abs(readoutPt.deltaWhp) < 0.05 ? 0 : readoutPt.deltaWhp).toFixed(1)})
                 </span>
               )}
             </span>
@@ -707,15 +799,15 @@ export const VirtualDynoPanel: React.FC<VirtualDynoPanelProps> = ({
             {!isGpsOnly && (
               <span>
                 <span className="text-[#94A3B8]">Torque:</span>{' '}
-                <strong className="text-sky-300">{readoutPt.wtq_lbft.toFixed(1)} lb-ft</strong>
+                <strong className="text-sky-300">{readoutPt.wtq_lbft.toFixed(1)} {tqUnit}</strong>
                 {readoutPt.deltaWtq !== null && (
                   <span
                     className={`ml-1.5 font-semibold ${
-                      readoutPt.deltaWtq >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                      readoutPt.deltaWtq >= -0.04 ? 'text-emerald-400' : 'text-rose-400'
                     }`}
                   >
-                    ({readoutPt.deltaWtq >= 0 ? '+' : ''}
-                    {readoutPt.deltaWtq.toFixed(1)})
+                    ({readoutPt.deltaWtq >= -0.04 ? '+' : ''}
+                    {(Math.abs(readoutPt.deltaWtq) < 0.05 ? 0 : readoutPt.deltaWtq).toFixed(1)})
                   </span>
                 )}
               </span>
@@ -737,30 +829,30 @@ export const VirtualDynoPanel: React.FC<VirtualDynoPanelProps> = ({
               )
             ) : (
               <span>
-                <span className="text-[#64748B]">vs Cap:</span>{' '}
+                <span className="text-[#8E9EB3]">vs Cap:</span>{' '}
                 <strong
                   className={
                     readoutPt.delta_wtq_to_cap < -0.4 ? 'text-red-400' : 'text-emerald-300'
                   }
                 >
                   {readoutPt.delta_wtq_to_cap >= 0 ? '+' : ''}
-                  {readoutPt.delta_wtq_to_cap.toFixed(1)} lb-ft
+                  {convertTorque(readoutPt.delta_wtq_to_cap, unitSystem).toFixed(1)} {tqUnit}
                 </strong>
               </span>
             )}
           </div>
 
-          <div className="flex flex-wrap items-center gap-3 text-[11px]">
+          <div className="flex flex-wrap items-center gap-3 text-xs">
             {showWotScatter && (
               <div className="flex items-center gap-2.5 text-[#94A3B8]">
-                <span className="inline-flex items-center gap-1">
-                  <span className="w-2 h-2 rounded-full bg-sky-400" /> 3rd
+                <span className="inline-flex items-center gap-1 text-violet-300">
+                  {getGearSymbol(3)} 3rd
                 </span>
-                <span className="inline-flex items-center gap-1">
-                  <span className="w-2 h-2 rounded-full bg-amber-400" /> 4th
+                <span className="inline-flex items-center gap-1 text-amber-300">
+                  {getGearSymbol(4)} 4th
                 </span>
-                <span className="inline-flex items-center gap-1">
-                  <span className="w-2 h-2 rounded-full bg-emerald-400" /> 5th
+                <span className="inline-flex items-center gap-1 text-emerald-300">
+                  {getGearSymbol(5)} 5th
                 </span>
               </div>
             )}
@@ -786,26 +878,31 @@ export const VirtualDynoPanel: React.FC<VirtualDynoPanelProps> = ({
                 onMouseLeave={handleChartMouseLeave}
                 margin={{ top: 10, right: effectiveShowTorque ? 12 : 18, bottom: 8, left: 2 }}
               >
-                <CartesianGrid stroke="#1E293B" strokeDasharray="3 3" />
+                <CartesianGrid
+                  stroke={theme === 'daylight' ? '#CBD5E1' : '#1E293B'}
+                  strokeDasharray="3 3"
+                />
                 <XAxis
                   dataKey="rpm"
                   type="number"
                   domain={isGpsOnly ? ['dataMin - 2', 'dataMax + 2'] : ['dataMin - 100', 'dataMax + 100']}
-                  tickFormatter={(v) => (isGpsOnly ? `${v} mph` : `${v}`)}
-                  stroke="#94A3B8"
-                  tick={{ fontSize: 13, fontFamily: 'JetBrains Mono' }}
+                  tickFormatter={(v) =>
+                    isGpsOnly ? `${Math.round(convertSpeedFromMph(Number(v), unitSystem))} ${spdUnit}` : `${v}`
+                  }
+                  stroke={theme === 'daylight' ? '#475569' : '#94A3B8'}
+                  tick={{ fontSize: 12, fontFamily: 'JetBrains Mono' }}
                 />
                 <YAxis
                   yAxisId="hp"
                   domain={effectiveShowTorque ? sharedDualDomain : ['auto', 'auto']}
-                  stroke="#F59E0B"
-                  tick={{ fontSize: 13, fontFamily: 'JetBrains Mono' }}
+                  stroke={theme === 'daylight' ? '#B45309' : '#F59E0B'}
+                  tick={{ fontSize: 12, fontFamily: 'JetBrains Mono' }}
                   width={54}
                   label={{
                     value: modeMeta.axisLabel,
                     angle: -90,
                     position: 'insideLeft',
-                    fill: '#F59E0B',
+                    fill: theme === 'daylight' ? '#B45309' : '#F59E0B',
                     fontSize: 12,
                   }}
                 />
@@ -814,14 +911,14 @@ export const VirtualDynoPanel: React.FC<VirtualDynoPanelProps> = ({
                     yAxisId="tq"
                     orientation="right"
                     domain={sharedDualDomain}
-                    stroke="#38BDF8"
-                    tick={{ fontSize: 13, fontFamily: 'JetBrains Mono' }}
+                    stroke={theme === 'daylight' ? '#0284C7' : '#38BDF8'}
+                    tick={{ fontSize: 12, fontFamily: 'JetBrains Mono' }}
                     width={56}
                     label={{
-                      value: modeMeta.torqueAxisLabel,
+                      value: unitSystem === 'metric' ? modeMeta.torqueAxisLabel.replace('lb-ft', 'N·m') : modeMeta.torqueAxisLabel,
                       angle: 90,
                       position: 'insideRight',
-                      fill: '#38BDF8',
+                      fill: theme === 'daylight' ? '#0284C7' : '#38BDF8',
                       fontSize: 12,
                     }}
                   />
@@ -836,19 +933,19 @@ export const VirtualDynoPanel: React.FC<VirtualDynoPanelProps> = ({
                   wrapperStyle={{ fontSize: '13px', fontFamily: 'Inter', paddingTop: '10px' }}
                 />
 
-                {/* Classic 5,252 RPM WHP = Torque Crossover Reference */}
-                {effectiveShowTorque && has5252Crossover && (
+                {/* Classic 5,252 RPM WHP = lb-ft Torque Crossover Reference */}
+                {effectiveShowTorque && has5252Crossover && unitSystem === 'imperial' && (
                   <ReferenceLine
                     yAxisId="hp"
                     x={5252}
-                    stroke="#475569"
+                    stroke="#64748B"
                     strokeDasharray="3 3"
                     strokeWidth={1.1}
                     label={{
                       value: '5,252 RPM (HP = TQ)',
                       position: 'insideTopRight',
-                      fill: '#94A3B8',
-                      fontSize: 10,
+                      fill: theme === 'daylight' ? '#475569' : '#94A3B8',
+                      fontSize: 11,
                     }}
                   />
                 )}
@@ -860,9 +957,9 @@ export const VirtualDynoPanel: React.FC<VirtualDynoPanelProps> = ({
                     yAxisId="hp"
                     x={s.rpm}
                     y={s.whp}
-                    r={2.4}
-                    fill={gearScatterColor(s.gear)}
-                    fillOpacity={0.42}
+                    r={2.5}
+                    fill={gearScatterColor(s.gear, theme)}
+                    fillOpacity={0.48}
                     stroke="none"
                     ifOverflow="hidden"
                   />
@@ -968,8 +1065,8 @@ export const VirtualDynoPanel: React.FC<VirtualDynoPanelProps> = ({
                     yAxisId="tq"
                     type="monotone"
                     dataKey="wtq_lbft"
-                    name="Wheel Torque (lb-ft)"
-                    stroke="#38BDF8"
+                    name={`Wheel Torque (${tqUnit})`}
+                    stroke={theme === 'daylight' ? '#0284C7' : '#38BDF8'}
                     strokeWidth={2.85}
                     dot={false}
                     isAnimationActive={false}
@@ -982,7 +1079,7 @@ export const VirtualDynoPanel: React.FC<VirtualDynoPanelProps> = ({
                   type="monotone"
                   dataKey="whp"
                   name="Wheel HP (WHP)"
-                  stroke="#F59E0B"
+                  stroke={theme === 'daylight' ? '#D97706' : '#F59E0B'}
                   strokeWidth={3}
                   dot={false}
                   isAnimationActive={false}
@@ -1052,17 +1149,17 @@ export const VirtualDynoPanel: React.FC<VirtualDynoPanelProps> = ({
           <div className="h-80 sm:h-96 overflow-y-auto border border-[#1F2937] rounded-md bg-[#0C1017]">
             <table className="w-full text-left border-collapse text-xs font-mono">
               <thead className="sticky top-0 bg-[#141B26] text-[#94A3B8] border-b border-[#2C3A4E]">
-                <tr>
-                  <th className="py-2 px-3">{isGpsOnly ? 'Road Speed' : 'Engine RPM'}</th>
+                <tr className="text-xs">
+                  <th className="py-2 px-3">{isGpsOnly ? `Road Speed (${spdUnit})` : 'Engine RPM'}</th>
                   <th className="py-2 px-3">Wheel HP</th>
-                  {!isGpsOnly && <th className="py-2 px-3">Wheel Torque</th>}
+                  {!isGpsOnly && <th className="py-2 px-3">Torque ({tqUnit})</th>}
                   {pinnedBaseline && (
                     <th className="py-2 px-3">{isGpsOnly ? 'ΔWHP' : 'ΔWHP / ΔTQ'}</th>
                   )}
                   <th className="py-2 px-3">WHP 95% CI</th>
                   {!isGpsOnly && <th className="py-2 px-3">Torque 95% CI</th>}
                   <th className="py-2 px-3">Est. Crank</th>
-                  {!isGpsOnly && <th className="py-2 px-3">4th Gear MPH</th>}
+                  {!isGpsOnly && <th className="py-2 px-3">4th Gear ({spdUnit})</th>}
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#1A2230]">
@@ -1084,7 +1181,7 @@ export const VirtualDynoPanel: React.FC<VirtualDynoPanelProps> = ({
                     ? sampleBaselineAtRpm(pinnedBaseline.dyno_smooth_50rpm, row.rpm, baseCorrScale)
                     : null;
                   const dWhp = baseS ? row.whp - baseS.whp : null;
-                  const dWtq = baseS ? row.wtq_lbft - baseS.wtq : null;
+                  const dWtq = baseS ? row.wtq_lbft - convertTorque(baseS.wtq, unitSystem) : null;
                   return (
                     <tr
                       key={row.rpm}
@@ -1097,8 +1194,9 @@ export const VirtualDynoPanel: React.FC<VirtualDynoPanelProps> = ({
                       }
                     >
                       <td className="py-1.5 px-3 font-semibold whitespace-nowrap">
-                        {row.rpm.toLocaleString()}
-                        {isGpsOnly ? ' mph' : ''}
+                        {isGpsOnly
+                          ? formatSpeedFromMph(row.rpm, unitSystem, 0)
+                          : row.rpm.toLocaleString()}
                         {isPeakWhp ? ' • PK HP' : ''}
                         {isPeakWtq ? ' • PK TQ' : ''}
                       </td>
@@ -1107,14 +1205,14 @@ export const VirtualDynoPanel: React.FC<VirtualDynoPanelProps> = ({
                       </td>
                       {!isGpsOnly && (
                         <td className="py-1.5 px-3 font-bold text-sky-300 whitespace-nowrap">
-                          {row.wtq_lbft.toFixed(1)} lb-ft
+                          {row.wtq_lbft.toFixed(1)} {tqUnit}
                         </td>
                       )}
                       {pinnedBaseline && (
                         <td
                           className={`py-1.5 px-3 font-semibold whitespace-nowrap ${
                             dWhp === null
-                              ? 'text-[#64748B]'
+                              ? 'text-[#8E9EB3]'
                               : dWhp >= 0
                                 ? 'text-emerald-400'
                                 : 'text-rose-400'
@@ -1126,7 +1224,7 @@ export const VirtualDynoPanel: React.FC<VirtualDynoPanelProps> = ({
                             ? `${dWhp >= 0 ? '+' : ''}${dWhp.toFixed(1)} HP`
                             : dWtq === null
                             ? '—'
-                            : `${dWhp >= 0 ? '+' : ''}${dWhp.toFixed(1)} HP / ${dWtq >= 0 ? '+' : ''}${dWtq.toFixed(1)} lb-ft`}
+                            : `${dWhp >= 0 ? '+' : ''}${dWhp.toFixed(1)} HP / ${dWtq >= 0 ? '+' : ''}${dWtq.toFixed(1)} ${tqUnit}`}
                         </td>
                       )}
                       <td className="py-1.5 px-3 text-[#94A3B8] whitespace-nowrap">
@@ -1140,11 +1238,11 @@ export const VirtualDynoPanel: React.FC<VirtualDynoPanelProps> = ({
                       <td className="py-1.5 px-3 text-[#E2E8F0] whitespace-nowrap">
                         {isGpsOnly
                           ? `${row.bhp.toFixed(0)} BHP`
-                          : `${row.bhp.toFixed(0)} BHP / ${row.ctq_lbft.toFixed(0)} lb-ft`}
+                          : `${row.bhp.toFixed(0)} BHP / ${row.ctq_lbft.toFixed(0)} ${tqUnit}`}
                       </td>
                       {!isGpsOnly && (
                         <td className="py-1.5 px-3 text-[#94A3B8] whitespace-nowrap">
-                          {estimate4thGearMph(row.rpm, data).toFixed(0)} mph
+                          {formatSpeedFromMph(estimate4thGearMph(row.rpm, data), unitSystem, 0)}
                         </td>
                       )}
                     </tr>

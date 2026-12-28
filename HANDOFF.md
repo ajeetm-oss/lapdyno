@@ -3,7 +3,7 @@
 ## Architecture
 - **Frontend (`frontend/`)**: React 19 + TypeScript + Vite 8 + Tailwind CSS v4. Runs 100% client-side via `frontend/src/offlineEngine.ts` + `frontend/src/xrkParser.ts` (all physics, multi-format parsing including native binary AiM RaceStudio `.xrk`/`.xrz`, 6-gate anti-cheat, zero-shot custom column mapper, and photo/weather priors work offline in the browser with no backend required — 100% compatible with Firebase Spark Free Tier).
 - **Backend (`backend/`)**: Optional FastAPI + NumPy/SciPy reference engine (`backend/app/physics.py`, `backend/app/parsers.py`, `backend/app/xrk_parser.py`) kept in 0.00 WHP parity with the TypeScript offline engine, covered by `pytest` (`backend/tests/test_trackdyno.py`).
-- **Static Hosting (`docs/`, `firebase.json`, `.firebaserc`)**: Pre-built static bundle deployed to Firebase Hosting (`https://trackdyno-cf096.web.app`).
+- **Static Hosting (`docs/`, `docs-redirect/`, `firebase.json`, `.firebaserc`)**: Pre-built static bundle deployed to Firebase Hosting at `https://lapdyno.web.app` (with `https://trackdyno-cf096.web.app` 301-redirecting to `https://lapdyno.web.app`).
 - **Personas (`.agents/agents/`)**: `orchestrator`, `track_admin_end_user`, and `race_engineer_qa` persona definitions for `/teamwork` QA cycles.
 
 ## Quick Start (New Machine / Personal Account)
@@ -22,7 +22,7 @@ cd ../backend
 PYTHONPATH=. ./.venv/bin/pytest tests/test_trackdyno.py -q
 PYTHONPATH=. ./.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000
 
-# 3. Firebase Hosting (Spark Free Tier — https://trackdyno-cf096.web.app)
+# 3. Firebase Hosting (Spark Free Tier — https://lapdyno.web.app)
 cd ../frontend
 npm run build:hosting     # builds frontend/dist and syncs ../docs (+ 404.html)
 npm run deploy:firebase   # builds, syncs ../docs, and deploys via firebase-tools

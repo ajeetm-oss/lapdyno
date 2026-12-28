@@ -1,5 +1,6 @@
 import csv
 import io
+import math
 import os
 import re
 import zipfile
@@ -9,7 +10,10 @@ import numpy as np
 import pandas as pd
 
 from .models import ChannelMappingInfo
-from .xrk_parser import is_xrk_or_xrz_bytes, parse_xrk_bytes
+from .native_binary_parsers import (
+    is_supported_binary_telemetry_bytes,
+    parse_supported_binary_telemetry_bytes,
+)
 
 
 @dataclass
@@ -22,17 +26,15 @@ class ParsedSession:
     channel_mappings: List[ChannelMappingInfo]
 
 
-SUPPORTED_TEXT_EXTS = (".csv", ".vbo", ".tsv", ".msl", ".txt")
-SUPPORTED_BINARY_EXTS = (".xrk", ".xrz")
+SUPPORTED_TEXT_EXTS = (".csv", ".vbo", ".tsv", ".msl", ".txt", ".log")
+SUPPORTED_BINARY_EXTS = (".xrk", ".xrz", ".zrk", ".ld", ".ibt")
 SUPPORTED_UPLOAD_EXTS = SUPPORTED_TEXT_EXTS + SUPPORTED_BINARY_EXTS
 
 BINARY_LOGGER_HINTS: Dict[str, str] = {
     ".drk": "AiM RaceStudio 2/3 (open the .DRK file and choose Export -> CSV)",
-    ".ld": "MoTeC i2 Pro (open the .LD log and choose File -> Export Data -> CSV)",
-    ".ldx": "MoTeC i2 Pro (export the corresponding .LD telemetry log to CSV; .LDX only stores metadata)",
+    ".ldx": "MoTeC i2 Pro (.LDX only stores lap/beacon metadata — upload the corresponding .LD telemetry log)",
     ".rcz": "RaceChrono Pro (open the session and export as CSV v3 or VBO)",
     ".dbn": "RaceBox app (export the session as CSV or VBO)",
-    ".ibt": "iRacing / MoTeC (export the session to CSV)",
     ".hmp": "SoloStorm / Harry's LapTimer (export the session as CSV)",
 }
 
@@ -119,6 +121,7 @@ CHANNEL_ALIASES: Dict[str, List[str]] = {
         "acc_lat", "lat_g_sensor", "lat_accel", "accel_lat",
         "lateral_g", "latacc", "imu_lat_g", "ay_g", "g_lat", "lateral accel",
         "gps_lat_acc", "accely", "accel_y", "lateral",
+        "cg accel lateral", "cg_accel_lateral", "lataccel",
     ],
     "steer_deg": [
         "steering_angle", "steeringangle", "steer_angle", "steerangle", "steer_deg",
@@ -137,10 +140,11 @@ CHANNEL_ALIASES: Dict[str, List[str]] = {
         "distance", "lap distance", "lap distance (m)", "lapdistance",
         "dist", "distance (m)", "odom", "distance_traveled", "cumulative_distance",
         "total_distance", "track_distance", "dist_km", "dist_ft", "dist_mi",
-        "gps_distance", "run_distance",
+        "gps_distance", "run_distance", "lapdist", "lap_dist",
     ],
     "fuel_pct": [
         "fuel_level", "fuel level", "fuel", "fuel (%)", "fuel_pct", "fuellevel",
+        "fuellevelpct", "fuel_level_pct",
         "fuel_lvl", "fuel_remaining", "fuel_tank_pct", "can_fuel",
     ],
     "gear_raw": [
@@ -635,7 +639,7 @@ def _map_and_normalize_dataframe(
     if "lat_deg" not in selected or "lon_deg" not in selected:
         raise ValueError(
             "Telemetry file is missing GPS Latitude / Longitude columns. "
-            "TrackDyno requires 2D GPS coordinates to map track grade and verify speed. "
+            "LapDyno requires 2D GPS coordinates to map track grade and verify speed. "
             'If your log uses custom headers, click "Car Photo & Columns" -> "Custom Column Mapper".'
         )
     has_rpm_col = "rpm" in selected
@@ -1602,6 +1606,58 @@ def _parse_motec_or_aim_or_generic_csv(
     return platform, df, units_map, beacon_markers, decimal_comma
 
 
+CIRCUIT_START_FINISH_GATES: List[Dict[str, Any]] = [
+    {
+        "id": "thunderhill_east",
+        "circuit_id": "thunderhill",
+        "lat_deg": 39.5384764,
+        "lon_deg": -122.3311785,
+        "heading_deg": 179.6,
+        "gate_half_width_m": 34.0,
+    },
+    {
+        "id": "thunderhill_west",
+        "circuit_id": "thunderhill",
+        "lat_deg": 39.5374544,
+        "lon_deg": -122.3387965,
+        "heading_deg": 353.3,
+        "gate_half_width_m": 34.0,
+    },
+    {
+        "id": "sonoma_main",
+        "circuit_id": "sonoma",
+        "lat_deg": 38.161510,
+        "lon_deg": -122.454711,
+        "heading_deg": 307.4,
+        "gate_half_width_m": 34.0,
+    },
+    {
+        "id": "laguna_seca_main",
+        "circuit_id": "laguna_seca",
+        "lat_deg": 36.5864582,
+        "lon_deg": -121.7566371,
+        "heading_deg": 22.0,
+        "gate_half_width_m": 34.0,
+    },
+]
+
+
+def get_candidate_start_finish_gates(med_lat_deg: float, med_lon_deg: float) -> List[Dict[str, Any]]:
+    if not (np.isfinite(med_lat_deg) and np.isfinite(med_lon_deg)):
+        return []
+    vbox_pos_west = 24.0 <= med_lat_deg <= 52.0 and 65.0 <= med_lon_deg <= 125.5
+    norm_lon = -med_lon_deg if vbox_pos_west else med_lon_deg
+    cos_lat = math.cos(math.radians(med_lat_deg))
+    out: List[Dict[str, Any]] = []
+    for g in CIRCUIT_START_FINISH_GATES:
+        dy_m = (g["lat_deg"] - med_lat_deg) * 111320.0
+        dx_m = (g["lon_deg"] - norm_lon) * 111320.0 * cos_lat
+        if math.hypot(dx_m, dy_m) <= 6000.0:
+            eff_lon = -g["lon_deg"] if vbox_pos_west else g["lon_deg"]
+            out.append({**g, "eff_lon_deg": eff_lon, "lon_sign": -1.0 if vbox_pos_west else 1.0})
+    return out
+
+
 def segment_continuous_session_into_laps(
     df: pd.DataFrame,
     beacon_markers: Optional[List[float]] = None,
@@ -1650,34 +1706,82 @@ def segment_continuous_session_into_laps(
 
     lat = df["lat_deg"].to_numpy()
     lon = df["lon_deg"].to_numpy()
-    lat0 = np.deg2rad(np.nanmean(lat))
-    x = np.deg2rad(lon - np.nanmean(lon)) * 6371000.0 * np.cos(lat0)
-    y = np.deg2rad(lat - np.nanmean(lat)) * 6371000.0
+    mean_lat = float(np.nanmean(lat))
+    mean_lon = float(np.nanmean(lon))
+    lat0 = np.deg2rad(mean_lat)
+    cos_lat0 = float(np.cos(lat0))
+    x = np.deg2rad(lon - mean_lon) * 6371000.0 * cos_lat0
+    y = np.deg2rad(lat - mean_lat) * 6371000.0
+    vel = df["velocity_kmh"].to_numpy()
+    n_pts = len(df)
 
-    # Pick anchor point at high speed (> 80 km/h) near 25% into the session to ensure on-track main straight
-    anchor_idx = min(len(df) // 4, len(df) - 20)
-    while anchor_idx < len(df) - 20 and df["velocity_kmh"].iloc[anchor_idx] < 80.0:
-        anchor_idx += 1
-    x0, y0 = x[anchor_idx], y[anchor_idx]
-    vx = x[min(anchor_idx + 5, len(x) - 1)] - x[max(anchor_idx - 5, 0)]
-    vy = y[min(anchor_idx + 5, len(y) - 1)] - y[max(anchor_idx - 5, 0)]
-    v_norm = max(np.hypot(vx, vy), 1e-6)
-    ux, uy = vx / v_norm, vy / v_norm
+    def _collect_crossings(gx: float, gy: float, gux: float, guy: float, gate_r: float) -> List[int]:
+        dx_c = x - gx
+        dy_c = y - gy
+        dist_g = np.hypot(dx_c, dy_c)
+        along_c = dx_c * gux + dy_c * guy
+        out_c = [0]
+        prev_t = -999.0
+        for idx_c in range(1, n_pts):
+            if dist_g[idx_c] < gate_r and along_c[idx_c - 1] <= 0.0 and along_c[idx_c] > 0.0:
+                if t_rel[idx_c] - prev_t >= 55.0:
+                    if idx_c > 30:
+                        out_c.append(idx_c)
+                    prev_t = float(t_rel[idx_c])
+        out_c.append(n_pts)
+        return out_c
 
-    dx = x - x0
-    dy = y - y0
-    dist_gate = np.hypot(dx, dy)
-    along = dx * ux + dy * uy
+    crossings: Optional[List[int]] = None
+    for gate in get_candidate_start_finish_gates(mean_lat, mean_lon):
+        gx = math.radians(gate["eff_lon_deg"] - mean_lon) * 6371000.0 * cos_lat0
+        gy = math.radians(gate["lat_deg"] - mean_lat) * 6371000.0
+        # Avoid splitting right on file start/end boundaries (e.g. 1 Hz GPS logs exported S/F-to-S/F);
+        # closed-loop track_map[0] still rotates onto the exact S/F gate in physics.py.
+        if math.hypot(x[0] - gx, y[0] - gy) <= 60.0 or math.hypot(x[-1] - gx, y[-1] - gy) <= 60.0:
+            continue
+        g_axis_x = math.sin(math.radians(gate["heading_deg"])) * float(gate["lon_sign"])
+        g_axis_y = math.cos(math.radians(gate["heading_deg"]))
+        gate_r = float(gate["gate_half_width_m"])
 
-    crossings = [0]
-    last_t = -999.0
-    for i in range(1, len(df)):
-        if dist_gate[i] < 35.0 and along[i - 1] <= 0.0 and along[i] > 0.0:
-            if t_rel[i] - last_t >= 55.0:
-                if i > 30:
-                    crossings.append(i)
-                last_t = t_rel[i]
-    crossings.append(len(df))
+        best_idx = -1
+        best_dist = float("inf")
+        for idx_p in range(6, n_pts - 6):
+            if vel[idx_p] < 55.0:
+                continue
+            d_p = float(math.hypot(x[idx_p] - gx, y[idx_p] - gy))
+            if d_p > gate_r:
+                continue
+            vx_p = float(x[idx_p + 5] - x[idx_p - 5])
+            vy_p = float(y[idx_p + 5] - y[idx_p - 5])
+            vn_p = math.hypot(vx_p, vy_p)
+            if vn_p < 1.0:
+                continue
+            align_p = abs((vx_p / vn_p) * g_axis_x + (vy_p / vn_p) * g_axis_y)
+            if align_p >= 0.78 and d_p < best_dist:
+                best_dist = d_p
+                best_idx = idx_p
+
+        if best_idx >= 0:
+            vx_b = float(x[min(best_idx + 5, n_pts - 1)] - x[max(best_idx - 5, 0)])
+            vy_b = float(y[min(best_idx + 5, n_pts - 1)] - y[max(best_idx - 5, 0)])
+            vn_b = max(math.hypot(vx_b, vy_b), 1e-6)
+            cand_crossings = _collect_crossings(
+                float(x[best_idx]), float(y[best_idx]), vx_b / vn_b, vy_b / vn_b, 35.0
+            )
+            if len(cand_crossings) >= 3:
+                crossings = cand_crossings
+                break
+
+    if crossings is None:
+        # Pick anchor point at high speed (> 80 km/h) near 25% into the session to ensure on-track main straight
+        anchor_idx = min(n_pts // 4, n_pts - 20)
+        while anchor_idx < n_pts - 20 and vel[anchor_idx] < 80.0:
+            anchor_idx += 1
+        x0, y0 = float(x[anchor_idx]), float(y[anchor_idx])
+        vx = float(x[min(anchor_idx + 5, n_pts - 1)] - x[max(anchor_idx - 5, 0)])
+        vy = float(y[min(anchor_idx + 5, n_pts - 1)] - y[max(anchor_idx - 5, 0)])
+        v_norm = max(math.hypot(vx, vy), 1e-6)
+        crossings = _collect_crossings(x0, y0, vx / v_norm, vy / v_norm, 35.0)
 
     laps = {}
     lap_num = 1
@@ -1695,21 +1799,27 @@ def _parse_single_file_bytes(
     content: bytes,
     filename: str,
     channel_overrides: Optional[Dict[str, Dict[str, Any]]] = None,
+    companion_ldx_bytes: Optional[bytes] = None,
 ) -> Tuple[str, pd.DataFrame, List[ChannelMappingInfo], List[float]]:
     if not content:
         raise ValueError(f'Selected file "{filename}" is empty (0 bytes).')
 
-    if is_xrk_or_xrz_bytes(content, filename):
-        xrk_out = parse_xrk_bytes(content, filename)
+    lower_fname = filename.lower()
+    if is_supported_binary_telemetry_bytes(content, filename) or lower_fname.endswith(
+        (".xrk", ".xrz", ".zrk", ".ld", ".ibt")
+    ):
+        bin_out = parse_supported_binary_telemetry_bytes(
+            content, filename, companion_ldx_bytes=companion_ldx_bytes
+        )
         norm_df, mappings = _map_and_normalize_dataframe(
-            xrk_out.df,
-            xrk_out.units_map,
+            bin_out.df,
+            bin_out.units_map,
             is_vbo=False,
             decimal_comma=False,
             channel_overrides=channel_overrides,
         )
-        plat = f"{xrk_out.platform} (Custom Mapped)" if channel_overrides else xrk_out.platform
-        return plat, norm_df, mappings, xrk_out.beacon_markers
+        plat = f"{bin_out.platform} (Custom Mapped)" if channel_overrides else bin_out.platform
+        return plat, norm_df, mappings, bin_out.beacon_markers
 
     text = decode_telemetry_bytes(content, filename)
     lower_name = filename.lower()
@@ -1794,6 +1904,202 @@ def load_directory_session(dir_path: str, session_label: str = "VBOX0036-Race (S
     )
 
 
+SUMMARY_METADATA_ZIP_NAMES = {
+    "laptimerdb.csv",
+    "laptimercardb.csv",
+    "laptimertrackdb.csv",
+    "laptimereventdb.csv",
+    "session_summary.csv",
+    "lap_summary.csv",
+}
+
+_NON_TELEMETRY_TXT_PREFIX_RE = re.compile(
+    r"^(readme|license|copying|changelog|notes?|info|manifest|summary|vehicle)(\b|_|-|\.)",
+    re.IGNORECASE,
+)
+_PER_LAP_NAME_RE = re.compile(r"^(.*?)[\s,._-]*\blap[\s_-]*0*(\d+)\b(.*)$", re.IGNORECASE)
+
+
+def _is_telemetry_table_txt_bytes(content: bytes, filename: str) -> bool:
+    base = os.path.basename(filename).strip().lower()
+    if not base.endswith(".txt"):
+        return True
+    if _NON_TELEMETRY_TXT_PREFIX_RE.search(base):
+        return False
+    if len(content) < 48:
+        return False
+    try:
+        sample = decode_telemetry_bytes(content[:8192], filename)
+    except Exception:
+        return False
+    low = sample.lower()
+    if "[column names]" in low and "[data]" in low:
+        return True
+    lines = [
+        ln.strip()
+        for ln in sample.splitlines()
+        if ln.strip() and not ln.lstrip().startswith(("#", "//"))
+    ]
+    if len(lines) < 4:
+        return False
+    numeric_rows = 0
+    for row in lines[1 : min(20, len(lines))]:
+        if "\t" in row:
+            cells = row.split("\t")
+        elif "," in row:
+            cells = row.split(",")
+        elif ";" in row:
+            cells = row.split(";")
+        else:
+            cells = re.split(r"\s{2,}", row)
+        if len(cells) < 3:
+            continue
+        fin_cnt = 0
+        for cell in cells:
+            tok = cell.strip().strip('"').strip("'").replace(",", ".")
+            if not tok:
+                continue
+            try:
+                if np.isfinite(float(tok)):
+                    fin_cnt += 1
+            except ValueError:
+                pass
+        if fin_cnt >= 2:
+            numeric_rows += 1
+            if numeric_rows >= 2:
+                return True
+    return False
+
+
+def extract_batch_zip_entries(content: bytes, filename: str, _depth: int = 0) -> List[Tuple[str, bytes]]:
+    """Unpack a ZIP archive of telemetry files into per-session (filename, bytes) items.
+
+    - Filters OS metadata (__MACOSX, dotfiles), summary DB tables, and companion .txt vehicle notes.
+    - Preserves per-lap VBOX archives (e.g. 'VBOX0036-Race, Lap 1..34.csv') as a single ZIP session item.
+    - Expands nested .zip archives up to depth 2.
+    """
+    if not filename.lower().endswith(".zip"):
+        return [(os.path.basename(filename), content)]
+
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(content))
+    except zipfile.BadZipFile as exc:
+        raise ValueError(f'File "{filename}" is not a valid ZIP archive.') from exc
+
+    flat_candidates: List[Tuple[str, str, bytes]] = []  # (rel_path, base_name, raw_bytes)
+    all_non_junk: List[str] = []
+
+    for member in zf.namelist():
+        if member.endswith("/") or "__MACOSX" in member:
+            continue
+        base = os.path.basename(member)
+        if not base or base.startswith((".", "__")) or base.lower() in ("thumbs.db", "desktop.ini"):
+            continue
+        all_non_junk.append(member)
+        low_base = base.lower()
+        if low_base.endswith(".zip") and _depth < 2:
+            inner_bytes = zf.read(member)
+            if inner_bytes:
+                try:
+                    for sub_name, sub_bytes in extract_batch_zip_entries(inner_bytes, base, _depth + 1):
+                        flat_candidates.append((f"{member}/{sub_name}", sub_name, sub_bytes))
+                except ValueError:
+                    pass
+            continue
+        if low_base.endswith(SUPPORTED_UPLOAD_EXTS + (".zip",)):
+            raw_b = zf.read(member)
+            if raw_b:
+                flat_candidates.append((member, base, raw_b))
+
+    if not flat_candidates:
+        bin_members = [n for n in all_non_junk if os.path.splitext(n.lower())[1] in BINARY_LOGGER_HINTS]
+        if bin_members:
+            ext = os.path.splitext(bin_members[0].lower())[1]
+            raise ValueError(
+                f'ZIP archive contains binary {ext.upper()} files ({os.path.basename(bin_members[0])}). '
+                f"Please export to CSV or VBO in {BINARY_LOGGER_HINTS[ext]} and upload again."
+            )
+        raise ValueError(
+            "ZIP archive contains no supported telemetry logs (.csv, .vbo, .xrk, .xrz, .tsv, .msl, .txt)."
+        )
+
+    if len(flat_candidates) > 1:
+        non_summary = [
+            c for c in flat_candidates if c[1].lower() not in SUMMARY_METADATA_ZIP_NAMES
+        ]
+        if non_summary:
+            flat_candidates = non_summary
+        non_note_txt = [
+            c for c in flat_candidates if _is_telemetry_table_txt_bytes(c[2], c[1])
+        ]
+        if non_note_txt:
+            flat_candidates = non_note_txt
+
+    # Natural sort by archive path
+    flat_candidates.sort(
+        key=lambda c: [int(tok) if tok.isdigit() else tok.lower() for tok in re.split(r"(\d+)", c[0])]
+    )
+
+    # Group per-lap VBOX / multi-lap session files sharing directory + prefix + suffix
+    lap_groups: Dict[str, List[Tuple[int, str, str, bytes]]] = {}
+    for rel_path, base, raw_b in flat_candidates:
+        if base.lower().endswith(".zip"):
+            continue
+        m_lap = _PER_LAP_NAME_RE.match(base)
+        if m_lap:
+            parent_dir = os.path.dirname(rel_path).lower()
+            prefix = m_lap.group(1).strip().lower()
+            lap_num = int(m_lap.group(2))
+            suffix = m_lap.group(3).strip().lower()
+            g_key = f"{parent_dir}::{prefix}::{suffix}"
+            lap_groups.setdefault(g_key, []).append((lap_num, rel_path, base, raw_b))
+
+    valid_lap_group_keys = {
+        gk for gk, items in lap_groups.items() if len({it[0] for it in items}) >= 2
+    }
+
+    if len(valid_lap_group_keys) == 1:
+        gk = next(iter(valid_lap_group_keys))
+        if len(lap_groups[gk]) == len(flat_candidates) and _depth == 0:
+            return [(os.path.basename(filename), content)]
+
+    consumed_paths = {
+        rel_path
+        for gk in valid_lap_group_keys
+        for (_, rel_path, _, _) in lap_groups[gk]
+    }
+    standalone = [c for c in flat_candidates if c[0] not in consumed_paths]
+    name_counts: Dict[str, int] = {}
+    for _, base, _ in standalone:
+        name_counts[base.lower()] = name_counts.get(base.lower(), 0) + 1
+
+    emitted: List[Tuple[str, bytes]] = []
+    emitted_groups: set = set()
+    for rel_path, base, raw_b in flat_candidates:
+        if rel_path in consumed_paths:
+            for gk in valid_lap_group_keys:
+                if gk not in emitted_groups and any(it[1] == rel_path for it in lap_groups[gk]):
+                    emitted_groups.add(gk)
+                    grp_items = lap_groups[gk]
+                    zbuf = io.BytesIO()
+                    with zipfile.ZipFile(zbuf, "w", zipfile.ZIP_DEFLATED) as out_zf:
+                        for _, _, g_base, g_bytes in grp_items:
+                            out_zf.writestr(g_base, g_bytes)
+                    first_m = _PER_LAP_NAME_RE.match(grp_items[0][2])
+                    grp_label = (first_m.group(1).strip(" ,_-") if first_m else "") or os.path.splitext(os.path.basename(filename))[0]
+                    emitted.append((f"{grp_label}.zip", zbuf.getvalue()))
+            continue
+
+        out_name = base
+        if name_counts.get(base.lower(), 0) > 1:
+            parent_seg = os.path.basename(os.path.dirname(rel_path)).strip()
+            if parent_seg:
+                out_name = f"{parent_seg} — {base}"
+        emitted.append((out_name, raw_b))
+
+    return emitted
+
+
 def load_uploaded_bytes(
     content: bytes,
     filename: str,
@@ -1811,6 +2117,14 @@ def load_uploaded_bytes(
             and "__MACOSX" not in n
             and not os.path.basename(n).startswith((".", "__"))
         ]
+        ldx_by_stem: Dict[str, bytes] = {}
+        for n in all_files:
+            base_n = os.path.basename(n).strip()
+            if base_n.lower().endswith(".ldx"):
+                ldx_b = zf.read(n)
+                if ldx_b:
+                    ldx_by_stem[os.path.splitext(base_n)[0].lower()] = ldx_b
+
         member_names = [
             n for n in all_files
             if n.lower().endswith(SUPPORTED_UPLOAD_EXTS)
@@ -1824,20 +2138,21 @@ def load_uploaded_bytes(
                     f"Please export to CSV or VBO in {BINARY_LOGGER_HINTS[ext]} and upload again."
                 )
             raise ValueError(
-                "ZIP archive contains no supported telemetry logs (.csv, .vbo, .xrk, .xrz, .tsv, .msl, .txt)."
+                "ZIP archive contains no supported telemetry logs (.xrk, .xrz, .zrk, .vbo, .ld, .ibt, .csv, .msl, .tsv, .txt, .log)."
             )
 
-        # Exclude auxiliary lap/car/track summary DB tables in Harry's LapTimer / PTPA multi-CSV ZIP exports
-        summary_table_names = {
-            "laptimerdb.csv", "laptimercardb.csv", "laptimertrackdb.csv",
-            "laptimereventdb.csv", "session_summary.csv", "lap_summary.csv",
-        }
+        # Exclude auxiliary lap/car/track summary DB tables and non-telemetry companion .txt notes
         if len(member_names) > 1:
             filtered_members = [
-                n for n in member_names if os.path.basename(n).lower() not in summary_table_names
+                n for n in member_names if os.path.basename(n).lower() not in SUMMARY_METADATA_ZIP_NAMES
             ]
             if filtered_members:
                 member_names = filtered_members
+            non_note_members = [
+                n for n in member_names if _is_telemetry_table_txt_bytes(zf.read(n), n)
+            ]
+            if non_note_members:
+                member_names = non_note_members
 
         member_names.sort(
             key=lambda n: (0, int(re.search(r"Lap\s*(\d+)", os.path.basename(n), re.I).group(1)), n)
@@ -1847,8 +2162,26 @@ def load_uploaded_bytes(
 
         if len(member_names) == 1:
             inner = member_names[0]
+            inner_base = os.path.basename(inner)
+            inner_stem = os.path.splitext(inner_base)[0].lower()
+            if inner_base.lower().endswith(".ld") and inner_stem in ldx_by_stem:
+                plat, norm_df, maps, beacons = _parse_single_file_bytes(
+                    zf.read(inner),
+                    inner_base,
+                    channel_overrides=channel_overrides,
+                    companion_ldx_bytes=ldx_by_stem[inner_stem],
+                )
+                laps_single = segment_continuous_session_into_laps(norm_df, beacon_markers=beacons)
+                return ParsedSession(
+                    session_label=os.path.splitext(os.path.basename(filename))[0],
+                    detected_platform=plat,
+                    file_count=1,
+                    sample_rate_hz=_estimate_sample_rate(laps_single),
+                    laps=laps_single,
+                    channel_mappings=maps,
+                )
             sess = load_uploaded_bytes(
-                zf.read(inner), os.path.basename(inner), channel_overrides=channel_overrides
+                zf.read(inner), inner_base, channel_overrides=channel_overrides
             )
             sess.session_label = os.path.splitext(os.path.basename(filename))[0]
             return sess
@@ -1860,9 +2193,14 @@ def load_uploaded_bytes(
         last_parse_err: Optional[Exception] = None
         valid_file_count = 0
         for member in member_names:
+            member_base = os.path.basename(member)
+            member_stem = os.path.splitext(member_base)[0].lower()
             try:
                 plat, norm_df, maps, beacons = _parse_single_file_bytes(
-                    zf.read(member), os.path.basename(member), channel_overrides=channel_overrides
+                    zf.read(member),
+                    member_base,
+                    channel_overrides=channel_overrides,
+                    companion_ldx_bytes=ldx_by_stem.get(member_stem),
                 )
             except ValueError as err:
                 last_parse_err = err

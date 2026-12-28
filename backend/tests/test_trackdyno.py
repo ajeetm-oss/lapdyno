@@ -1818,6 +1818,728 @@ def test_trackaddict_imu_clocked_1hz_gps_and_obd_speed_fusion():
             assert r_rs3.compliance.tamper_flagged is False
 
 
+def test_batch_zip_extraction_and_short_stint_outlap_filter():
+    """Verify batch ZIP unpacking (filtering companion .txt notes while preserving per-lap VBOX archives)
+    and <5-lap paddock Lap 0 out-lap exclusion."""
+    import io
+    import zipfile
+    from pathlib import Path
+    import numpy as np
+    import pandas as pd
+    from app.parsers import extract_batch_zip_entries
+
+    rb_path = os.path.join(SAMPLE_DIR, "RaceBox_Pro_Sonoma.csv")
+    with open(rb_path, "rb") as f:
+        rb_bytes = f.read()
+    aim_path = os.path.join(SAMPLE_DIR, "AiM_RS3_Sonoma_ST4_M3.csv")
+    with open(aim_path, "rb") as f:
+        aim_bytes = f.read()
+
+    # 1. Batch ZIP mixing 2 full sessions + companion .txt car notes + summary DB + __MACOSX junk
+    batch_buf = io.BytesIO()
+    with zipfile.ZipFile(batch_buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("__MACOSX/._Session_A.csv", b"junk")
+        zf.writestr("LapTimerDB.csv", "Index,Date,Track\n1,2026-11-20,Sonoma\n")
+        zf.writestr("Log-Session-A.txt", "2019 Audi\n")
+        zf.writestr("README.txt", "Downloaded batch of track sessions from Google Drive.\n")
+        zf.writestr("Log-Session-A.csv", rb_bytes)
+        zf.writestr("Log-Session-B.csv", aim_bytes)
+
+    extracted = extract_batch_zip_entries(batch_buf.getvalue(), "Batch_Sessions.zip")
+    assert [name for name, _ in extracted] == ["Log-Session-A.csv", "Log-Session-B.csv"]
+    for name, raw_b in extracted:
+        sess = load_uploaded_bytes(raw_b, name)
+        res = solve_session_telemetry(sess, chassis_id="bmw_e36_e46_m3", target_class="ST3", scale_weight_lbs=3095.0)
+        assert abs(res.compliance.peak_whp - 297.37) / 297.37 <= 0.025
+
+    # 2. Per-lap VBOX ZIP ("VBOX0036-Race, Lap 1..3.csv") stays intact as 1 multi-lap session
+    vbox_lap1 = os.path.join(SONOMA_DIR, "VBOX0036-Race, Lap 3.csv")
+    vbox_lap2 = os.path.join(SONOMA_DIR, "VBOX0036-Race, Lap 4.csv")
+    if os.path.isfile(vbox_lap1) and os.path.isfile(vbox_lap2):
+        perlap_buf = io.BytesIO()
+        with zipfile.ZipFile(perlap_buf, "w", zipfile.ZIP_DEFLATED) as zf:
+            with open(vbox_lap1, "rb") as f1, open(vbox_lap2, "rb") as f2:
+                zf.writestr("VBOX0036-Race, Lap 3.csv", f1.read())
+                zf.writestr("VBOX0036-Race, Lap 4.csv", f2.read())
+        perlap_extracted = extract_batch_zip_entries(perlap_buf.getvalue(), "VBOX0036_Laps.zip")
+        assert len(perlap_extracted) == 1
+        assert perlap_extracted[0][0] == "VBOX0036_Laps.zip"
+
+    # 3. Short-stint (<5 laps) with a 10 Hz 60s / <350m paddock Lap 0 out-lap must not select Lap 0 as Golden Lap
+    sess_full = load_uploaded_bytes(rb_bytes, "RaceBox_Pro_Sonoma.csv")
+    lap_keys = sorted(sess_full.laps.keys())
+    base_slice = sess_full.laps[lap_keys[1]].iloc[:60].copy()  # ~250m segment
+    short_outlap = pd.concat([base_slice] * 10, ignore_index=True)  # 600 samples at 10 Hz = 60.0s
+    short_outlap["time_s"] = np.arange(len(short_outlap), dtype=float) * 0.1
+    short_outlap["lat_deg"] = np.interp(
+        np.linspace(0, len(base_slice) - 1, len(short_outlap)),
+        np.arange(len(base_slice)),
+        base_slice["lat_deg"].to_numpy(),
+    )
+    short_outlap["lon_deg"] = np.interp(
+        np.linspace(0, len(base_slice) - 1, len(short_outlap)),
+        np.arange(len(base_slice)),
+        base_slice["lon_deg"].to_numpy(),
+    )
+    short_outlap["velocity_kmh"] = 15.0  # slow paddock roll
+    short_outlap["dist_m"] = np.arange(len(short_outlap), dtype=float) * (15.0 / 3.6) * 0.1
+    short_outlap["lap_time_s"] = short_outlap["time_s"]
+    short_outlap["lap_dist_m"] = short_outlap["dist_m"]
+    sess_4lap = type(sess_full)(
+        session_label="4Lap_With_Paddock_Lap0",
+        detected_platform=sess_full.detected_platform,
+        file_count=1,
+        sample_rate_hz=10.0,
+        laps={
+            0: short_outlap,
+            1: sess_full.laps[lap_keys[1]],
+            2: sess_full.laps[lap_keys[2]],
+            3: sess_full.laps[lap_keys[3]],
+        },
+        channel_mappings=sess_full.channel_mappings,
+    )
+    res_4lap = solve_session_telemetry(sess_4lap, chassis_id="bmw_e36_e46_m3", target_class="ST3", scale_weight_lbs=3095.0)
+    assert res_4lap.golden_lap_number in (1, 2, 3)
+    assert res_4lap.track_length_m >= 3800.0
+
+    # 4. Real uploaded multi-track TrackAddict batch ZIP verification if present
+    uploaded_batch_zip = Path(
+        "/Users/race/.gemini/antigravity/brain/bdc7367d-8d4a-49f3-97c0-61130ab1c685/.user_uploaded/media_1795234798871_f1a876b5.zip"
+    )
+    if uploaded_batch_zip.is_file():
+        items = extract_batch_zip_entries(
+            uploaded_batch_zip.read_bytes(), "drive-download-20261121T040805Z-1-001.zip"
+        )
+        assert len(items) == 15
+        solved_whps = []
+        skipped_low_hz = 0
+        for item_name, item_bytes in items:
+            s_item = load_uploaded_bytes(item_bytes, item_name)
+            if s_item.sample_rate_hz < 3.0:
+                skipped_low_hz += 1
+                continue
+            r_item = solve_session_telemetry(
+                s_item,
+                chassis_id="other",
+                custom_make_model="2019 Audi",
+                custom_vehicle_category="sedan_hatch",
+                scale_weight_lbs=3450.0,
+                tire_compound="r_comp_200tw",
+            )
+            assert r_item.track_length_m >= 2400.0
+            solved_whps.append(r_item.compliance.peak_whp)
+        assert skipped_low_hz == 2
+        assert len(solved_whps) == 13
+
+
+def test_stock_spec_lookup_precision_blend_and_quattro_drivetrain_overrides():
+    """Verify no-photo Stock Spec Lookup Cd*A + HPDE open-windows delta + Quattro AWD drivetrain/fuel overrides."""
+    import pandas as pd
+
+    rb_path = os.path.join(SAMPLE_DIR, "RaceBox_Pro_Sonoma.csv")
+    with open(rb_path, "rb") as f:
+        rb_bytes = f.read()
+    sess = load_uploaded_bytes(rb_bytes, "RaceBox_Pro_Sonoma.csv")
+
+    # 1. Stock Spec Lookup with Windows Down (+0.055 m² -> 0.771 m²) & Quattro 17.5% drivetrain loss @ 3,839 lbs
+    res_win_down = solve_session_telemetry(
+        sess,
+        chassis_id="other",
+        target_class="ST2",
+        scale_weight_lbs=3839.0,
+        tire_compound="street",
+        bound_cda_prior=True,
+        cda_override_m2=0.771,
+        cda_bound_pct=0.10,
+        vision_override_label="Stock Spec: Audi RS3 Sedan (8Y 2.5T Quattro) (Windows Down)",
+        custom_make_model="Audi RS3 Sedan (8Y 2.5T Quattro)",
+        custom_vehicle_category="sedan_hatch",
+        custom_drivetrain_loss_pct=17.5,
+        custom_fuel_tank_lbs=88.0,
+    )
+    assert res_win_down.vision_override_active is True
+    assert "Stock Spec:" in (res_win_down.vision_override_label or "")
+    assert res_win_down.chassis.drivetrain_loss_pct == 17.5
+    assert res_win_down.chassis.fuel_tank_lbs == 88.0
+    assert 0.90 * 0.771 - 0.002 <= res_win_down.fitted_cda_m2 <= 1.10 * 0.771 + 0.002
+
+    # Verify AWD 17.5% drivetrain loss produces higher estimated crank BHP than default 14.5% sedan loss at same WHP
+    res_default_loss = solve_session_telemetry(
+        sess,
+        chassis_id="other",
+        target_class="ST2",
+        scale_weight_lbs=3839.0,
+        tire_compound="street",
+        bound_cda_prior=True,
+        cda_override_m2=0.771,
+        cda_bound_pct=0.10,
+        vision_override_label="Stock Spec: Audi RS3 Sedan (8Y 2.5T Quattro) (Windows Down)",
+        custom_make_model="Audi RS3 Sedan (8Y 2.5T Quattro)",
+        custom_vehicle_category="sedan_hatch",
+    )
+    assert abs(res_win_down.compliance.peak_whp - res_default_loss.compliance.peak_whp) < 1e-6
+    assert res_win_down.compliance.peak_bhp_rounded > res_default_loss.compliance.peak_bhp_rounded
+
+    # 2. Windows Up (0.716 m²) vs Windows Down (0.771 m²) monotonically shifts fitted Cd*A & WHP
+    res_win_up = solve_session_telemetry(
+        sess,
+        chassis_id="other",
+        target_class="ST2",
+        scale_weight_lbs=3839.0,
+        tire_compound="street",
+        bound_cda_prior=True,
+        cda_override_m2=0.716,
+        cda_bound_pct=0.10,
+        vision_override_label="Stock Spec: Audi RS3 Sedan (8Y 2.5T Quattro) (Windows Up)",
+        custom_make_model="Audi RS3 Sedan (8Y 2.5T Quattro)",
+        custom_vehicle_category="sedan_hatch",
+        custom_drivetrain_loss_pct=17.5,
+        custom_fuel_tank_lbs=88.0,
+    )
+    assert res_win_down.fitted_cda_m2 > res_win_up.fitted_cda_m2
+    assert res_win_down.compliance.peak_whp > res_win_up.compliance.peak_whp
+
+    # 3. GPS-Only Mode locks directly to Stock Spec Cd*A prior (0.771 m²)
+    df_rb = pd.read_csv(rb_path, skiprows=[0, 2])
+    gps_df = df_rb[["Time", "Speed", "Latitude", "Longitude", "Altitude", "Satellites"]].copy()
+    sess_gps = load_uploaded_bytes(gps_df.to_csv(index=False).encode("utf-8"), "Garmin_Catalyst_Bare_RS3.csv")
+    res_gps_stock = solve_session_telemetry(
+        sess_gps,
+        chassis_id="other",
+        scale_weight_lbs=3839.0,
+        tire_compound="street",
+        cda_override_m2=0.771,
+        cda_bound_pct=0.10,
+        vision_override_label="Stock Spec: Audi RS3 Sedan (8Y 2.5T Quattro) (Windows Down)",
+        custom_make_model="Audi RS3 Sedan (8Y 2.5T Quattro)",
+        custom_vehicle_category="sedan_hatch",
+        custom_drivetrain_loss_pct=17.5,
+    )
+    assert res_gps_stock.gps_only_mode is True
+    assert abs(res_gps_stock.fitted_cda_m2 - 0.771) < 1e-4
+
+    # 4. FastAPI endpoint parity for custom_drivetrain_loss_pct & custom_fuel_tank_lbs
+    client = TestClient(app)
+    resp = client.post(
+        "/api/analyze/preset",
+        json={
+            "preset_id": "racebox_pro_csv",
+            "chassis_id": "other",
+            "target_class": "ST2",
+            "scale_weight_lbs": 3839.0,
+            "tire_compound": "street",
+            "bound_cda_prior": True,
+            "cda_override_m2": 0.771,
+            "cda_bound_pct": 0.10,
+            "vision_override_label": "Stock Spec: Audi RS3 Sedan (8Y 2.5T Quattro) (Windows Down)",
+            "custom_make_model": "Audi RS3 Sedan (8Y 2.5T Quattro)",
+            "custom_vehicle_category": "sedan_hatch",
+            "custom_drivetrain_loss_pct": 17.5,
+            "custom_fuel_tank_lbs": 88.0,
+        },
+    )
+    assert resp.status_code == 200
+    payload = resp.json()
+    assert payload["chassis"]["drivetrain_loss_pct"] == 17.5
+    assert payload["chassis"]["fuel_tank_lbs"] == 88.0
+    assert abs(payload["compliance"]["peak_whp"] - res_win_down.compliance.peak_whp) < 1e-4
+
+
+def test_email_pdf_report_endpoint_validation_and_smtp_attachment(monkeypatch):
+    """Verify /api/report/email validates recipient & %PDF- header and attaches exact PDF bytes over SMTP."""
+    import base64
+    import smtplib
+
+    client = TestClient(app)
+    sample_pdf = b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF\n"
+    pdf_b64 = base64.b64encode(sample_pdf).decode("ascii")
+
+    # 1. Reject invalid email address
+    bad_email = client.post(
+        "/api/report/email",
+        json={
+            "recipient_email": "not-an-email",
+            "subject": "TrackDyno Report",
+            "text_body": "Attached PDF",
+            "pdf_filename": "rs3_dyno.pdf",
+            "pdf_base64": pdf_b64,
+        },
+    )
+    assert bad_email.status_code == 400
+
+    # 2. Reject non-PDF attachment bytes
+    bad_pdf = client.post(
+        "/api/report/email",
+        json={
+            "recipient_email": "driver@example.com",
+            "subject": "TrackDyno Report",
+            "text_body": "Attached PDF",
+            "pdf_filename": "rs3_dyno.pdf",
+            "pdf_base64": base64.b64encode(b"not a pdf").decode("ascii"),
+        },
+    )
+    assert bad_pdf.status_code == 400
+
+    # 3. Verify SMTP SSL attachment delivery
+    sent_messages = []
+
+    class DummySMTPSSL:
+        def __init__(self, host, port, timeout=None, context=None):
+            self.host = host
+            self.port = port
+            self.context = context
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def login(self, user, password):
+            self.logged_in = (user, password)
+
+        def send_message(self, msg):
+            sent_messages.append(msg)
+
+    monkeypatch.setattr(smtplib, "SMTP_SSL", DummySMTPSSL)
+
+    ok_resp = client.post(
+        "/api/report/email",
+        json={
+            "recipient_email": "driver@example.com",
+            "recipient_name": "Alex Driver",
+            "subject": "2019 Audi RS3 — TrackDyno Dyno Sheet (412.6 WHP)",
+            "text_body": "Here is your TrackDyno PDF dyno sheet.",
+            "html_body": "<p>Here is your TrackDyno PDF dyno sheet.</p>",
+            "pdf_filename": "TrackDyno_Sheet_2019_Audi_RS3.pdf",
+            "pdf_base64": pdf_b64,
+            "smtp_host": "smtp.gmail.com",
+            "smtp_port": 465,
+            "smtp_user": "paddock@example.com",
+            "smtp_password": "app-password-1234",
+            "sender_email": "paddock@example.com",
+            "sender_name": "Audi Club TrackDyno",
+        },
+    )
+    assert ok_resp.status_code == 200
+    body = ok_resp.json()
+    assert body["status"] == "sent"
+    assert "SMTP" in body["delivered_via"]
+    assert len(sent_messages) == 1
+
+    msg = sent_messages[0]
+    assert "driver@example.com" in msg["To"]
+    attachments = list(msg.iter_attachments())
+    assert len(attachments) == 1
+    att = attachments[0]
+    assert att.get_content_type() == "application/pdf"
+    assert att.get_filename() == "TrackDyno_Sheet_2019_Audi_RS3.pdf"
+    assert att.get_payload(decode=True) == sample_pdf
+
+
+def _build_synthetic_motec_ld_and_ldx() -> tuple[bytes, bytes]:
+    """Construct a standard MoTeC .LD binary log + .LDX beacon XML from Sonoma reference CSV."""
+    import struct
+    import numpy as np
+    import pandas as pd
+
+    csv_path = os.path.join(
+        os.path.dirname(__file__), "..", "..", "data", "sample_logs", "MoTeC_i2Pro_Sonoma_ST4_M3.csv"
+    )
+    df = pd.read_csv(csv_path, skiprows=5)
+    df = df.iloc[1:].reset_index(drop=True)  # drop units row
+
+    def col_f32(name: str) -> np.ndarray:
+        return pd.to_numeric(df[name], errors="coerce").fillna(0.0).to_numpy(dtype=np.float32)
+
+    def col_deg_i32(name: str) -> np.ndarray:
+        vals = pd.to_numeric(df[name], errors="coerce").fillna(0.0).to_numpy(dtype=np.float64)
+        return np.rint(vals * 1e7).astype(np.int32)
+
+    # Real MoTeC C125/M1 logs store GPS Lat/Lon as int32 with dec=7 (1e-7 deg precision)
+    ch_specs = [
+        ("Corr Speed", "SPD", "km/h", 0x07, 4, 0, col_f32("Ground Speed")),
+        ("GPS Latitude", "LAT", "deg", 0x05, 4, 7, col_deg_i32("GPS Latitude")),
+        ("GPS Longitude", "LON", "deg", 0x05, 4, 7, col_deg_i32("GPS Longitude")),
+        ("GPS Altitude", "ALT", "m", 0x07, 4, 0, col_f32("GPS Altitude")),
+        ("GPS Sats Used", "SAT", "#", 0x07, 4, 0, col_f32("GPS Satellites")),
+        ("Engine RPM", "RPM", "rpm", 0x07, 4, 0, col_f32("Engine RPM")),
+        ("Throttle Pos", "TPS", "%", 0x07, 4, 0, col_f32("Throttle Pos")),
+        ("Brake Pres Front", "BRK", "bar", 0x07, 4, 0, col_f32("Brake Pres Front")),
+        ("G Force Lat", "AY", "g", 0x07, 4, 0, col_f32("G Force Lat")),
+        ("Steered Angle", "STR", "deg", 0x07, 4, 0, col_f32("Steering Angle")),
+        ("Fuel Level", "FUEL", "%", 0x07, 4, 0, col_f32("Fuel Level")),
+    ]
+
+    head_fmt = "<I4xII20xI24xHHHI8sHHI4x16s16x16s16x64s64s64x64s64x1024xI66x64s126x"
+    chan_fmt = "<IIIIHHHHhhhh32s8s12s40x"
+    head_sz = struct.calcsize(head_fmt)
+    chan_sz = struct.calcsize(chan_fmt)
+
+    meta_ptr = head_sz
+    data_ptr0 = meta_ptr + len(ch_specs) * chan_sz
+
+    header_bytes = struct.pack(
+        head_fmt,
+        0x40,
+        meta_ptr,
+        data_ptr0,
+        0,
+        1,
+        0x4240,
+        0x0F,
+        0x1F44,
+        b"C125\x00\x00\x00\x00",
+        420,
+        0xADB0,
+        len(ch_specs),
+        b"18/02/2026".ljust(16, b"\x00"),
+        b"14:30:00".ljust(16, b"\x00"),
+        b"TrackDyno Test".ljust(64, b"\x00"),
+        b"BMW E46 M3".ljust(64, b"\x00"),
+        b"Sonoma Raceway".ljust(64, b"\x00"),
+        0xC81A4,
+        b"MoTeC Native LD Test".ljust(64, b"\x00"),
+    )
+
+    chan_headers = bytearray()
+    chan_payloads = bytearray()
+    cur_data_ptr = data_ptr0
+    for idx, (nm, snm, unit, dtype_a, dtype_sz, dec_places, arr) in enumerate(ch_specs):
+        prev_p = meta_ptr + (idx - 1) * chan_sz if idx > 0 else 0
+        next_p = meta_ptr + (idx + 1) * chan_sz if idx + 1 < len(ch_specs) else 0
+        raw_b = arr.tobytes()
+        chan_headers += struct.pack(
+            chan_fmt,
+            prev_p,
+            next_p,
+            cur_data_ptr,
+            len(arr),
+            0x2EE1 + idx,
+            dtype_a,
+            dtype_sz,
+            20,
+            0,
+            1,
+            1,
+            dec_places,
+            nm.encode("ascii")[:32].ljust(32, b"\x00"),
+            snm.encode("ascii")[:8].ljust(8, b"\x00"),
+            unit.encode("ascii")[:12].ljust(12, b"\x00"),
+        )
+        chan_payloads += raw_b
+        cur_data_ptr += len(raw_b)
+
+    laps_arr = pd.to_numeric(df["Lap"], errors="coerce").fillna(1).to_numpy(dtype=np.int32)
+    t_arr = pd.to_numeric(df["Time"], errors="coerce").fillna(0.0).to_numpy(dtype=np.float64)
+    beacons = [float(t_arr[i]) for i in range(1, len(laps_arr)) if laps_arr[i] != laps_arr[i - 1]]
+
+    markers_xml = "\n".join(
+        f'      <Marker Time="{b:.3f}" Type="BCN" Lap="{i + 1}" />' for i, b in enumerate(beacons)
+    )
+    ldx_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        f"<MoTeCIdXFile><Telemetry><Markers>\n{markers_xml}\n</Markers></Telemetry></MoTeCIdXFile>\n"
+    ).encode("utf-8")
+
+    return header_bytes + bytes(chan_headers) + bytes(chan_payloads), ldx_xml
+
+
+def _build_synthetic_iracing_ibt() -> bytes:
+    """Construct a 60 Hz iRacing .IBT binary telemetry file upsampled from Sonoma reference CSV."""
+    import math
+    import struct
+    import numpy as np
+    import pandas as pd
+
+    csv_path = os.path.join(
+        os.path.dirname(__file__), "..", "..", "data", "sample_logs", "AiM_RS3_Sonoma_ST4_M3.csv"
+    )
+    df = pd.read_csv(csv_path, skiprows=7)
+    df = df.iloc[1:].reset_index(drop=True)  # drop units row
+
+    t10 = pd.to_numeric(df["Time"], errors="coerce").to_numpy(dtype=np.float64)
+    n60 = int(round((t10[-1] - t10[0]) * 60.0)) + 1
+    t60 = np.linspace(t10[0], t10[-1], n60)
+
+    def up_f32(col: str, scale: float = 1.0) -> np.ndarray:
+        y = pd.to_numeric(df[col], errors="coerce").fillna(0.0).to_numpy(dtype=np.float64) * scale
+        return np.interp(t60, t10, y).astype(np.float32)
+
+    def up_f64(col: str) -> np.ndarray:
+        y = pd.to_numeric(df[col], errors="coerce").fillna(0.0).to_numpy(dtype=np.float64)
+        return np.interp(t60, t10, y)
+
+    sess_time = t60.astype(np.float64)
+    lat = up_f64("GPS_Lat")
+    lon = up_f64("GPS_Lon")
+    alt = up_f32("GPS_Altitude")
+    speed_ms = up_f32("GPS_Speed", 1.609344 / 3.6)  # mph -> m/s
+    rpm = up_f32("RPM")
+    throttle = up_f32("TPS", 0.01)  # iRacing stores 0..1 fraction with '%' unit
+    brake = np.clip(up_f32("Brake_Press", 1.0 / 1500.0), 0.0, 1.0)
+    lat_accel = up_f32("GPS_LatAcc", 9.80665)  # m/s^2
+    steer_rad = up_f32("Steer_Angle", math.pi / 180.0)  # rad
+    fuel_pct = up_f32("Fuel_Level", 0.01)
+
+    yaml_info = (
+        "WeekendInfo:\n"
+        " TrackDisplayName: Sonoma Raceway\n"
+        " TrackAirTemp: 25.0 C\n"
+        "DriverInfo:\n"
+        " DriverCarIdx: 0\n"
+        " Drivers:\n"
+        " - CarIdx: 0\n"
+        "   CarScreenName: BMW M3 ST4\n"
+    ).encode("latin-1")
+
+    # Variables: SessionTime(f64,0..8), Lat(f64,8..16), Lon(f64,16..24), Alt(f32,24..28),
+    # Speed(f32,28..32), RPM(f32,32..36), Throttle(f32,36..40), Brake(f32,40..44),
+    # LatAccel(f32,44..48), SteeringWheelAngle(f32,48..52), FuelLevelPct(f32,52..56)
+    var_defs = [
+        (5, 0, "SessionTime", "s"),
+        (5, 8, "Lat", "deg"),
+        (5, 16, "Lon", "deg"),
+        (4, 24, "Alt", "m"),
+        (4, 28, "Speed", "m/s"),
+        (4, 32, "RPM", "revs/min"),
+        (4, 36, "Throttle", "%"),
+        (4, 40, "Brake", "%"),
+        (4, 44, "LatAccel", "m/s^2"),
+        (4, 48, "SteeringWheelAngle", "rad"),
+        (4, 52, "FuelLevelPct", "%"),
+    ]
+    buf_len = 56
+    var_header_off = 144
+    session_info_off = var_header_off + len(var_defs) * 144
+    buf_off = session_info_off + len(yaml_info)
+
+    # irsdk_header (112 bytes) + irsdk_diskSubHeader (32 bytes)
+    hdr = bytearray(144)
+    struct.pack_into(
+        "<iiiiiiiiii",
+        hdr,
+        0,
+        2,  # ver
+        1,  # status
+        60,  # tickRate
+        1,
+        len(yaml_info),
+        session_info_off,
+        len(var_defs),
+        var_header_off,
+        1,  # numBuf
+        buf_len,
+    )
+    struct.pack_into("<ii", hdr, 48, buf_len, buf_off)
+    struct.pack_into("<qddii", hdr, 112, 1771430400, float(t60[0]), float(t60[-1]), 6, n60)
+
+    vh_bytes = bytearray()
+    for v_type, v_off, v_name, v_unit in var_defs:
+        vb = bytearray(144)
+        struct.pack_into("<iii", vb, 0, v_type, v_off, 1)
+        vb[16 : 16 + len(v_name)] = v_name.encode("ascii")
+        vb[112 : 112 + len(v_unit)] = v_unit.encode("ascii")
+        vh_bytes += vb
+
+    rec_dt = np.dtype(
+        [
+            ("t", "<f8"),
+            ("lat", "<f8"),
+            ("lon", "<f8"),
+            ("alt", "<f4"),
+            ("spd", "<f4"),
+            ("rpm", "<f4"),
+            ("tps", "<f4"),
+            ("brk", "<f4"),
+            ("ay", "<f4"),
+            ("str", "<f4"),
+            ("fuel", "<f4"),
+        ]
+    )
+    recs = np.zeros(n60, dtype=rec_dt)
+    recs["t"] = sess_time
+    recs["lat"] = lat
+    recs["lon"] = lon
+    recs["alt"] = alt
+    recs["spd"] = speed_ms
+    recs["rpm"] = rpm
+    recs["tps"] = throttle
+    recs["brk"] = brake
+    recs["ay"] = lat_accel
+    recs["str"] = steer_rad
+    recs["fuel"] = fuel_pct
+
+    return bytes(hdr) + bytes(vh_bytes) + yaml_info + recs.tobytes()
+
+
+def test_native_zrk_motec_ld_and_iracing_ibt_formats():
+    """Verify native .zrk (raw, zlib, gzip, PKZIP-wrapped, and zipped), MoTeC .ld (+.ldx), and iRacing .ibt."""
+    import gzip
+    import io
+    import zipfile
+    import zlib
+
+    # 1. Native .zrk across all 4 wire encodings + .zip(.zrk)
+    xrk_bytes = _build_synthetic_xrk_from_sonoma_csv(spec_e46_mode=False)
+    ref_sess = load_uploaded_bytes(xrk_bytes, "Sonoma_Ref.xrk")
+    ref_res = solve_session_telemetry(ref_sess, target_class="ST3")
+
+    zrk_variants = [
+        ("Raw_Sonoma.zrk", xrk_bytes),
+        ("Zlib_Sonoma.zrk", zlib.compress(xrk_bytes, level=6)),
+        ("Gzip_Sonoma.zrk", gzip.compress(xrk_bytes)),
+    ]
+    pkz_buf = io.BytesIO()
+    with zipfile.ZipFile(pkz_buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("inner_session.xrk", xrk_bytes)
+    zrk_variants.append(("PkZip_Sonoma.zrk", pkz_buf.getvalue()))
+
+    for fname, payload in zrk_variants:
+        sess = load_uploaded_bytes(payload, fname)
+        assert sess.detected_platform == "AiM RaceStudio 3 (.ZRK)"
+        res = solve_session_telemetry(sess, target_class="ST3")
+        assert res.compliance.certified_whp == ref_res.compliance.certified_whp
+
+    # Zipped .zrk archive
+    zip_zrk_buf = io.BytesIO()
+    with zipfile.ZipFile(zip_zrk_buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("Sonoma_Native.zrk", zlib.compress(xrk_bytes, level=6))
+    sess_zip_zrk = load_uploaded_bytes(zip_zrk_buf.getvalue(), "Sonoma_Native_ZRK.zip")
+    res_zip_zrk = solve_session_telemetry(sess_zip_zrk, target_class="ST3")
+    assert res_zip_zrk.compliance.certified_whp == ref_res.compliance.certified_whp
+
+    # 2. Native MoTeC .ld binary (+ .ldx beacon XML sidecar in ZIP)
+    ld_bytes, ldx_bytes = _build_synthetic_motec_ld_and_ldx()
+    sess_ld = load_uploaded_bytes(ld_bytes, "Sonoma_MoTeC_Native.ld")
+    assert sess_ld.detected_platform == "MoTeC i2 Pro (.LD)"
+    res_ld = solve_session_telemetry(sess_ld, target_class="ST3")
+    assert res_ld.compliance.verdict == "PASS"
+    assert abs(res_ld.compliance.peak_whp - 297.37) / 297.37 <= 0.03
+
+    ld_zip_buf = io.BytesIO()
+    with zipfile.ZipFile(ld_zip_buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("Sonoma_Run1.ld", ld_bytes)
+        zf.writestr("Sonoma_Run1.ldx", ldx_bytes)
+    sess_ld_zip = load_uploaded_bytes(ld_zip_buf.getvalue(), "Sonoma_MoTeC_Bundle.zip")
+    res_ld_zip = solve_session_telemetry(sess_ld_zip, target_class="ST3")
+    assert res_ld_zip.compliance.verdict == "PASS"
+    assert abs(res_ld_zip.compliance.peak_whp - 297.37) / 297.37 <= 0.03
+
+    # 3. Native iRacing .ibt binary (60 Hz downsampled cleanly to 20 Hz)
+    ibt_bytes = _build_synthetic_iracing_ibt()
+    sess_ibt = load_uploaded_bytes(ibt_bytes, "Sonoma_iRacing_Native.ibt")
+    assert sess_ibt.detected_platform == "iRacing Telemetry (.IBT)"
+    res_ibt = solve_session_telemetry(sess_ibt, target_class="ST3")
+    assert res_ibt.compliance.verdict == "PASS"
+    assert abs(res_ibt.compliance.peak_whp - 297.37) / 297.37 <= 0.03
+
+
+def test_thunderhill_start_finish_gate_alignment():
+    """Verify Thunderhill East/5-Mile and West Start/Finish gates anchor both continuous GPS lap
+    segmentation and pre-segmented closed-loop track_map[0] (s_m = 0) onto the real pit straight."""
+    import math
+    import numpy as np
+    import pandas as pd
+    from app.parsers import ParsedSession, segment_continuous_session_into_laps
+
+    # Construct a realistic 4-lap CCW Thunderhill East 3-Mile loop (~4,800 m/lap) whose recording
+    # starts halfway around the track (at the Northern Turn 8/9 section, far from East S/F).
+    # East Main Pit Straight runs North->South along lon=-122.3311785 through lat=39.5384764.
+    sf_lat = 39.5384764
+    sf_lon = -122.3311785
+    center_lat = 39.5405
+    center_lon = -122.3338
+    cos_lat = math.cos(math.radians(center_lat))
+
+    # Build a closed CCW loop in meters around (center_lat, center_lon) whose East straight passes
+    # straight South through (sf_lat, sf_lon).
+    dx_sf = math.radians(sf_lon - center_lon) * 6371000.0 * cos_lat
+    dy_sf = math.radians(sf_lat - center_lat) * 6371000.0
+
+    # Parametric CCW stadium/oval passing through (dx_sf, dy_sf) heading South (-y):
+    # At theta = 0, x = +a = dx_sf, dx/dtheta = 0, dy/dtheta < 0 if y = -b * sin(theta), x = dx_sf * cos(theta)
+    # Shift center_y so at theta_sf=0, y = dy_sf:
+    b_m = 680.0
+    a_m = abs(dx_sf)  # ~225 m; scale West side wider via asymmetric x(theta)
+    pts_per_lap = 1100  # 110.0s lap at 10 Hz
+    n_laps = 4
+    total_pts = pts_per_lap * n_laps
+    # Start recording 42% into the lap (back section, ~1.2 km away from S/F!)
+    phase_shift = 0.42 * 2.0 * math.pi
+
+    t_arr = np.arange(total_pts, dtype=float) * 0.1
+    theta = phase_shift + (2.0 * math.pi * np.arange(total_pts, dtype=float) / pts_per_lap)
+    # At theta = 0 mod 2pi: x = +dx_sf, y = dy_sf, dx/dt = 0, dy/dt < 0 (due South along East straight!)
+    x_m = np.where(np.cos(theta) >= 0, dx_sf * np.cos(theta), 620.0 * np.cos(theta))
+    y_m = dy_sf - b_m * np.sin(theta)
+
+    vx = np.gradient(x_m, 0.1)
+    vy = np.gradient(y_m, 0.1)
+    v_ms = np.clip(np.hypot(vx, vy), 25.0, 62.0)
+    v_kmh = v_ms * 3.6
+    dist_m = np.cumsum(np.concatenate([[0.0], v_ms[:-1] * 0.1]))
+
+    lat_deg = center_lat + np.rad2deg(y_m / 6371000.0)
+    lon_deg = center_lon + np.rad2deg(x_m / (6371000.0 * cos_lat))
+
+    # Synthesize realistic 3rd/4th gear WOT acceleration on straights so solver completes cleanly
+    rpm = np.where(v_kmh < 135.0, v_kmh * 45.0, v_kmh * 34.0)
+    dv_dt = np.gradient(v_ms, 0.1)
+    tps = np.where(dv_dt > 0.15, 99.5, 20.0)
+
+    df_cont = pd.DataFrame({
+        "time_s": t_arr,
+        "velocity_kmh": v_kmh,
+        "lat_deg": lat_deg,
+        "lon_deg": lon_deg,
+        "alt_m": 76.0 + 6.0 * np.sin(theta),
+        "satellites": np.full(total_pts, 14.0),
+        "rpm": rpm,
+        "tps_pct": tps,
+        "brake_bar": np.zeros(total_pts),
+        "lat_g": np.zeros(total_pts),
+        "steer_deg": np.zeros(total_pts),
+        "dist_m": dist_m,
+        "fuel_pct": np.full(total_pts, 50.0),
+    })
+
+    # A) Continuous segmentation without beacons must split right at Thunderhill East S/F
+    laps_seg = segment_continuous_session_into_laps(df_cont, beacon_markers=None)
+    assert len(laps_seg) >= 3
+    lap2_start = laps_seg[2].iloc[0]
+    sf_err_m = math.hypot(
+        math.radians(float(lap2_start["lon_deg"]) - sf_lon) * 6371000.0 * cos_lat,
+        math.radians(float(lap2_start["lat_deg"]) - sf_lat) * 6371000.0,
+    )
+    assert sf_err_m <= 15.0, f"Expected continuous lap split at Thunderhill East S/F, got {sf_err_m:.1f}m offset"
+
+    # B) Even when pre-segmented with beacons placed mid-track (42% offset), track_map[0] must rotate onto S/F
+    wrong_beacons = [110.0, 220.0, 330.0]  # Splits at phase_shift (back of track, NOT S/F!)
+    laps_wrong_split = segment_continuous_session_into_laps(df_cont, beacon_markers=wrong_beacons)
+    sess_thill = ParsedSession(
+        session_label="Thunderhill_MidTrack_Beacon.csv",
+        detected_platform="AiM RaceStudio CSV",
+        file_count=1,
+        sample_rate_hz=10.0,
+        laps=laps_wrong_split,
+        channel_mappings=[],
+    )
+    res_thill = solve_session_telemetry(sess_thill, target_class="ST3", scale_weight_lbs=3095.0)
+    assert "Thunderhill Raceway Park" in res_thill.track_name
+    st0 = res_thill.track_map[0]
+    assert st0.s_m == 0.0
+    map_sf_err_m = math.hypot(
+        math.radians(st0.lon_deg - sf_lon) * 6371000.0 * cos_lat,
+        math.radians(st0.lat_deg - sf_lat) * 6371000.0,
+    )
+    assert map_sf_err_m <= 15.0, f"Expected track_map[0] at Thunderhill East S/F, got {map_sf_err_m:.1f}m offset"
+
+
+
+
+
+
 
 
 

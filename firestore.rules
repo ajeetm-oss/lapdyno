@@ -5,28 +5,39 @@ rules_version = '2';
 // ===============================================================
 //
 // This security rules file enforces strict write-only (create-only)
-// dropboxes for unauthenticated TrackDyno web testers across two collections:
+// dropboxes for unauthenticated TrackDyno web testers across four collections
+// (plus one chunked payload subcollection):
 //   1. /usability_batches/{batchId} — UI interaction & funnel telemetry batches
 //   2. /vehicle_photo_submissions/{submissionId} — Spark-Free-Tier vehicle photo
 //      archive for Vision AI / unlisted-car calibration review
+//   3. /user_feedback/{feedbackId} — Write-once beta tester feedback, feature
+//      requests, and bug reports submitted from the static web app
+//   4. /telemetry_log_submissions/{submissionId} (and subcollection
+//      /telemetry_log_submissions/{submissionId}/chunks/{chunkId}) — Spark-Free-Tier
+//      chunked telemetry log calibration archive (<= 10 MiB gzipped across 1..16 chunks)
 //
-// Read access (get, list) on both collections is restricted exclusively to the
-// dedicated digest reporter Firebase Auth account (uid: p4yEmY2JOLgvoNsXS2DFkOTgZyK2)
-// and administrative Google Cloud IAM / Admin SDK credentials.
-// Client-side updates are unconditionally denied on all collections.
-// Deletes are unconditionally denied on /usability_batches, and restricted
-// exclusively to the dedicated reporter UID on /vehicle_photo_submissions so
-// exported photo documents can be pruned to stay well within the 1 GiB Spark
-// Free Tier storage limit.
+// Read access (get, list) on all collections and subcollections is restricted
+// exclusively to the dedicated digest reporter Firebase Auth account
+// (uid: p4yEmY2JOLgvoNsXS2DFkOTgZyK2) and administrative Google Cloud IAM /
+// Admin SDK credentials.
+// Client-side updates are unconditionally denied on all collections and subcollections.
+// Deletes are unconditionally denied on /usability_batches and /user_feedback, and
+// restricted exclusively to the dedicated reporter UID on /vehicle_photo_submissions,
+// /telemetry_log_submissions, and /telemetry_log_submissions/{submissionId}/chunks
+// so exported photo and telemetry documents can be pruned to stay well within the
+// 1 GiB Spark Free Tier storage limit.
 //
 // Note on CEL Function-Call & Expression Quotas:
 // Cloud Firestore Security Rules enforce hard limits of 20 user-defined
 // function invocations and 1,000 evaluated AST expressions per request.
 // All primitive checks are inlined inside the validators below (<= 4 calls on
-// /usability_batches and <= 6 calls on /vehicle_photo_submissions), and string
-// type+length bounds in /vehicle_photo_submissions use single-dereference
-// `(?s)^.{min,max}$` checks so worst-case 4-photo + 10-aero-feature submissions
-// stay comfortably below the 1,000-expression evaluation cap.
+// /usability_batches, <= 6 calls on /vehicle_photo_submissions, and 1 call each on
+// /user_feedback, /telemetry_log_submissions, and /chunks), string type+length
+// bounds in /vehicle_photo_submissions use single-dereference `(?s)^.{min,max}$`
+// checks so worst-case 4-photo + 10-aero-feature submissions stay comfortably below
+// the 1,000-expression evaluation cap, and /chunks bounds `gzip_b64` via O(1)
+// `is string && size() >= 16 && size() <= 750000` rather than a full-string regex
+// across 750 KB payloads.
 //
 // Collection: usability_batches
 // Document ID: {batchId} (12..64 chars, alphanumeric/underscore/hyphen, e.g. b_<ms>_<hex>)
@@ -82,6 +93,57 @@ rules_version = '2';
 //         - w:         int    (32..1024)    - Resized archive image width in px
 //         - h:         int    (32..1024)    - Resized archive image height in px
 //         - data_url:  string (64..180000 chars, ^data:image/(webp|jpeg);base64,[A-Za-z0-9+/=]+$)
+//
+// Collection: user_feedback
+// Document ID: {feedbackId} (12..64 chars, alphanumeric/underscore/hyphen, e.g. fb_<ms>_<hex>)
+// Fields (ALL 14 required, no extraneous fields permitted, immutable once created):
+//   - session_id:       string    (required, 8..64 chars, immutable) - Per-tab session identifier
+//   - visitor_id:       string    (required, 8..64 chars, immutable) - Anonymous localStorage visitor ID
+//   - app_version:      string    (required, 1..32 chars, immutable) - Frontend release version tag
+//   - host:             string    (required, 1..120 chars, immutable) - Window location hostname
+//   - device_type:      string    (required, enum: 'desktop' | 'tablet' | 'mobile', immutable)
+//   - active_screen:    string    (required, enum: 'upload' | 'setup' | 'solving' | 'results', immutable)
+//   - feedback_type:    string    (required, enum: 'candid_feedback' | 'feature_request' | 'bug_report', immutable)
+//   - rating:           int       (required, 0..5, 0 = unrated, 1..5 stars, immutable)
+//   - message:          string    (required, 3..3500 chars, immutable) - Beta tester feedback message
+//   - contact:          string    (required, 0..160 chars, "" allowed when anonymous, immutable)
+//   - context_summary:  string    (required, 0..300 chars, "" allowed, immutable) - Bounded session context
+//   - user_agent_short: string    (required, 0..160 chars, "" allowed, immutable) - Truncated user-agent string
+//   - created_at_ms:    int       (required, 1700000000000..4102444800000, immutable) - Client epoch ms
+//   - created_at:       timestamp (required, == request.time via serverTimestamp(), immutable)
+//
+// Collection: telemetry_log_submissions
+// Document ID: {submissionId} (12..64 chars, ^[A-Za-z0-9_-]{12,64}$, e.g. tls_<ms>_<hex>)
+// Fields (ALL 20 required, no extraneous fields permitted, immutable once created):
+//   - session_id:          string    (required, 8..64 chars, immutable) - Per-tab session identifier
+//   - visitor_id:          string    (required, 8..64 chars, immutable) - Anonymous localStorage visitor ID
+//   - app_version:         string    (required, 1..32 chars, immutable) - Frontend release version tag
+//   - host:                string    (required, 1..120 chars, immutable) - Window location hostname
+//   - created_at_ms:       int       (required, 1700000000000..4102444800000, immutable) - Client epoch ms
+//   - created_at:          timestamp (required, == request.time via serverTimestamp(), immutable)
+//   - file_sha256:         string    (required, ^[0-9a-f]{64}$, immutable) - Lowercase SHA-256 hex of raw log
+//   - original_filename:   string    (required, 1..180 chars, immutable) - Sanitized telemetry filename
+//   - detected_platform:   string    (required, 1..80 chars, immutable) - Detected logger/CSV/XRK/VBO platform
+//   - raw_size_bytes:      int       (required, 1..120000000, immutable) - Uncompressed telemetry byte size
+//   - gzip_size_bytes:     int       (required, 1..10485760, immutable) - Gzipped byte size (<= 10 MiB)
+//   - chunk_count:         int       (required, 1..16, immutable) - Number of base64 chunks in /chunks
+//   - resolved_make_model: string    (required, 1..120 chars, immutable) - Final resolved make/model label
+//   - catalog_chassis_id:  string    (required, 1..64 chars, immutable) - Selected/active catalog chassis ID
+//   - scale_weight_lbs:    number    (required, 500..10000, immutable) - Configured vehicle scale weight in lbs
+//   - tire_compound:       string    (required, 1..40 chars, immutable) - Configured tire compound category/ID
+//   - effective_cda_m2:    number    (required, 0.2..3.0, immutable) - Effective CdA drag area in m^2
+//   - track_name:          string    (required, 0..120 chars, "" allowed, immutable) - Detected/resolved circuit name
+//   - peak_whp_sae:        number    (required, 0..3000, immutable) - Solved SAE peak wheel horsepower
+//   - gps_only_mode:       bool      (required, immutable) - Whether session solved in GPS-only mode
+//
+// Subcollection: telemetry_log_submissions/{submissionId}/chunks
+// Document ID: {chunkId} (^([0-9]|1[0-5])$, canonical base-10 chunk index '0'..'15')
+// Fields (ALL 5 required, no extraneous fields permitted, immutable once created):
+//   - submission_id: string (required, == submissionId, immutable) - Parent submission document ID
+//   - chunk_index:   int    (required, 0..15, string(chunk_index) == chunkId, < chunk_count, immutable)
+//   - chunk_count:   int    (required, 1..16, immutable) - Total chunks in parent submission
+//   - created_at_ms: int    (required, 1700000000000..4102444800000, immutable) - Client epoch ms
+//   - gzip_b64:      string (required, 16..750000 chars, length-bounded without regex, immutable) - Base64 slice
 //
 // ===============================================================
 
@@ -267,6 +329,133 @@ service cloud.firestore {
         (data.photos.size() <= 3 || isValidArchivedPhoto(data.photos[3]));
     }
 
+    // Domain validator: executes 1 total function call with zero nested calls,
+    // well below Cloud Firestore's 20-call and 1,000-expression hard limits
+    function isValidUserFeedback(data, feedbackId) {
+      let allowedFields = [
+        'session_id',
+        'visitor_id',
+        'app_version',
+        'host',
+        'device_type',
+        'active_screen',
+        'feedback_type',
+        'rating',
+        'message',
+        'contact',
+        'context_summary',
+        'user_agent_short',
+        'created_at_ms',
+        'created_at'
+      ];
+      return feedbackId is string &&
+        feedbackId.size() >= 12 &&
+        feedbackId.size() <= 64 &&
+        feedbackId.matches('^[A-Za-z0-9_-]+$') &&
+        data is map &&
+        data.keys().hasAll(allowedFields) &&
+        data.keys().hasOnly(allowedFields) &&
+        data.session_id is string && data.session_id.size() >= 8 && data.session_id.size() <= 64 &&
+        data.visitor_id is string && data.visitor_id.size() >= 8 && data.visitor_id.size() <= 64 &&
+        data.app_version is string && data.app_version.size() >= 1 && data.app_version.size() <= 32 &&
+        data.host is string && data.host.size() >= 1 && data.host.size() <= 120 &&
+        data.device_type is string && data.device_type in ['desktop', 'tablet', 'mobile'] &&
+        data.active_screen is string && data.active_screen in ['upload', 'setup', 'solving', 'results'] &&
+        data.feedback_type is string && data.feedback_type in ['candid_feedback', 'feature_request', 'bug_report'] &&
+        data.rating is int && data.rating >= 0 && data.rating <= 5 &&
+        data.message is string && data.message.size() >= 3 && data.message.size() <= 3500 &&
+        data.contact is string && data.contact.size() >= 0 && data.contact.size() <= 160 &&
+        data.context_summary is string && data.context_summary.size() >= 0 && data.context_summary.size() <= 300 &&
+        data.user_agent_short is string && data.user_agent_short.size() >= 0 && data.user_agent_short.size() <= 160 &&
+        data.created_at_ms is int && data.created_at_ms >= 1700000000000 && data.created_at_ms <= 4102444800000 &&
+        data.created_at is timestamp && data.created_at == request.time;
+    }
+
+    // Domain validator: executes 1 total function call with zero nested calls,
+    // well below Cloud Firestore's 20-call and 1,000-expression hard limits
+    function isValidTelemetryLogSubmission(data, submissionId) {
+      let allowedFields = [
+        'session_id',
+        'visitor_id',
+        'app_version',
+        'host',
+        'created_at_ms',
+        'created_at',
+        'file_sha256',
+        'original_filename',
+        'detected_platform',
+        'raw_size_bytes',
+        'gzip_size_bytes',
+        'chunk_count',
+        'resolved_make_model',
+        'catalog_chassis_id',
+        'scale_weight_lbs',
+        'tire_compound',
+        'effective_cda_m2',
+        'track_name',
+        'peak_whp_sae',
+        'gps_only_mode'
+      ];
+      return submissionId is string &&
+        submissionId.size() >= 12 &&
+        submissionId.size() <= 64 &&
+        submissionId.matches('^[A-Za-z0-9_-]{12,64}$') &&
+        data is map &&
+        data.keys().hasAll(allowedFields) &&
+        data.keys().hasOnly(allowedFields) &&
+        data.session_id is string && data.session_id.size() >= 8 && data.session_id.size() <= 64 &&
+        data.visitor_id is string && data.visitor_id.size() >= 8 && data.visitor_id.size() <= 64 &&
+        data.app_version is string && data.app_version.size() >= 1 && data.app_version.size() <= 32 &&
+        data.host is string && data.host.size() >= 1 && data.host.size() <= 120 &&
+        data.created_at_ms is int && data.created_at_ms >= 1700000000000 && data.created_at_ms <= 4102444800000 &&
+        data.created_at is timestamp && data.created_at == request.time &&
+        data.file_sha256 is string && data.file_sha256.size() == 64 && data.file_sha256.matches('^[0-9a-f]{64}$') &&
+        data.original_filename is string && data.original_filename.size() >= 1 && data.original_filename.size() <= 180 &&
+        data.detected_platform is string && data.detected_platform.size() >= 1 && data.detected_platform.size() <= 80 &&
+        data.raw_size_bytes is int && data.raw_size_bytes >= 1 && data.raw_size_bytes <= 120000000 &&
+        data.gzip_size_bytes is int && data.gzip_size_bytes >= 1 && data.gzip_size_bytes <= 10485760 &&
+        data.chunk_count is int && data.chunk_count >= 1 && data.chunk_count <= 16 &&
+        data.resolved_make_model is string && data.resolved_make_model.size() >= 1 && data.resolved_make_model.size() <= 120 &&
+        data.catalog_chassis_id is string && data.catalog_chassis_id.size() >= 1 && data.catalog_chassis_id.size() <= 64 &&
+        data.scale_weight_lbs is number && data.scale_weight_lbs >= 500 && data.scale_weight_lbs <= 10000 &&
+        data.tire_compound is string && data.tire_compound.size() >= 1 && data.tire_compound.size() <= 40 &&
+        data.effective_cda_m2 is number && data.effective_cda_m2 >= 0.2 && data.effective_cda_m2 <= 3.0 &&
+        data.track_name is string && data.track_name.size() >= 0 && data.track_name.size() <= 120 &&
+        data.peak_whp_sae is number && data.peak_whp_sae >= 0 && data.peak_whp_sae <= 3000 &&
+        data.gps_only_mode is bool;
+    }
+
+    // Domain validator for chunked gzipped telemetry payload: executes 1 total function
+    // call with zero nested calls and bounds `gzip_b64` via O(1) size checks rather
+    // than running a full-string regex across up to 750 KB of base64 data
+    function isValidTelemetryLogChunk(data, submissionId, chunkId) {
+      let allowedFields = [
+        'submission_id',
+        'chunk_index',
+        'chunk_count',
+        'created_at_ms',
+        'gzip_b64'
+      ];
+      return submissionId is string &&
+        submissionId.size() >= 12 &&
+        submissionId.size() <= 64 &&
+        submissionId.matches('^[A-Za-z0-9_-]{12,64}$') &&
+        chunkId is string &&
+        chunkId.size() >= 1 &&
+        chunkId.size() <= 2 &&
+        chunkId.matches('^([0-9]|1[0-5])$') &&
+        data is map &&
+        data.keys().hasAll(allowedFields) &&
+        data.keys().hasOnly(allowedFields) &&
+        data.submission_id is string && data.submission_id == submissionId &&
+        data.chunk_index is int && data.chunk_index >= 0 && data.chunk_index <= 15 &&
+        string(data.chunk_index) == chunkId &&
+        data.chunk_count is int && data.chunk_count >= 1 && data.chunk_count <= 16 &&
+        data.chunk_index < data.chunk_count &&
+        data.created_at_ms is int && data.created_at_ms >= 1700000000000 && data.created_at_ms <= 4102444800000 &&
+        data.gzip_b64 is string && data.gzip_b64.size() >= 16 && data.gzip_b64.size() <= 750000;
+    }
+
     // ===============================================================
     // Collection Rules
     // ===============================================================
@@ -296,6 +485,42 @@ service cloud.firestore {
 
       // Allow unauthenticated write-once photo archive creation only when strictly valid
       allow create: if isValidVehiclePhotoSubmission(request.resource.data, submissionId);
+    }
+
+    match /user_feedback/{feedbackId} {
+      // Allow read (get & list) ONLY to the dedicated read-only digest reporter UID
+      allow read: if isAuthorizedReporter();
+
+      // Deny all updates and deletes unconditionally
+      allow update: if false;
+      allow delete: if false;
+
+      // Allow unauthenticated write-once feedback creation only when strictly valid
+      allow create: if isValidUserFeedback(request.resource.data, feedbackId);
+    }
+
+    match /telemetry_log_submissions/{submissionId} {
+      // Allow read (get & list) and delete ONLY to the dedicated reporter UID
+      // so scripts/export_telemetry_submissions.py --prune can export & delete docs
+      // to stay well within the 1 GiB Spark Free Tier storage limit
+      allow get, list, delete: if isAuthorizedReporter();
+
+      // Strictly immutable once created
+      allow update: if false;
+
+      // Allow unauthenticated write-once telemetry metadata creation only when strictly valid
+      allow create: if isValidTelemetryLogSubmission(request.resource.data, submissionId);
+
+      match /chunks/{chunkId} {
+        // Allow read (get & list) and delete ONLY to the dedicated reporter UID
+        allow get, list, delete: if isAuthorizedReporter();
+
+        // Strictly immutable once created
+        allow update: if false;
+
+        // Allow unauthenticated write-once telemetry chunk creation only when strictly valid
+        allow create: if isValidTelemetryLogChunk(request.resource.data, submissionId, chunkId);
+      }
     }
 
     // Explicit default deny for all other collections and subcollections

@@ -544,6 +544,10 @@ export function inferVehicleCategoryFromText(
     lower.includes('mini') ||
     lower.includes('corolla') ||
     lower.includes('integra') ||
+    lower.includes('audi') ||
+    lower.includes('rs3') ||
+    lower.includes('s3') ||
+    lower.includes('s4') ||
     lower.includes('sedan') ||
     lower.includes('hatch')
   ) {
@@ -1154,7 +1158,7 @@ export async function runZeroShotChannelMapper(
     (hasActiveGeminiKey(config) || (config.mode === 'openai' && Boolean(config.apiKey.trim())))
   ) {
     const sys = `You are a Motorsport Telemetry Schema & Kinematics Inference Model.
-Map the CSV columns to TrackDyno's canonical channels:
+Map the CSV columns to LapDyno's canonical channels:
 ["time_s","velocity_kmh","lat_deg","lon_deg","alt_m","rpm","tps_pct","brake_bar","lat_g","satellites"].
 CRITICAL: Distinguish true DBW Throttle Blade Angle from Accelerator Pedal Demand when both exist!
 Return STRICT JSON:
@@ -1189,7 +1193,7 @@ Return STRICT JSON:
       schema: {
         engine_badge:
           config.mode === 'gemini'
-            ? `LIVE GEMINI SCHEMA LLM (${config.modelName || 'gemini-4-hydrogen'})`
+            ? `LIVE GEMINI SCHEMA LLM (${config.modelName || 'gemini-4-neon'})`
             : `LIVE OPENAI SCHEMA LLM (${config.modelName || 'gpt-4o'})`,
         filename: preview.filename,
         total_columns: preview.headers.length,
@@ -1450,7 +1454,7 @@ Return STRICT JSON:
     ? `Not enough moving GPS samples in the preview to confirm the speed unit${
         labeledVelUnit
           ? `; using the unit labeled in the file (${labeledVelUnit}).`
-          : ', so it was left on Auto (TrackDyno re-checks it against the full GPS track on Run).'
+          : ', so it was left on Auto (LapDyno re-checks it against the full GPS track on Run).'
       }`
     : `No speed column picked yet — choose one in the Ground Speed row. Found ${preview.headers.length} columns in ${preview.sampleRows.length} sampled rows.`;
   if (cVel && speedCheck) {
@@ -1464,14 +1468,14 @@ Return STRICT JSON:
         warnings.push(
           `Speed unit conflict: "${cVel.name}" is labeled ${labeledVelUnit}, but the GPS distance check points to ${gpsVelUnit} (ratio ${speedCheck.ratio.toFixed(
             2
-          )}). TrackDyno uses the labeled unit; change it in the Detected Unit dropdown if the label is wrong.`
+          )}). LapDyno uses the labeled unit; change it in the Detected Unit dropdown if the label is wrong.`
         );
       }
     } else {
       kinematicProof = `${head}, which doesn't clearly match a speed unit (${ratioGuide}).${
         labeledVelUnit
           ? ` Using the unit labeled in the file (${labeledVelUnit}).`
-          : ' The unit was left on Auto so TrackDyno re-checks it against the full GPS track on Run.'
+          : ' The unit was left on Auto so LapDyno re-checks it against the full GPS track on Run.'
       }`;
     }
   }
@@ -1803,7 +1807,7 @@ export async function generateStewardDiagnosticBrief(
   const ruleCitations = [
     'SAE J1349 Net Atmospheric Power & Torque Correction Standard (77°F / 29.23 inHg Dry)',
     'SAE J2263 Multi-Gear On-Track Road-Load & Aerodynamic Drag Separation',
-    'TrackDyno 6-Gate Telemetry Signal & GPS Loop Kinematic Verification',
+    'LapDyno 6-Gate Telemetry Signal & GPS Loop Kinematic Verification',
   ];
 
   const tqSummary = computeTeamTorqueSummary(analysis, 255, 1.0);
@@ -1859,7 +1863,7 @@ Return STRICT JSON: {"headline_assessment": "...", "narrative_brief": "..."}`;
       if (llm.narrative_brief) narrative = String(llm.narrative_brief);
       badge =
         config.mode === 'gemini'
-          ? `LIVE GEMINI ANALYST (${config.modelName || 'gemini-4-hydrogen'})`
+          ? `LIVE GEMINI ANALYST (${config.modelName || 'gemini-4-neon'})`
           : `LIVE OPENAI ANALYST (${config.modelName || 'gpt-4o'})`;
       return {
         engine_badge: badge,

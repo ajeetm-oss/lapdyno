@@ -255,8 +255,9 @@ export function downloadDyno50RpmCsv(
       : `LOG VERIFIED (${passedGatesCount}/${anticheat_gates.length} Gates Clear)`;
 
   const lines: string[] = [
-    `# TrackDyno Certified Telemetry Dynamometer — 50-RPM WHP & Torque Export`,
-    `# Session ID,TD-${data.session_id.toUpperCase()}`,
+    `# LapDyno Beta — Multi-Lap Telemetry Dynamometer — 50-RPM WHP & Torque Export (Unofficial Estimate)`,
+    `# Disclaimer,"Beta software provided AS IS without warranty for off-track informational use only. Mathematical estimates from user telemetry/inputs; not physical dyno measurements, ECU tuning advice, or official sanctioning-body compliance certifications."`,
+    `# Session ID,LD-${data.session_id.toUpperCase()}`,
     `# Session Label,"${data.session_label.replace(/"/g, '""')}"`,
     `# Vehicle,"${chassis.name.replace(/"/g, '""')}"`,
     `# Circuit,"${data.track_name.replace(/"/g, '""')}"`,
@@ -374,7 +375,7 @@ export function downloadDyno50RpmCsv(
   const url = URL.createObjectURL(csvBlob);
   const a = document.createElement('a');
   a.href = url;
-  a.download = `TrackDyno_${isGpsOnly ? 'GPS_WHP_' : opts.teamTorqueMode ? 'CapSetup_' : 'WHP_WTQ_'}${modeMeta.shortLabel}_${data.session_id}_${isGpsOnly ? '1MPH' : '50RPM'}.csv`;
+  a.download = `LapDyno_${isGpsOnly ? 'GPS_WHP_' : opts.teamTorqueMode ? 'CapSetup_' : 'WHP_WTQ_'}${modeMeta.shortLabel}_${data.session_id}_${isGpsOnly ? '1MPH' : '50RPM'}.csv`;
   document.body.appendChild(a);
   a.click();
   a.remove();

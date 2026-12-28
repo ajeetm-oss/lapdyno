@@ -1,11 +1,13 @@
-import { gzipSync } from 'fflate';
+import { gunzipSync, gzipSync } from 'fflate';
 import { computeAllCorrectionFactors } from './exportDynoCsv';
 import type { StagedTelemetryReadiness } from './offlineEngine';
 import { computeTeamTorqueSummary, hpToTorqueLbFt } from './torquePhysics';
 import type {
   AnalysisResponse,
+  AntiCheatGateResult,
   DynoBinPoint,
   InterpolatedDynoPoint,
+  PinnedBaselineRun,
   TireCompound,
   VehicleCategory,
   WotScatterSample,
@@ -23,6 +25,8 @@ export interface SavedCarProfile {
   chassisId: string;
   customMakeModel: string | null;
   customVehicleCategory: VehicleCategory | null;
+  customDrivetrainLossPct?: number | null;
+  customFuelTankLbs?: number | null;
   scaleWeightLbs: number;
   tireCompound: TireCompound;
   targetClass: string;
@@ -31,6 +35,11 @@ export interface SavedCarProfile {
   cdaBoundPct: number;
   visionOverrideLabel: string | null;
   vehicleHeaderHints: string[];
+  /** Optional driver-chosen car nickname or entrant number (e.g., "#42 Spec E46" or "Track Supra"). */
+  carTag?: string | null;
+  /** Persisted pinned curve or active comparison selection ('none' | 'pinned' | 'setup:<id>' | 'session:<id>'). */
+  pinnedBaseline?: PinnedBaselineRun | null;
+  activeCompareSelection?: string | null;
   /** Sorted G3/G4/G5 rpm_per_kmh signature for automatic car matching across formats. */
   gearSignature: number[];
   setups: CarSetupGroup[];
@@ -44,6 +53,10 @@ export interface StoredGarageSession {
   carId: string;
   setupId: string;
   included: boolean;
+  /** True when one or more 6-gate integrity checks failed on initial solve (auto-quarantined from Combined). */
+  integrityFlagged?: boolean;
+  /** True if gzippedRawBytes was persisted in IndexedDB for re-solve & raw download. */
+  hasRawFileSaved?: boolean;
   filename: string;
   fileSizeBytes: number;
   sessionDateIso: string | null;
@@ -140,7 +153,8 @@ export async function loadAllGarageState(): Promise<{
         );
         const sessions = ((sessReq.result as StoredGarageSession[]) || []).map((s) => {
           // Strip heavy gzippedRawBytes from in-memory UI state to keep RAM tiny
-          const copy = { ...s };
+          const hasRaw = Boolean(s.gzippedRawBytes && s.gzippedRawBytes.byteLength > 0);
+          const copy: StoredGarageSession = { ...s, hasRawFileSaved: hasRaw || Boolean(s.hasRawFileSaved) };
           delete copy.gzippedRawBytes;
           return copy;
         });
@@ -184,30 +198,144 @@ export async function saveGarageCar(car: SavedCarProfile): Promise<void> {
 export async function saveGarageSession(
   session: StoredGarageSession,
   rawFileBytes?: Uint8Array | null
-): Promise<void> {
-  const lightCopy = { ...session };
+): Promise<Uint8Array | undefined> {
+  let gzBytes: Uint8Array | undefined;
+  if (rawFileBytes && rawFileBytes.byteLength > 0 && rawFileBytes.byteLength <= 35 * 1024 * 1024) {
+    try {
+      gzBytes = gzipSync(rawFileBytes, { level: 6 });
+    } catch {
+      gzBytes = undefined;
+    }
+  }
+
+  const lightCopy: StoredGarageSession = {
+    ...session,
+    hasRawFileSaved: Boolean(gzBytes && gzBytes.byteLength > 0) || Boolean(session.hasRawFileSaved),
+  };
   delete lightCopy.gzippedRawBytes;
   memSessionsFallback = [lightCopy, ...memSessionsFallback.filter((s) => s.id !== session.id)];
 
   const db = await openGarageDb();
-  if (!db) return;
+  if (!db) return gzBytes;
 
-  let recordToStore: StoredGarageSession = lightCopy;
-  if (rawFileBytes && rawFileBytes.byteLength > 0 && rawFileBytes.byteLength <= 35 * 1024 * 1024) {
-    try {
-      recordToStore = {
-        ...lightCopy,
-        gzippedRawBytes: gzipSync(rawFileBytes, { level: 6 }),
-      };
-    } catch {
-      recordToStore = lightCopy;
-    }
-  }
+  const recordToStore: StoredGarageSession = gzBytes
+    ? { ...lightCopy, gzippedRawBytes: gzBytes }
+    : lightCopy;
 
   await new Promise<void>((resolve) => {
     try {
       const tx = db.transaction(STORE_SESSIONS, 'readwrite');
       tx.objectStore(STORE_SESSIONS).put(recordToStore);
+      tx.oncomplete = () => {
+        db.close();
+        resolve();
+      };
+      tx.onerror = () => {
+        db.close();
+        resolve();
+      };
+    } catch {
+      db.close();
+      resolve();
+    }
+  });
+  return gzBytes;
+}
+
+/**
+ * Reads and decompresses a stored session's original raw telemetry file from IndexedDB
+ * for live post-solve parameter recomputation or 1-click original log download.
+ */
+export async function loadStoredSessionRawFile(sessionId: string): Promise<File | null> {
+  const db = await openGarageDb();
+  if (!db) return null;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(STORE_SESSIONS, 'readonly');
+      const getReq = tx.objectStore(STORE_SESSIONS).get(sessionId);
+      getReq.onsuccess = () => {
+        const existing = getReq.result as StoredGarageSession | undefined;
+        db.close();
+        if (!existing?.gzippedRawBytes || existing.gzippedRawBytes.byteLength === 0) {
+          resolve(null);
+          return;
+        }
+        try {
+          const rawBytes = gunzipSync(existing.gzippedRawBytes);
+          const safeBytes = new Uint8Array(rawBytes.byteLength);
+          safeBytes.set(rawBytes);
+          const file = new File([safeBytes], existing.filename || 'telemetry_session.csv', {
+            type: 'application/octet-stream',
+          });
+          resolve(file);
+        } catch {
+          resolve(null);
+        }
+      };
+      getReq.onerror = () => {
+        db.close();
+        resolve(null);
+      };
+    } catch {
+      db.close();
+      resolve(null);
+    }
+  });
+}
+
+export async function downloadStoredSessionRawFile(sessionId: string): Promise<boolean> {
+  const file = await loadStoredSessionRawFile(sessionId);
+  if (!file || typeof document === 'undefined') return false;
+  const url = URL.createObjectURL(file);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = file.name;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  window.setTimeout(() => URL.revokeObjectURL(url), 2500);
+  return true;
+}
+
+export async function getFullGarageSessionRecord(
+  sessionId: string
+): Promise<StoredGarageSession | null> {
+  const db = await openGarageDb();
+  if (!db) {
+    return memSessionsFallback.find((s) => s.id === sessionId) || null;
+  }
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(STORE_SESSIONS, 'readonly');
+      const req = tx.objectStore(STORE_SESSIONS).get(sessionId);
+      req.onsuccess = () => {
+        db.close();
+        resolve((req.result as StoredGarageSession | undefined) || null);
+      };
+      req.onerror = () => {
+        db.close();
+        resolve(null);
+      };
+    } catch {
+      db.close();
+      resolve(null);
+    }
+  });
+}
+
+export async function restoreFullGarageSessionRecord(record: StoredGarageSession): Promise<void> {
+  const lightCopy: StoredGarageSession = {
+    ...record,
+    hasRawFileSaved: Boolean(record.gzippedRawBytes && record.gzippedRawBytes.byteLength > 0) || Boolean(record.hasRawFileSaved),
+  };
+  delete lightCopy.gzippedRawBytes;
+  memSessionsFallback = [lightCopy, ...memSessionsFallback.filter((s) => s.id !== record.id)];
+  const db = await openGarageDb();
+  if (!db) return;
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction(STORE_SESSIONS, 'readwrite');
+      tx.objectStore(STORE_SESSIONS).put(record);
       tx.oncomplete = () => {
         db.close();
         resolve();
@@ -393,7 +521,7 @@ export function getAccuracyTier(sessionCount: number): {
   }
   return {
     label: 'Accuracy: Good (1 session — upload more track days to sharpen)',
-    shortBadge: '1 Session',
+    shortBadge: 'Baseline Ready',
     toneClass: 'bg-slate-500/15 border-slate-500/35 text-slate-300',
   };
 }
@@ -425,11 +553,13 @@ export function matchInspectionToSavedCar(
   cars: SavedCarProfile[]
 ): SavedCarProfile | null {
   if (!inspection || cars.length === 0) return null;
-  const hint = (inspection.vehicleHeaderHint || '').trim().toLowerCase();
+  const hint = (inspection.vehicleHeaderHint || inspection.inferredVehicleQuery || '')
+    .trim()
+    .toLowerCase();
   const autoChassis = inspection.autoDetectedChassisId || null;
   const sig = extractInspectionGearSignature(inspection);
 
-  // 1. Exact vehicle header hint match (e.g., "2019 Audi")
+  // 1. Explicit vehicle header / filename hint match (e.g., "2019 Audi RS3")
   if (hint.length >= 3) {
     const byHint = cars.find((c) => {
       const nameHit =
@@ -445,7 +575,7 @@ export function matchInspectionToSavedCar(
     if (byHint) return byHint;
   }
 
-  // 2. Auto-detected specific chassis ID match (non-'other')
+  // 2. Auto-detected explicit race chassis ID match (non-'other')
   if (autoChassis && autoChassis !== 'other') {
     const byChassis = cars.find((c) => {
       if (c.chassisId !== autoChassis) return false;
@@ -455,12 +585,6 @@ export function matchInspectionToSavedCar(
       return true;
     });
     if (byChassis) return byChassis;
-  }
-
-  // 3. Tight mechanical gear-ratio fingerprint match (G3/G4/G5 within 2.5%)
-  if (sig.length >= 2) {
-    const byGears = cars.find((c) => gearSignatureMatches(sig, c.gearSignature, 0.025));
-    if (byGears) return byGears;
   }
 
   return null;
@@ -488,11 +612,15 @@ export function buildStoredSessionFromAnalysis(opts: {
       ? opts.trackNameOverride
       : analysis.track_name || 'Track Session';
 
+  const hasFailGate = analysis.anticheat_gates.some((g) => g.status === 'FAIL');
+
   return {
     id: opts.id,
     carId: opts.carId,
     setupId: opts.setupId,
-    included: true,
+    // Auto-quarantine integrity-flagged (FAIL) logs so tampered sessions never silently poison Combined
+    included: !hasFailGate,
+    integrityFlagged: hasFailGate,
     filename: opts.filename,
     fileSizeBytes: opts.fileSizeBytes,
     sessionDateIso: opts.sessionDateIso,
@@ -768,6 +896,47 @@ function createMonotonePchip(xs: number[], ys: number[]): (x: number) => number 
   };
 }
 
+export function resolveSessionTrackLayoutLabel(sess: StoredGarageSession): string {
+  const snapTrack = (sess.analysisSnapshot.track_name || '').trim();
+  if (snapTrack && !/^gps surveyed/i.test(snapTrack)) {
+    return snapTrack;
+  }
+  const cleanVenue = (sess.trackName || '').trim();
+  if (cleanVenue && !/^gps surveyed/i.test(cleanVenue)) {
+    const lenMi = (sess.analysisSnapshot.track_length_m / 1609.344).toFixed(2);
+    return sess.analysisSnapshot.track_length_m > 100
+      ? `${cleanVenue} (${lenMi} mi)`
+      : cleanVenue;
+  }
+  return snapTrack || cleanVenue || 'Track Session';
+}
+
+export function formatCompactTrackTabLabel(
+  layoutLabel: string,
+  hasMultipleConfigsAtVenue = false
+): string {
+  const m = layoutLabel.match(/^([^(]+?)\s*\((.+)\)\s*$/);
+  const rawVenue = (m ? m[1] : layoutLabel)
+    .replace(/^WeatherTech Raceway\s+/i, '')
+    .replace(/\s+International\s+Raceway$/i, '')
+    .replace(/\s+Raceway\s+Park$/i, '')
+    .replace(/\s+Motorsports\s+Park$/i, '')
+    .replace(/\s+Sports\s+Car\s+Course$/i, '')
+    .trim();
+  if (!m) return rawVenue;
+  const innerCfg = m[2]
+    .replace(/\s*\([^)]*\)\s*$/g, '')
+    .replace(/\s*\/\s*Cyclone$/i, '')
+    .trim();
+  if (
+    !hasMultipleConfigsAtVenue &&
+    /^(full|grand prix|road course|classic|club)/i.test(innerCfg)
+  ) {
+    return rawVenue;
+  }
+  return innerCfg ? `${rawVenue} — ${innerCfg}` : rawVenue;
+}
+
 /**
  * Combines N weather-corrected sessions (each solved on its own track map & historical weather)
  * into a single unified multi-session AnalysisResponse.
@@ -792,6 +961,7 @@ export function buildCombinedAnalysisResponse(
 
   // Sample-weighted mean ambient conditions (for STD / DIN / Uncorrected display toggles)
   let totalWot = 0;
+  let totalSamples = 0;
   let totalFlyingLaps = 0;
   let totalAllLaps = 0;
   let tempWSum = 0;
@@ -810,6 +980,7 @@ export function buildCombinedAnalysisResponse(
     const snap = sess.analysisSnapshot;
     const w = Math.max(1, snap.wot_samples);
     totalWot += snap.wot_samples;
+    totalSamples += snap.total_samples;
     totalFlyingLaps += snap.flying_laps_count;
     totalAllLaps += snap.total_laps;
     tempWSum += w * snap.compliance.ambient_temp_f;
@@ -1014,10 +1185,49 @@ export function buildCombinedAnalysisResponse(
   const pooledScatter = rawScatterPool.filter((_, idx) => idx % scatterStride === 0);
 
   const uniqueTracks = Array.from(new Set(compatible.map((s) => s.trackName)));
+  const uniqueLayouts = Array.from(new Set(compatible.map((s) => resolveSessionTrackLayoutLabel(s))));
   const trackLabel =
-    uniqueTracks.length === 1
+    uniqueTracks.length === 1 && uniqueLayouts.length === 1
       ? `${uniqueTracks[0]} (${compatible.length} Sessions)`
-      : `${uniqueTracks.length} Tracks (${compatible.length} Sessions)`;
+      : uniqueTracks.length === 1
+        ? `${uniqueTracks[0]} (${uniqueLayouts.length} Configs • ${compatible.length} Sessions)`
+        : `${uniqueTracks.length} Tracks (${compatible.length} Sessions)`;
+
+  const pooledGates: AntiCheatGateResult[] = base.anticheat_gates.map((baseGate) => {
+    let passCnt = 0;
+    let failCnt = 0;
+    const notedLabels: string[] = [];
+    for (const sess of compatible) {
+      const g = sess.analysisSnapshot.anticheat_gates.find((x) => x.gate_id === baseGate.gate_id);
+      if (!g || g.status === 'PASS') {
+        passCnt++;
+      } else {
+        if (g.status === 'FAIL') failCnt++;
+        const shortDate = sess.sessionDateIso || sess.filename;
+        notedLabels.push(`${sess.trackName} (${shortDate})`);
+      }
+    }
+    const nTotal = compatible.length;
+    if (passCnt === nTotal) {
+      return {
+        ...baseGate,
+        status: 'PASS',
+        metric_value: `${nTotal}/${nTotal} Sessions Clear`,
+        detail: `Verified across all ${nTotal} combined sessions (${uniqueLayouts.length} track layout${
+          uniqueLayouts.length === 1 ? '' : 's'
+        }).`,
+      };
+    }
+    const isMajorityFail = failCnt >= Math.ceil(nTotal / 2);
+    return {
+      ...baseGate,
+      status: isMajorityFail ? 'FAIL' : 'WARN',
+      metric_value: `${passCnt}/${nTotal} Sessions Clear`,
+      detail: `${passCnt} of ${nTotal} sessions passed cleanly; check noted on ${notedLabels
+        .slice(0, 4)
+        .join(', ')}${notedLabels.length > 4 ? ` +${notedLabels.length - 4} more` : ''}.`,
+    };
+  });
 
   const peakWhpExact = Number(peakBin.whp.toFixed(1));
   const peakWhpRounded = Math.round(peakWhpExact);
@@ -1028,6 +1238,7 @@ export function buildCombinedAnalysisResponse(
   const baseWtHp = base.compliance.scale_weight_lbs / Math.max(certRounded, 1);
   const adjWtHp = baseWtHp + base.compliance.mod_factor;
   const margin = adjWtHp - base.compliance.min_class_ratio;
+  const combinedTamperFlagged = pooledGates.some((g) => g.status === 'FAIL');
 
   return {
     ...base,
@@ -1037,13 +1248,16 @@ export function buildCombinedAnalysisResponse(
     flying_laps_count: totalFlyingLaps,
     all_flying_laps_total: totalFlyingLaps,
     track_name: trackLabel,
+    total_samples: totalSamples > 0 ? totalSamples : base.total_samples,
     wot_samples: totalWot,
     fitted_cda_m2: Number(avgCdaM2.toFixed(3)),
     dyno_bins: dynoBins,
     dyno_smooth_50rpm: dynoSmooth.length > 0 ? dynoSmooth : base.dyno_smooth_50rpm,
     wot_scatter_samples: pooledScatter,
+    anticheat_gates: pooledGates,
     compliance: {
       ...base.compliance,
+      tamper_flagged: combinedTamperFlagged,
       ambient_temp_f: Number(avgTempF.toFixed(1)),
       baro_inhg: Number(avgBaroInhg.toFixed(2)),
       humidity_pct: Number(avgHumPct.toFixed(0)),
@@ -1212,5 +1426,35 @@ export function rescaleStoredSessionWeight(
     peakWtqRpm: gpsOnly ? 0 : tq.peakWtqRpm,
     avgWhpSae: nasa6Exact,
     analysisSnapshot: updatedSnap,
+  };
+}
+
+/**
+ * Converts any solved or combined AnalysisResponse (e.g., from Setup 1 or a Past Session)
+ * into a PinnedBaselineRun so VirtualDynoPanel & ComplianceCertificateModal can overlay it in 1 click.
+ */
+export function buildPinnedBaselineFromAnalysis(
+  source: AnalysisResponse,
+  label: string
+): PinnedBaselineRun {
+  const c = source.compliance;
+  const tq = computeTeamTorqueSummary(source, Math.round(c.peak_whp), 1.0);
+  return {
+    pinned_at_iso: new Date().toISOString(),
+    label,
+    vehicle_name: source.chassis.name,
+    scale_weight_lbs: c.scale_weight_lbs,
+    ambient_temp_f: c.ambient_temp_f,
+    baro_inhg: c.baro_inhg,
+    humidity_pct: c.humidity_pct,
+    sae_j1349_factor: c.sae_j1349_factor,
+    std_factor: c.std_factor,
+    din_70020_factor: c.din_70020_factor,
+    lap_window_label: source.lap_window_label || `${source.flying_laps_count} Flying Laps`,
+    peak_whp_sae: c.peak_whp,
+    peak_rpm: c.peak_rpm,
+    peak_wtq_sae: source.gps_only_mode ? undefined : tq.peakWtqLbFt,
+    powerband_avg_whp_sae: c.nasa_6pt_whp,
+    dyno_smooth_50rpm: source.dyno_smooth_50rpm,
   };
 }

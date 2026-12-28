@@ -2,6 +2,15 @@ import { generateRuntimeChatMarkdown, type RuntimeChatTurn } from './firebaseRun
 import { recomputeSessionWithParams } from './offlineEngine';
 import { computeTeamTorqueSummary, hpToTorqueLbFt } from './torquePhysics';
 import {
+  formatSpeedFromMph,
+  formatTempFromF,
+  formatTorque,
+  formatWeight,
+  kgToLbs,
+  torqueUnitLabel,
+  type UnitSystem,
+} from './unitSystem';
+import {
   getTireCompoundOption,
   SCALE_WEIGHT_MAX_LBS,
   SCALE_WEIGHT_MIN_LBS,
@@ -74,7 +83,8 @@ function getCorrectionMultiplier(
 export function computeDisputeSensitivityAudit(
   analysis: AnalysisResponse,
   params: SolveParams,
-  weatherRecognition?: CircuitWeatherRecognition | null
+  weatherRecognition?: CircuitWeatherRecognition | null,
+  unitSystem: UnitSystem = 'imperial'
 ): DisputeAuditData {
   const baseWeight = Math.round(analysis.compliance.scale_weight_lbs);
   const activeCda = analysis.effective_cda_ref_m2 ?? analysis.chassis.cda_ref_m2;
@@ -82,8 +92,10 @@ export function computeDisputeSensitivityAudit(
   const basePeak = analysis.compliance.peak_whp;
   const baseAvg = analysis.compliance.nasa_6pt_whp;
 
-  const lighterWeight = Math.max(SCALE_WEIGHT_MIN_LBS, baseWeight - 50);
-  const heavierWeight = Math.min(SCALE_WEIGHT_MAX_LBS, baseWeight + 50);
+  const weightStepLbs = unitSystem === 'metric' ? Math.round(kgToLbs(25)) : 50;
+  const stepLabel = unitSystem === 'metric' ? '25 kg' : '50 lbs';
+  const lighterWeight = Math.max(SCALE_WEIGHT_MIN_LBS, baseWeight - weightStepLbs);
+  const heavierWeight = Math.min(SCALE_WEIGHT_MAX_LBS, baseWeight + weightStepLbs);
 
   const simLighter = recomputeSessionWithParams(analysis, {
     ...params,
@@ -120,7 +132,7 @@ export function computeDisputeSensitivityAudit(
     {
       id: 'current',
       label: 'Current Verified Setup',
-      detail: `${baseWeight.toLocaleString()} lbs • ${baseTire?.shortLabel || 'Selected Tire'}`,
+      detail: `${formatWeight(baseWeight, unitSystem)} • ${baseTire?.shortLabel || 'Selected Tire'}`,
       peak_whp: Number(basePeak.toFixed(1)),
       avg_whp: Number(baseAvg.toFixed(1)),
       delta_peak_whp: 0,
@@ -128,16 +140,16 @@ export function computeDisputeSensitivityAudit(
     },
     {
       id: 'weight_minus_50',
-      label: 'If Car Weighed 50 lbs Less',
-      detail: `${lighterWeight.toLocaleString()} lbs on scales`,
+      label: `If Car Weighed ${stepLabel} Less`,
+      detail: `${formatWeight(lighterWeight, unitSystem)} on scales`,
       peak_whp: Number(simLighter.compliance.peak_whp.toFixed(1)),
       avg_whp: Number(simLighter.compliance.nasa_6pt_whp.toFixed(1)),
       delta_peak_whp: Number((simLighter.compliance.peak_whp - basePeak).toFixed(1)),
     },
     {
       id: 'weight_plus_50',
-      label: 'If Car Weighed 50 lbs More',
-      detail: `${heavierWeight.toLocaleString()} lbs on scales`,
+      label: `If Car Weighed ${stepLabel} More`,
+      detail: `${formatWeight(heavierWeight, unitSystem)} on scales`,
       peak_whp: Number(simHeavier.compliance.peak_whp.toFixed(1)),
       avg_whp: Number(simHeavier.compliance.nasa_6pt_whp.toFixed(1)),
       delta_peak_whp: Number((simHeavier.compliance.peak_whp - basePeak).toFixed(1)),
@@ -278,7 +290,7 @@ export function computeDisputeSensitivityAudit(
     : `${analysis.track_name} • ${analysis.compliance.ambient_temp_f.toFixed(0)}°F, ${analysis.compliance.baro_inhg.toFixed(2)} inHg, ${analysis.compliance.humidity_pct.toFixed(0)}% RH`;
 
   const adminCopyText = [
-    `TRACKDYNO MEASUREMENT & LOG INTEGRITY SUMMARY`,
+    `LAPDYNO MEASUREMENT & LOG INTEGRITY SUMMARY`,
     `Session: ${analysis.session_label} (${analysis.detected_platform})`,
     `Car & Setup: ${analysis.chassis.name} • ${baseWeight.toLocaleString()} lbs • ${baseTire?.shortLabel || 'Track Tire'}`,
     `Track & Weather: ${weatherLine}`,
@@ -332,31 +344,38 @@ export function buildPresetExplanation(
   preset: AiModePresetId,
   analysis: AnalysisResponse,
   params: SolveParams,
-  weatherRecognition?: CircuitWeatherRecognition | null
+  weatherRecognition?: CircuitWeatherRecognition | null,
+  unitSystem: UnitSystem = 'imperial'
 ): string {
-  const audit = computeDisputeSensitivityAudit(analysis, params, weatherRecognition);
+  const audit = computeDisputeSensitivityAudit(analysis, params, weatherRecognition, unitSystem);
   const tireOpt = getTireCompoundOption(analysis.tire_compound);
   const weightLbs = Math.round(analysis.compliance.scale_weight_lbs);
   const rpmMin = Math.min(...analysis.compliance.nasa_6pt_rpms);
   const rpmMax = Math.max(...analysis.compliance.nasa_6pt_rpms);
   const saeCf = analysis.compliance.sae_j1349_factor;
+  const tempLabel = formatTempFromF(analysis.compliance.ambient_temp_f, unitSystem, 0);
   const weatherDesc =
     saeCf < 0.995
-      ? `cool, dense air (${analysis.compliance.ambient_temp_f.toFixed(0)}°F), so SAE J1349 scaled raw track power (${audit.standardsComparison[1].peak_whp} WHP) down to **${analysis.compliance.peak_whp.toFixed(1)} WHP** for a standard-day comparison`
+      ? `cool, dense air (${tempLabel}), so SAE J1349 scaled raw track power (${audit.standardsComparison[1].peak_whp} WHP) down to **${analysis.compliance.peak_whp.toFixed(1)} WHP** for a standard-day comparison`
       : saeCf > 1.005
-      ? `warm or thin air (${analysis.compliance.ambient_temp_f.toFixed(0)}°F), so SAE J1349 scaled raw track power (${audit.standardsComparison[1].peak_whp} WHP) up to **${analysis.compliance.peak_whp.toFixed(1)} WHP** for a standard-day comparison`
-      : `near-standard air (${analysis.compliance.ambient_temp_f.toFixed(0)}°F), so SAE J1349 (**${analysis.compliance.peak_whp.toFixed(1)} WHP**) and raw track power (${audit.standardsComparison[1].peak_whp} WHP) are nearly identical`;
+      ? `warm or thin air (${tempLabel}), so SAE J1349 scaled raw track power (${audit.standardsComparison[1].peak_whp} WHP) up to **${analysis.compliance.peak_whp.toFixed(1)} WHP** for a standard-day comparison`
+      : `near-standard air (${tempLabel}), so SAE J1349 (**${analysis.compliance.peak_whp.toFixed(1)} WHP**) and raw track power (${audit.standardsComparison[1].peak_whp} WHP) are nearly identical`;
 
   const isGpsOnly = Boolean(analysis.gps_only_mode);
-  const xUnit = isGpsOnly ? 'mph' : 'RPM';
+  const xUnit = isGpsOnly ? (unitSystem === 'metric' ? 'km/h' : 'mph') : 'RPM';
+  const peakTqText = formatTorque(audit.peakWtqLbFt, unitSystem);
+  const avgTqText = formatTorque(audit.midrangeAvgWtqLbFt, unitSystem);
+  const ciTqText = formatTorque(audit.confidenceHalfWidthWtq, unitSystem);
+  const weightText = formatWeight(weightLbs, unitSystem);
+
   if (preset === 'summary') {
     return [
       `### Plain-English Session Summary`,
       isGpsOnly
-        ? `- **Headline Output (GPS-Only WHP Mode):** **${analysis.compliance.peak_whp.toFixed(1)} Peak WHP** (@ ${analysis.compliance.peak_rpm} mph) with **${analysis.compliance.nasa_6pt_whp.toFixed(1)} Powerband Avg WHP** (${rpmMin}–${rpmMax} mph). Pair an OBD-II adapter or OEM CAN Wi-Fi to unlock Wheel Torque & RPM curves.`
-        : `- **Headline Output:** **${analysis.compliance.peak_whp.toFixed(1)} Peak WHP** (@ ${analysis.compliance.peak_rpm.toLocaleString()} RPM) and **${audit.peakWtqLbFt.toFixed(1)} lb-ft Peak Wheel Torque** (@ ${audit.peakWtqRpm.toLocaleString()} RPM), with **${analysis.compliance.nasa_6pt_whp.toFixed(1)} Powerband Avg WHP** (${rpmMin.toLocaleString()}–${rpmMax.toLocaleString()} RPM) and **${audit.midrangeAvgWtqLbFt.toFixed(1)} lb-ft Midrange Avg Torque**.`,
-      `- **Sample Size & Repeatability:** Measured across **${analysis.flying_laps_count} full flying laps** and **${analysis.wot_samples.toLocaleString()} full-throttle data points** at **${analysis.track_name}**, giving a tight repeatability margin of **±${audit.confidenceHalfWidthWhp} HP**${isGpsOnly ? '' : ` and **±${audit.confidenceHalfWidthWtq} lb-ft**`}.`,
-      `- **Setup Used:** **${analysis.chassis.name}** at **${weightLbs.toLocaleString()} lbs** (car + driver${analysis.use_dynamic_fuel_mass ? ', with automatic lap-by-lap fuel burn adjustment' : ''}) on **${tireOpt?.shortLabel || 'track tires'}**.`,
+        ? `- **Headline Output (GPS-Only WHP Mode):** **${analysis.compliance.peak_whp.toFixed(1)} Peak WHP** (@ ${formatSpeedFromMph(analysis.compliance.peak_rpm, unitSystem, 0)}) with **${analysis.compliance.nasa_6pt_whp.toFixed(1)} Powerband Avg WHP**. Pair an OBD-II adapter or OEM CAN Wi-Fi to unlock Wheel Torque & RPM curves.`
+        : `- **Headline Output:** **${analysis.compliance.peak_whp.toFixed(1)} Peak WHP** (@ ${analysis.compliance.peak_rpm.toLocaleString()} RPM) and **${peakTqText} Peak Wheel Torque** (@ ${audit.peakWtqRpm.toLocaleString()} RPM), with **${analysis.compliance.nasa_6pt_whp.toFixed(1)} Powerband Avg WHP** (${rpmMin.toLocaleString()}–${rpmMax.toLocaleString()} RPM) and **${avgTqText} Midrange Avg Torque**.`,
+      `- **Sample Size & Repeatability:** Measured across **${analysis.flying_laps_count} full flying laps** and **${analysis.wot_samples.toLocaleString()} full-throttle data points** at **${analysis.track_name}**, giving a tight repeatability margin of **±${audit.confidenceHalfWidthWhp} HP**${isGpsOnly ? '' : ` and **±${ciTqText}**`}.`,
+      `- **Setup Used:** **${analysis.chassis.name}** at **${weightText}** (car + driver${analysis.use_dynamic_fuel_mass ? ', with automatic lap-by-lap fuel burn adjustment' : ''}) on **${tireOpt?.shortLabel || 'track tires'}**.`,
       `- **Weather Adjustment:** Run in ${weatherDesc}.`,
       `- **Log Integrity:** **${audit.passedGatesCount} of ${audit.totalGatesCount} automated verification gates passed**${audit.failedOrWarnGates.length > 0 ? ` — review note on: ${audit.failedOrWarnGates.map((g) => g.name).join(', ')}` : ' with verified GPS loop lock, full throttle, and multi-lap consistency'}.`,
     ].join('\n');
@@ -367,14 +386,15 @@ export function buildPresetExplanation(
     const wtPlus = audit.rows.find((r) => r.id === 'weight_plus_50')!;
     const aeroMinus = audit.rows.find((r) => r.id === 'aero_minus_10')!;
     const aeroPlus = audit.rows.find((r) => r.id === 'aero_plus_10')!;
+    const stepStr = unitSystem === 'metric' ? '25 kg' : '50 lbs';
 
     return [
       `### Measurement Accuracy & Sensitivity Review`,
-      `When comparing **${analysis.compliance.peak_whp.toFixed(1)} Peak WHP${isGpsOnly ? ' (GPS-Only Mode)' : ` / ${audit.peakWtqLbFt.toFixed(1)} lb-ft Peak Torque`}** against a roller dyno or another session, here are the four primary variables tested directly against this file:`,
+      `When comparing **${analysis.compliance.peak_whp.toFixed(1)} Peak WHP${isGpsOnly ? ' (GPS-Only Mode)' : ` / ${peakTqText} Peak Torque`}** against a roller dyno or another session, here are the four primary variables tested directly against this file:`,
       `1. **Shop Dyno Standard ("STD" vs "SAE J1349"):** Many tuning shops print **STD** numbers, which read **${audit.standardsComparison[2].peak_whp} WHP** on this exact run (vs **${analysis.compliance.peak_whp.toFixed(1)} WHP** in **SAE J1349**, or **${audit.standardsComparison[1].peak_whp} WHP** raw uncorrected on track).`,
-      `2. **Test Weight Sensitivity (±50 lbs):** Every 50 lbs of car + driver weight changes this car's reading by about **${Math.abs(wtPlus.delta_peak_whp).toFixed(1)} HP** (${wtMinus.peak_whp.toFixed(1)} WHP at ${weightLbs - 50} lbs vs ${wtPlus.peak_whp.toFixed(1)} WHP at ${weightLbs + 50} lbs). Confirming post-session scale weight locks in exact force-balance accuracy.`,
+      `2. **Test Weight Sensitivity (±${stepStr}):** Every ${stepStr} of car + driver weight changes this car's reading by about **${Math.abs(wtPlus.delta_peak_whp).toFixed(1)} HP** (${wtMinus.peak_whp.toFixed(1)} WHP at ${wtMinus.detail.replace(' on scales', '')} vs ${wtPlus.peak_whp.toFixed(1)} WHP at ${wtPlus.detail.replace(' on scales', '')}). Confirming post-session scale weight locks in exact force-balance accuracy.`,
       `3. **Aero Drag Sensitivity (±10%):** A 10% swing in aerodynamic drag shifts Peak WHP between **${aeroMinus.peak_whp.toFixed(1)} WHP** and **${aeroPlus.peak_whp.toFixed(1)} WHP**. ${audit.gearAgreement.summary}`,
-      `4. **Hills, Wind & Sample Count:** Track slopes are mapped every 16 feet from multi-lap GPS elevation so downhill straights cannot inflate WHP, and **${analysis.wot_samples.toLocaleString()} full-throttle points** keep lap-to-lap noise within **±${audit.confidenceHalfWidthWhp} HP**.`,
+      `4. **Hills, Wind & Sample Count:** Track slopes are mapped from multi-lap GPS elevation so downhill straights cannot inflate WHP, and **${analysis.wot_samples.toLocaleString()} full-throttle points** keep lap-to-lap noise within **±${audit.confidenceHalfWidthWhp} HP**.`,
     ].join('\n');
   }
 
@@ -382,13 +402,13 @@ export function buildPresetExplanation(
     `### What Each Reading Means`,
     `- **Peak Wheel HP (${analysis.compliance.peak_whp.toFixed(1)} WHP @ ${analysis.compliance.peak_rpm.toLocaleString()} ${xUnit}):** The maximum horsepower delivered to the driven tires during full-throttle straightaway acceleration.`,
     isGpsOnly
-      ? `- **Peak Wheel Torque (OBD-II RPM Required):** Wheel Torque requires engine speed (Torque = WHP × 5,252 ÷ RPM). Connect an OBD-II dongle or OEM CAN Wi-Fi on your next session to unlock Torque & RPM curves.`
-      : `- **Peak Wheel Torque (${audit.peakWtqLbFt.toFixed(1)} lb-ft @ ${audit.peakWtqRpm.toLocaleString()} RPM):** The peak rotational twisting force at the driven wheels (derived directly via Torque = WHP × 5,252 ÷ RPM, crossing the WHP curve at 5,252 RPM).`,
+      ? `- **Peak Wheel Torque (OBD-II RPM Required):** Wheel Torque requires engine speed. Connect an OBD-II dongle or OEM CAN Wi-Fi on your next session to unlock Torque & RPM curves.`
+      : `- **Peak Wheel Torque (${peakTqText} @ ${audit.peakWtqRpm.toLocaleString()} RPM):** The peak rotational twisting force at the driven wheels (${torqueUnitLabel(unitSystem)}).`,
     isGpsOnly
-      ? `- **Powerband Average (${analysis.compliance.nasa_6pt_whp.toFixed(1)} WHP):** Usable average wheel power across the **${rpmMin}–${rpmMax} mph** straightaway pull range rather than a single speed spike.`
-      : `- **Powerband Averages (${analysis.compliance.nasa_6pt_whp.toFixed(1)} WHP / ${audit.midrangeAvgWtqLbFt.toFixed(1)} lb-ft):** Usable average wheel power and torque across the **${rpmMin.toLocaleString()}–${rpmMax.toLocaleString()} RPM** pull range rather than a single-RPM spike.`,
-    `- **Repeatability Margin (±${audit.confidenceHalfWidthWhp} HP${isGpsOnly ? '' : ` / ±${audit.confidenceHalfWidthWtq} lb-ft`}):** How tightly the car's acceleration agreed across all **${analysis.flying_laps_count} flying laps**.`,
-    `- **SAE J1349 (${saeCf.toFixed(3)}x):** The industry-standard atmospheric correction (77°F / 29.23 inHg dry) adjusting for air temperature, barometric pressure, and humidity so cold morning and hot afternoon runs compare apples-to-apples.`,
+      ? `- **Powerband Average (${analysis.compliance.nasa_6pt_whp.toFixed(1)} WHP):** Usable average wheel power across the straightaway pull range rather than a single speed spike.`
+      : `- **Powerband Averages (${analysis.compliance.nasa_6pt_whp.toFixed(1)} WHP / ${avgTqText}):** Usable average wheel power and torque across the **${rpmMin.toLocaleString()}–${rpmMax.toLocaleString()} RPM** pull range rather than a single-RPM spike.`,
+    `- **Repeatability Margin (±${audit.confidenceHalfWidthWhp} HP${isGpsOnly ? '' : ` / ±${ciTqText}`}):** How tightly the car's acceleration agreed across all **${analysis.flying_laps_count} flying laps**.`,
+    `- **SAE J1349 (${saeCf.toFixed(3)}x):** The industry-standard atmospheric correction adjusting for air temperature, barometric pressure, and humidity so cold morning and hot afternoon runs compare apples-to-apples.`,
   ].join('\n');
 }
 
@@ -473,15 +493,20 @@ function buildSystemInstructionForSession(
     custom_counterfactual: customWeightNote || null,
   };
 
-  return `You are TrackDyno's AI Analyst helping drivers, race engineers, and event administrators understand virtual chassis dyno WHP and Wheel Torque (lb-ft) readings and verify telemetry log integrity.
+  return `You are LapDyno's AI Analyst helping drivers, race engineers, and event administrators understand virtual chassis dyno WHP and Wheel Torque (lb-ft) readings and verify telemetry log integrity.
 Write in clear, friendly, plain English with zero unnecessary physics jargon (avoid terms like "OLS", "W/kg", "Crr", or "Cd·A" unless the user specifically asks for equations — say "aero drag", "tire rolling drag", "full-throttle data points", and "weather correction" instead). Do not invent sanctioning-body class rules.
-Keep answers concise (3–6 short bullet points or 2 short paragraphs), cite exact numbers from THIS session JSON, and never invent measurements not in the JSON.
+Keep answers concise (2–5 short bullet points or 2 short paragraphs), cite exact numbers from THIS session JSON, and never invent measurements not in the JSON. For follow-up questions in a multi-turn conversation, answer the new question directly without repeating full session overviews already covered.
 
 SESSION TELEMETRY & SENSITIVITY JSON:
 ${JSON.stringify(sessionFacts)}`;
 }
 
 function extractCustomWeightFromQuestion(question: string, currentWeightLbs: number): number | null {
+  const kgMatch = question.match(/\b([5-9][0-9]{2}|[1-2][0-9]{3})\s*(?:kgs?|kilograms?)\b/i);
+  if (kgMatch) {
+    const lbs = Math.round(kgToLbs(Number(kgMatch[1])));
+    if (lbs >= SCALE_WEIGHT_MIN_LBS && lbs <= SCALE_WEIGHT_MAX_LBS) return lbs;
+  }
   const explicitMatch = question.match(/\b([1-5][0-9]{3})\s*(?:lbs?|pounds?)\b/i);
   if (explicitMatch) {
     const val = Number(explicitMatch[1]);
@@ -508,7 +533,8 @@ function answerLocallyWithPhysics(
   analysis: AnalysisResponse,
   params: SolveParams,
   audit: DisputeAuditData,
-  weatherRecognition?: CircuitWeatherRecognition | null
+  weatherRecognition?: CircuitWeatherRecognition | null,
+  unitSystem: UnitSystem = 'imperial'
 ): string {
   const q = question.trim().toLowerCase();
   const baseWeight = Math.round(analysis.compliance.scale_weight_lbs);
@@ -522,21 +548,24 @@ function answerLocallyWithPhysics(
     const diffWeight = customWeight - baseWeight;
     const diffPeak = sim.compliance.peak_whp - analysis.compliance.peak_whp;
     const diffAvg = sim.compliance.nasa_6pt_whp - analysis.compliance.nasa_6pt_whp;
+    const customLabel = formatWeight(customWeight, unitSystem);
+    const baseLabel = formatWeight(baseWeight, unitSystem);
+    const stepNote = unitSystem === 'metric' ? '25 kg' : '50 lbs';
     return [
-      `### What-If Weight Calculation: **${customWeight.toLocaleString()} lbs**`,
-      `Running this exact telemetry file at **${customWeight.toLocaleString()} lbs** (${diffWeight >= 0 ? '+' : ''}${diffWeight} lbs vs the entered ${baseWeight.toLocaleString()} lbs):`,
+      `### What-If Weight Calculation: **${customLabel}**`,
+      `Running this exact telemetry file at **${customLabel}** (vs entered ${baseLabel}):`,
       `- **New Peak WHP (SAE J1349):** **${sim.compliance.peak_whp.toFixed(1)} WHP** (${diffPeak >= 0 ? '+' : ''}${diffPeak.toFixed(1)} HP vs current ${analysis.compliance.peak_whp.toFixed(1)} WHP)`,
       `- **New Powerband Average WHP:** **${sim.compliance.nasa_6pt_whp.toFixed(1)} WHP** (${diffAvg >= 0 ? '+' : ''}${diffAvg.toFixed(1)} HP vs current ${analysis.compliance.nasa_6pt_whp.toFixed(1)} WHP)`,
-      `- **Why:** Moving a ${diffWeight > 0 ? 'heavier' : 'lighter'} car at the exact same GPS acceleration requires proportionally ${diffWeight > 0 ? 'more' : 'less'} wheel power (roughly **${Math.abs(audit.rows[2].delta_peak_whp).toFixed(1)} HP per 50 lbs** on this car).`,
+      `- **Why:** Moving a ${diffWeight > 0 ? 'heavier' : 'lighter'} car at the exact same GPS acceleration requires proportionally ${diffWeight > 0 ? 'more' : 'less'} wheel power (roughly **${Math.abs(audit.rows[2].delta_peak_whp).toFixed(1)} HP per ${stepNote}** on this car).`,
     ].join('\n');
   }
 
   if (/(dynojet|mustang|roller|chassis dyno|shop dyno|higher than|lower than|real dyno)/.test(q)) {
     return [
-      `### Comparing TrackDyno vs. a Shop Roller Dyno`,
+      `### Comparing LapDyno vs. a Shop Roller Dyno`,
       `If this **${analysis.compliance.peak_whp_rounded} Peak WHP (SAE J1349)** reading differs from a shop dyno sheet, check these three items first:`,
       `- **SAE vs. STD Correction:** Many shops print **STD** numbers, which read **${audit.standardsComparison[2].peak_whp} WHP** on this exact session (~2.6% higher than official **SAE J1349** at **${analysis.compliance.peak_whp_rounded} WHP**). Mustang dynos often read 8–12% lower than Dynojet SAE unless calibrated to Dynojet mode.`,
-      `- **Real Airflow & Tire Load:** On track, the engine gets real triple-digit ram-air cooling while the tires work under real load; TrackDyno accounts for tire rolling drag (**${getTireCompoundOption(analysis.tire_compound)?.shortLabel || 'selected tire'}**) and aerodynamic drag automatically.`,
+      `- **Real Airflow & Tire Load:** On track, the engine gets real triple-digit ram-air cooling while the tires work under real load; LapDyno accounts for tire rolling drag (**${getTireCompoundOption(analysis.tire_compound)?.shortLabel || 'selected tire'}**) and aerodynamic drag automatically.`,
       `- **Entered Scale Weight (${baseWeight.toLocaleString()} lbs):** Every 50 lbs of difference between assumed weight and actual car + driver weight shifts the number by **±${Math.abs(audit.rows[2].delta_peak_whp).toFixed(1)} HP**.`,
     ].join('\n');
   }
@@ -563,7 +592,7 @@ function answerLocallyWithPhysics(
       `### Gear Usage & Multi-Gear Consistency`,
       `- **Detected Pull Gears:** ${gearLines.join(', ') || 'Primary pull gear auto-detected from RPM vs GPS speed'}.`,
       `- **Agreement Across Gears:** ${audit.gearAgreement.summary}`,
-      `- **Why 4th-Only vs 4th+5th Matters:** Lower gears accelerate faster (more engine/wheel spin-up inertia), while 5th gear spends more time at high speed fighting wind drag. TrackDyno compensates for each gear's rotational inertia and aero drag so staying in 4th vs shifting to 5th produces consistent WHP.`,
+      `- **Why 4th-Only vs 4th+5th Matters:** Lower gears accelerate faster (more engine/wheel spin-up inertia), while 5th gear spends more time at high speed fighting wind drag. LapDyno compensates for each gear's rotational inertia and aero drag so staying in 4th vs shifting to 5th produces consistent WHP.`,
     ].join('\n');
   }
 
@@ -572,7 +601,7 @@ function answerLocallyWithPhysics(
     const aeroHigh = audit.rows.find((r) => r.id === 'aero_plus_10')!;
     return [
       `### How Aero & Bodywork Affect This Reading`,
-      `- **Active Aero Setting:** **${analysis.chassis.name}**${analysis.vision_override_active && analysis.vision_override_label ? ` with Car Photo Aero Check applied (${analysis.vision_override_label})` : ' (standard class aero profile)'}.`,
+      `- **Active Aero Setting:** **${analysis.chassis.name}**${analysis.vision_override_active && analysis.vision_override_label ? ` with ${analysis.vision_override_label.includes('Stock Spec') ? 'Stock Aero Spec Lookup' : 'Car Photo Aero Check'} applied (${analysis.vision_override_label})` : ' (standard class aero profile)'}.`,
       `- **±10% Aero Sensitivity:** If the car actually had **10% less drag**, Peak WHP would be **${aeroLow.peak_whp.toFixed(1)} WHP** (${aeroLow.delta_peak_whp.toFixed(1)} HP). If it had **10% more drag** (e.g., big wing or extended splitter), Peak WHP would be **${aeroHigh.peak_whp.toFixed(1)} WHP** (+${aeroHigh.delta_peak_whp.toFixed(1)} HP).`,
       `- **Tip for Disputes:** You can upload 1–4 photos of the car in the **Car Photo Aero Check** step before running to lock the drag setting to the car's visible bodywork.`,
     ].join('\n');
@@ -597,7 +626,7 @@ function answerLocallyWithPhysics(
     return [
       `### How Track Hills & Elevation Are Handled`,
       `- **Track Elevation Profile:** Across **${analysis.track_name}**, elevation varies by **${(analysis.elevation_delta_m * 3.28084).toFixed(0)} ft** (max climb **+${analysis.max_climb_pct.toFixed(1)}%**, max drop **${analysis.max_drop_pct.toFixed(1)}%**).`,
-      `- **Downhill Pulls Don't Inflate HP:** TrackDyno builds a high-resolution slope map every 16 feet around the lap from all GPS passes and subtracts gravity assistance on downhill straights (and adds gravity load on uphill climbs) at every single data point.`,
+      `- **Downhill Pulls Don't Inflate HP:** LapDyno builds a high-resolution slope map every 16 feet around the lap from all GPS passes and subtracts gravity assistance on downhill straights (and adds gravity load on uphill climbs) at every single data point.`,
     ].join('\n');
   }
 
@@ -660,24 +689,29 @@ export async function generateAiPresetExplanation(
   params: SolveParams,
   weatherRecognition: CircuitWeatherRecognition | null,
   correctionMode: CorrectionDisplayMode,
-  providerConfig: FrontierProviderConfig
+  providerConfig: FrontierProviderConfig,
+  unitSystem: UnitSystem = 'imperial'
 ): Promise<{ markdown: string; engineBadge: string }> {
-  const audit = computeDisputeSensitivityAudit(analysis, params, weatherRecognition);
+  const audit = computeDisputeSensitivityAudit(analysis, params, weatherRecognition, unitSystem);
+  const unitHint =
+    unitSystem === 'metric'
+      ? 'Present weights in kg, torque in N·m (1 lb-ft = 1.3558 N·m), speed in km/h, and temperature in °C.'
+      : 'Present weights in lbs, torque in lb-ft, speed in mph, and temperature in °F.';
   const sys = buildSystemInstructionForSession(
     analysis,
     params,
     audit,
     weatherRecognition,
-    correctionMode
+    correctionMode,
+    unitHint
   );
 
+  const stepStr = unitSystem === 'metric' ? '±25 kg' : '±50 lb';
+  const tqUnit = torqueUnitLabel(unitSystem);
   const promptsByTopic: Record<AiPresetTopic, string> = {
-    summary:
-      'Write a clear, plain-English 4–5 bullet executive summary of this dyno run. Cover Peak WHP, Peak Wheel Torque (lb-ft), Powerband/Midrange Averages, track weather & wind correction, setup inputs used, and 6-gate log verification status without dense physics jargon.',
-    clarify:
-      'Explain each main reading on this screen in plain, approachable English (Peak WHP, Peak Wheel Torque in lb-ft and why they cross at 5,252 RPM, Powerband Averages, Repeatability ±margin, and why SAE J1349 is used instead of STD or Uncorrected). Use the exact numbers from this session.',
-    dispute:
-      'Write a concise, objective Measurement Accuracy & Sensitivity Review brief evaluating this WHP and Wheel Torque reading. Highlight (1) why shop dynos often read differently (STD vs SAE J1349 vs Uncorrected), (2) how much a ±50 lb weight difference or ±10% aero drag difference shifts WHP using the exact sensitivity numbers, and (3) gear-to-gear consistency and 6-gate telemetry integrity.',
+    summary: `Write a clear, plain-English 4–5 bullet executive summary of this dyno run. Cover Peak WHP, Peak Wheel Torque (${tqUnit}), Powerband/Midrange Averages, track weather & wind correction, setup inputs used, and 6-gate log verification status without dense physics jargon. ${unitHint}`,
+    clarify: `Explain each main reading on this screen in plain, approachable English (Peak WHP, Peak Wheel Torque in ${tqUnit}, Powerband Averages, Repeatability ±margin, and why SAE J1349 is used instead of STD or Uncorrected). Use the exact numbers from this session. ${unitHint}`,
+    dispute: `Write a concise, objective Measurement Accuracy & Sensitivity Review brief evaluating this WHP and Wheel Torque reading. Highlight (1) why shop dynos often read differently (STD vs SAE J1349 vs Uncorrected), (2) how much a ${stepStr} weight difference or ±10% aero drag difference shifts WHP using the exact sensitivity numbers, and (3) gear-to-gear consistency and 6-gate telemetry integrity. ${unitHint}`,
   };
 
   const cloudResult = await generateRuntimeChatMarkdown(
@@ -695,7 +729,7 @@ export async function generateAiPresetExplanation(
   }
 
   return {
-    markdown: buildPresetExplanation(mode, analysis, params, weatherRecognition),
+    markdown: buildPresetExplanation(mode, analysis, params, weatherRecognition, unitSystem),
     engineBadge: 'Built-In Telemetry AI Analyst',
   };
 }
@@ -707,9 +741,10 @@ export async function askTelemetryAiQuestion(
   weatherRecognition: CircuitWeatherRecognition | null,
   correctionMode: CorrectionDisplayMode,
   history: RuntimeChatTurn[],
-  providerConfig: FrontierProviderConfig
+  providerConfig: FrontierProviderConfig,
+  unitSystem: UnitSystem = 'imperial'
 ): Promise<{ answerMarkdown: string; engineBadge: string }> {
-  const audit = computeDisputeSensitivityAudit(analysis, params, weatherRecognition);
+  const audit = computeDisputeSensitivityAudit(analysis, params, weatherRecognition, unitSystem);
   const baseWeight = Math.round(analysis.compliance.scale_weight_lbs);
   const customWeight = extractCustomWeightFromQuestion(question, baseWeight);
 
@@ -719,7 +754,7 @@ export async function askTelemetryAiQuestion(
       ...params,
       scale_weight_lbs: customWeight,
     });
-    customWeightNote = `At ${customWeight} lbs, SAE J1349 Peak WHP = ${sim.compliance.peak_whp.toFixed(1)} WHP and Powerband Avg WHP = ${sim.compliance.nasa_6pt_whp.toFixed(1)} WHP.`;
+    customWeightNote = `At ${formatWeight(customWeight, unitSystem)} (${customWeight} lbs), SAE J1349 Peak WHP = ${sim.compliance.peak_whp.toFixed(1)} WHP and Powerband Avg WHP = ${sim.compliance.nasa_6pt_whp.toFixed(1)} WHP. Present weights in ${unitSystem === 'metric' ? 'kg' : 'lbs'}.`;
   }
 
   const sys = buildSystemInstructionForSession(
@@ -751,7 +786,8 @@ export async function askTelemetryAiQuestion(
       analysis,
       params,
       audit,
-      weatherRecognition
+      weatherRecognition,
+      unitSystem
     ),
     engineBadge: 'Built-In Telemetry AI Analyst',
   };

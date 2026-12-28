@@ -1,14 +1,36 @@
+import { unzipSync } from 'fflate';
 import {
   analyzeOfflinePreset,
   BINARY_LOGGER_HINTS,
   clearLastUploadedSession,
   decodeTelemetryBytes,
+  expandUploadedTelemetryFiles,
+  getMergedLapGroupInfo,
   getOfflineCatalog,
   parseAndSolveUploadedFile,
   SUPPORTED_TELEMETRY_EXT_RE,
+  type ExpandedTelemetryUpload,
+  type MergedLapGroupInfo,
 } from './offlineEngine';
+
+export {
+  expandUploadedTelemetryFiles,
+  getMergedLapGroupInfo,
+  type ExpandedTelemetryUpload,
+  type MergedLapGroupInfo,
+};
+import {
+  hasIracingIbtMagic,
+  hasMotecLdMagic,
+} from './nativeBinaryParsers';
 import type { AnalysisResponse, MetadataCatalogResponse, SolveParams } from './types';
-import { hasXrkMagic, looksLikeZlib } from './xrkParser';
+import {
+  decompressXrzIfNeeded,
+  hasXrkMagic,
+  looksLikeGzip,
+  looksLikePkZip,
+  looksLikeZlib,
+} from './xrkParser';
 
 declare global {
   interface Window {
@@ -47,15 +69,20 @@ async function isBackendAvailable(): Promise<boolean> {
   try {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 900);
-    const res = await fetch('./api/health', { signal: ctrl.signal });
+    const res = await fetch('./api/catalog', { signal: ctrl.signal });
     clearTimeout(timer);
     const ctype = res.headers.get('content-type') || '';
     if (!res.ok || !ctype.includes('application/json')) {
       backendReachable = false;
       return false;
     }
-    const data = (await res.json()) as { status?: string };
-    backendReachable = data?.status === 'ok';
+    const data = (await res.json()) as Partial<MetadataCatalogResponse>;
+    const otherEntry = Array.isArray(data?.chassis_list)
+      ? data.chassis_list.find((c) => c.id === 'other')
+      : undefined;
+    // Require up-to-date backend catalog schema (including 'other' Stock Lookup support);
+    // otherwise fall back to the up-to-date client-side offlineEngine.
+    backendReachable = Boolean(otherEntry && otherEntry.name.includes('Lookup'));
     return backendReachable;
   } catch {
     backendReachable = false;
@@ -79,7 +106,7 @@ export async function validateTelemetryFile(file: File): Promise<ValidatedTeleme
     return {
       valid: false,
       formatLabel: 'Empty File',
-      error: `Selected file "${name}" is empty (0 bytes). Please upload a valid .zip, .xrk, .xrz, .csv, .vbo, .tsv, .msl, or .txt telemetry log.`,
+      error: `Selected file "${name}" is empty (0 bytes). Please upload a valid .xrk, .xrz, .zrk, .vbo, .ld, .ibt, .csv, .msl, .tsv, .txt, .log, or .zip telemetry file.`,
     };
   }
 
@@ -91,17 +118,28 @@ export async function validateTelemetryFile(file: File): Promise<ValidatedTeleme
     };
   }
 
-  if (!lower.endsWith('.zip') && !SUPPORTED_TELEMETRY_EXT_RE.test(lower)) {
+  const headSniff = new Uint8Array(await file.slice(0, 512).arrayBuffer());
+  const sniffedXrk = hasXrkMagic(headSniff);
+  const sniffedMotecLd = hasMotecLdMagic(headSniff);
+  const sniffedIbt = hasIracingIbtMagic(headSniff);
+
+  if (
+    !lower.endsWith('.zip') &&
+    !SUPPORTED_TELEMETRY_EXT_RE.test(lower) &&
+    !sniffedXrk &&
+    !sniffedMotecLd &&
+    !sniffedIbt
+  ) {
     return {
       valid: false,
       formatLabel: 'Unsupported Format',
-      error: `Unsupported file "${name}". Supported telemetry formats: .zip, .xrk, .xrz, .csv, .vbo, .tsv, .msl, or .txt (Porsche Track Precision, TrackAddict, Harry's LapTimer, Track Attack, RaceBox, RaceChrono, VBOX, AiM, MoTeC, MegaSquirt).`,
+      error: `Unsupported file "${name}". Supported native & exported telemetry formats: .xrk, .xrz, .zrk, .vbo, .ld, .ibt, .csv, .msl, .tsv, .txt, .log, or .zip (AiM RaceStudio, Racelogic VBOX, Porsche Track Precision, MoTeC i2, TrackAddict, Harry's LapTimer, Track Attack, RaceBox, RaceChrono, MegaSquirt, iRacing).`,
     };
   }
 
   try {
     if (lower.endsWith('.zip')) {
-      const head = new Uint8Array(await file.slice(0, 4).arrayBuffer());
+      const head = headSniff.subarray(0, Math.min(4, headSniff.length));
       const isPkZip = head.length >= 2 && head[0] === 0x50 && head[1] === 0x4b;
       if (!isPkZip) {
         return {
@@ -110,25 +148,125 @@ export async function validateTelemetryFile(file: File): Promise<ValidatedTeleme
           error: `File "${name}" does not have a valid ZIP archive header.`,
         };
       }
+      try {
+        const unzipped = unzipSync(new Uint8Array(await file.arrayBuffer()));
+        const nonJunk = Object.entries(unzipped).filter(([entryPath, bytes]) => {
+          const base = (entryPath.split('/').pop() || entryPath).trim();
+          return (
+            !entryPath.endsWith('/') &&
+            !entryPath.includes('__MACOSX') &&
+            Boolean(base) &&
+            !base.startsWith('.') &&
+            !base.startsWith('__') &&
+            bytes.length > 0
+          );
+        });
+        const hasSupported = nonJunk.some(([entryPath]) => {
+          const base = (entryPath.split('/').pop() || entryPath).trim().toLowerCase();
+          return base.endsWith('.zip') || SUPPORTED_TELEMETRY_EXT_RE.test(base);
+        });
+        if (!hasSupported) {
+          const binEntry = nonJunk.find(([entryPath]) => {
+            const dot = entryPath.lastIndexOf('.');
+            const e = dot >= 0 ? entryPath.slice(dot).toLowerCase() : '';
+            return Boolean(e && BINARY_LOGGER_HINTS[e]);
+          });
+          if (binEntry) {
+            const dot = binEntry[0].lastIndexOf('.');
+            const e = binEntry[0].slice(dot).toLowerCase();
+            return {
+              valid: false,
+              formatLabel: `Binary ${e.toUpperCase()} Archive`,
+              error: `ZIP archive contains binary ${e.toUpperCase()} files (${binEntry[0].split('/').pop()}). Please export to CSV or VBO in ${BINARY_LOGGER_HINTS[e]} and upload again.`,
+            };
+          }
+          return {
+            valid: false,
+            formatLabel: 'Empty ZIP Archive',
+            error: `ZIP archive "${name}" contains no supported telemetry logs (.xrk, .xrz, .zrk, .vbo, .ld, .ibt, .csv, .msl, .tsv, .txt, .log).`,
+          };
+        }
+      } catch {
+        return {
+          valid: false,
+          formatLabel: 'Corrupt ZIP',
+          error: `File "${name}" could not be extracted as a valid ZIP archive.`,
+        };
+      }
       return { valid: true, formatLabel: 'ZIP Telemetry Archive' };
     }
 
-    if (lower.endsWith('.xrk') || lower.endsWith('.xrz')) {
-      const head = new Uint8Array(await file.slice(0, 64).arrayBuffer());
-      if (!hasXrkMagic(head) && !looksLikeZlib(head)) {
+    if (
+      lower.endsWith('.xrk') ||
+      lower.endsWith('.xrz') ||
+      lower.endsWith('.zrk') ||
+      sniffedXrk
+    ) {
+      if (sniffedXrk || looksLikeZlib(headSniff)) {
         return {
-          valid: false,
-          formatLabel: 'Invalid XRK/XRZ',
-          error: `File "${name}" does not have a valid AiM RaceStudio .XRK or zlib-compressed .XRZ binary header.`,
+          valid: true,
+          formatLabel: lower.endsWith('.zrk')
+            ? 'AiM RaceStudio 3 (.ZRK)'
+            : lower.endsWith('.xrz') || looksLikeZlib(headSniff)
+              ? 'AiM RaceStudio 3 (.XRZ)'
+              : 'AiM RaceStudio 3 (.XRK)',
         };
       }
+      if (looksLikeGzip(headSniff) || looksLikePkZip(headSniff)) {
+        try {
+          const fullBytes = new Uint8Array(await file.arrayBuffer());
+          const decomp = decompressXrzIfNeeded(fullBytes, name);
+          if (hasXrkMagic(decomp.data)) {
+            return {
+              valid: true,
+              formatLabel: lower.endsWith('.zrk')
+                ? 'AiM RaceStudio 3 (.ZRK)'
+                : 'AiM RaceStudio 3 (.XRZ)',
+            };
+          }
+        } catch {
+          // Fall through to invalid XRK/XRZ/ZRK error
+        }
+      }
       return {
-        valid: true,
-        formatLabel:
-          lower.endsWith('.xrz') || looksLikeZlib(head)
-            ? 'AiM RaceStudio 3 (.XRZ)'
-            : 'AiM RaceStudio 3 (.XRK)',
+        valid: false,
+        formatLabel: 'Invalid XRK/XRZ/ZRK',
+        error: `File "${name}" does not have a valid AiM RaceStudio .XRK, .XRZ, or .ZRK binary header.`,
       };
+    }
+
+    if (lower.endsWith('.ld') || sniffedMotecLd) {
+      const fullBytes = new Uint8Array(await file.arrayBuffer());
+      if (!hasMotecLdMagic(fullBytes)) {
+        return {
+          valid: false,
+          formatLabel: 'Encrypted / Invalid .LD',
+          error: `"${name}" uses encrypted MoTeC Pro M1/T2 security or an unsupported .LD header. Open the log in MoTeC i2 Pro and choose File -> Export Data -> CSV, then upload the CSV.`,
+        };
+      }
+      return { valid: true, formatLabel: 'MoTeC i2 Pro (.LD)' };
+    }
+
+    if (lower.endsWith('.ibt') || sniffedIbt) {
+      const ibtHead = new Uint8Array(await file.slice(0, 262144).arrayBuffer());
+      // Validate against actual file size by checking header offsets on full or sliced header
+      const dv = new DataView(ibtHead.buffer, ibtHead.byteOffset, ibtHead.byteLength);
+      const validIbt =
+        ibtHead.length >= 144 &&
+        (dv.getInt32(0, true) === 1 || dv.getInt32(0, true) === 2) &&
+        dv.getInt32(8, true) >= 1 &&
+        dv.getInt32(8, true) <= 1000 &&
+        dv.getInt32(24, true) >= 1 &&
+        dv.getInt32(52, true) >= 112 &&
+        dv.getInt32(52, true) < file.size;
+      if (!validIbt) {
+        return {
+          valid: false,
+          formatLabel: 'Invalid .IBT',
+          error: `File "${name}" does not have a valid iRacing .IBT binary telemetry header.`,
+        };
+      }
+      return { valid: true, formatLabel: 'iRacing Telemetry (.IBT)' };
     }
 
     const headBytes = new Uint8Array(await file.slice(0, 16384).arrayBuffer());
@@ -197,8 +335,11 @@ export async function validateTelemetryFile(file: File): Promise<ValidatedTeleme
     if (lowSample.includes('track attack') || lowSample.includes('trackattack')) {
       return { valid: true, formatLabel: 'Track Attack (.CSV)' };
     }
-    if (lower.endsWith('.txt')) {
-      return { valid: true, formatLabel: 'Text Telemetry Log (.TXT)' };
+    if (lower.endsWith('.txt') || lower.endsWith('.log')) {
+      return {
+        valid: true,
+        formatLabel: lower.endsWith('.log') ? 'Telemetry Log (.LOG)' : 'Text Telemetry Log (.TXT)',
+      };
     }
     return { valid: true, formatLabel: 'CSV Telemetry Log' };
   } catch {
@@ -289,6 +430,12 @@ export async function uploadTelemetryFile(
     if (params.custom_vehicle_category) {
       form.append('custom_vehicle_category', params.custom_vehicle_category);
     }
+    if (typeof params.custom_drivetrain_loss_pct === 'number') {
+      form.append('custom_drivetrain_loss_pct', String(params.custom_drivetrain_loss_pct));
+    }
+    if (typeof params.custom_fuel_tank_lbs === 'number') {
+      form.append('custom_fuel_tank_lbs', String(params.custom_fuel_tank_lbs));
+    }
     if (typeof params.wind_speed_mph === 'number') {
       form.append('wind_speed_mph', String(params.wind_speed_mph));
     }
@@ -353,7 +500,7 @@ export async function downloadPdfReport(params: SolveParams): Promise<'downloade
     const blob = await res.blob();
     const disp = res.headers.get('Content-Disposition') || '';
     const match = disp.match(/filename="([^"]+)"/);
-    const filename = match ? match[1] : 'NASA_TrackDyno_Compliance_Report.pdf';
+    const filename = match ? match[1] : 'LapDyno_Audit_Report.pdf';
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;

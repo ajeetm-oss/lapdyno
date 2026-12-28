@@ -5,10 +5,12 @@ import {
   FileCheck2,
   FileSpreadsheet,
   Loader2,
+  Mail,
   Printer,
   ShieldCheck,
   X,
 } from 'lucide-react';
+import { downloadDynoSheetPdf } from '../dynoSheetPdf';
 import {
   CORRECTION_MODES_ORDER,
   downloadDyno50RpmCsv,
@@ -19,12 +21,23 @@ import {
   getCorrectionScale,
   resolveCorrectionFactor,
 } from '../exportDynoCsv';
+import { useAppPreferences } from '../preferencesContext';
 import {
   computeTeamTorqueSummary,
   enrichDynoBins,
   enrichInterpolatedDynoPoints,
   hpToTorqueLbFt,
 } from '../torquePhysics';
+import {
+  convertTorque,
+  formatBaroFromInhg,
+  formatSpeedFromMph,
+  formatTempFromF,
+  formatVehicleDisplayName,
+  formatWeight,
+  formatWeightToPowerRatio,
+  torqueUnitLabel,
+} from '../unitSystem';
 import { TrackDynoLogo } from './TrackDynoLogo';
 import type {
   AnalysisResponse,
@@ -46,6 +59,7 @@ interface ComplianceCertificateModalProps {
   isUpdating?: boolean;
   /** Committed value of the Total Weight box, used to say which weight the sheet is updating to. */
   currentWeightLbs?: number | null;
+  onEmailPdf?: () => void;
   onClose: () => void;
 }
 
@@ -59,8 +73,12 @@ export const ComplianceCertificateModal: React.FC<ComplianceCertificateModalProp
   visionAssessment,
   isUpdating = false,
   currentWeightLbs = null,
+  onEmailPdf,
   onClose,
 }) => {
+  const { unitSystem, workspaceMode } = useAppPreferences();
+  const isTechInspect = workspaceMode === 'tech_inspect';
+  const tqUnit = torqueUnitLabel(unitSystem);
   const [scheduleGranularity, setScheduleGranularity] = useState<'250rpm' | '50rpm'>('250rpm');
   const dialogRef = useRef<HTMLDivElement>(null);
   const closeBtnRef = useRef<HTMLButtonElement>(null);
@@ -373,7 +391,7 @@ export const ComplianceCertificateModal: React.FC<ComplianceCertificateModalProp
 <html lang="en">
 <head>
 <meta charset="utf-8" />
-<title>TrackDyno Official Dyno Sheet — ${data.session_label}</title>
+<title>LapDyno Beta Dyno Sheet — ${data.session_label}</title>
 <style>
   body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #ffffff; color: #0f172a; margin: 24px auto; max-width: 920px; line-height: 1.42; padding: 0 16px; }
   * { box-sizing: border-box; }
@@ -391,7 +409,7 @@ ${certEl.innerHTML}
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `TrackDyno_${teamTorqueMode ? 'TeamSetup_' : 'DynoSheet_'}${data.session_id}.html`;
+    a.download = `LapDyno_${teamTorqueMode ? 'TeamSetup_' : 'DynoSheet_'}${data.session_id}.html`;
     document.body.appendChild(a);
     a.click();
     a.remove();
@@ -401,10 +419,17 @@ ${certEl.innerHTML}
   return (
     <div
       ref={dialogRef}
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) onCloseRef.current();
+      }}
       className="fixed inset-0 z-50 bg-black/80 backdrop-blur-xs flex items-center justify-center p-2 sm:p-5 overflow-y-auto"
       role="dialog"
       aria-modal="true"
-      aria-label="TrackDyno Official Printable Dynamometer Sheet"
+      aria-label={
+        isTechInspect
+          ? 'Tech and Class Compliance Inspection Sheet'
+          : 'LapDyno Printable Performance Dynamometer Sheet'
+      }
     >
       <div className="w-full max-w-5xl rounded-xl bg-[#0F141D] border border-[#2C3A4E] shadow-2xl overflow-hidden my-auto flex flex-col max-h-[calc(100dvh-1rem)] sm:max-h-[calc(100dvh-2.5rem)] print:block print:max-h-none print:overflow-visible">
         {/* Top Modal Action Bar (Hidden on Print) — 2-row mobile-friendly header with X pinned top-right */}
@@ -415,11 +440,11 @@ ${certEl.innerHTML}
               <div className="min-w-0">
                 <div className="text-sm font-bold text-[#F1F5F9] truncate">
                   {teamTorqueMode
-                    ? 'Printable Team WHP & Torque Setup Dyno Sheet'
-                    : 'Printable Official Virtual Chassis Dyno Sheet'}
+                    ? 'Printable Team WHP & Torque Setup Dyno Sheet (Beta)'
+                    : 'Printable Virtual Chassis Dyno Sheet (Beta)'}
                 </div>
                 <div className="text-xs text-[#94A3B8] font-mono truncate">
-                  White-Paper Vector Sheet &bull; Session TD-{data.session_id.toUpperCase()}
+                  White-Paper Vector Sheet &bull; Session LD-{data.session_id.toUpperCase()}
                 </div>
               </div>
             </div>
@@ -492,6 +517,43 @@ ${certEl.innerHTML}
             </div>
 
             <button
+              id="dyno-sheet-download-pdf-btn"
+              type="button"
+              disabled={exportsLocked}
+              title={exportLockedTitle || 'Download vector PDF dyno sheet directly'}
+              onClick={() => {
+                if (exportsLocked) return;
+                downloadDynoSheetPdf({
+                  data,
+                  correctionMode,
+                  teamTorqueMode,
+                  acceptedWhpLimit,
+                  pinnedBaseline,
+                });
+              }}
+              className="px-3 py-1.5 rounded-md bg-amber-500 hover:bg-amber-400 text-[#0A0D12] font-semibold text-xs flex items-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap disabled:opacity-50 disabled:cursor-not-allowed disabled:hover:bg-amber-500"
+            >
+              <Download className="w-3.5 h-3.5" />
+              Download PDF
+            </button>
+
+            {onEmailPdf && (
+              <button
+                id="dyno-sheet-email-pdf-btn"
+                type="button"
+                disabled={exportsLocked}
+                title={exportLockedTitle || 'Email this dyno sheet as a PDF attachment'}
+                onClick={() => {
+                  if (!exportsLocked) onEmailPdf();
+                }}
+                className="px-3 py-1.5 rounded-md bg-sky-500/20 hover:bg-sky-500/30 text-sky-200 border border-sky-400/50 font-semibold text-xs flex items-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                <Mail className="w-3.5 h-3.5 text-sky-300" />
+                Email PDF
+              </button>
+            )}
+
+            <button
               id="dyno-sheet-print-btn"
               type="button"
               disabled={exportsLocked}
@@ -499,10 +561,10 @@ ${certEl.innerHTML}
               onClick={() => {
                 if (!exportsLocked) window.print();
               }}
-              className="px-3 py-1.5 rounded-md bg-amber-500 hover:bg-amber-400 text-[#0A0D12] font-semibold text-xs flex items-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap disabled:opacity-50 disabled:cursor-not-allowed disabled:hover:bg-amber-500"
+              className="px-3 py-1.5 rounded-md bg-[#1E293B] hover:bg-[#283548] text-[#F1F5F9] border border-[#334155] font-semibold text-xs flex items-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap disabled:opacity-50 disabled:cursor-not-allowed"
             >
               <Printer className="w-3.5 h-3.5" />
-              Print / Save as PDF
+              Print
             </button>
 
             <button
@@ -605,10 +667,12 @@ ${certEl.innerHTML}
                 <h1 className="text-base sm:text-lg font-extrabold tracking-tight text-slate-900 mt-1">
                   {teamTorqueMode
                     ? 'WHEEL HORSEPOWER & TORQUE CAP CALIBRATION SHEET'
-                    : 'CERTIFIED TELEMETRY CHASSIS DYNAMOMETER REPORT'}
+                    : isTechInspect
+                      ? 'TECH & CLASS COMPLIANCE DYNAMOMETER REPORT'
+                      : 'LAPDYNO PERFORMANCE DYNAMOMETER SHEET'}
                 </h1>
                 <div className="text-xs text-slate-600 font-mono mt-0.5">
-                  Session ID: TD-{data.session_id.toUpperCase()} &bull; Circuit: {data.track_name}{' '}
+                  Session ID: LD-{data.session_id.toUpperCase()} &bull; Circuit: {data.track_name}{' '}
                   &bull; Logger: {data.detected_platform}
                 </div>
               </div>
@@ -621,7 +685,7 @@ ${certEl.innerHTML}
                   <div className="text-xl sm:text-2xl font-black text-amber-700">
                     {dispPeakWhp.toFixed(1)} WHP{' '}
                     <span className="text-xs font-semibold text-slate-600 whitespace-nowrap">
-                      @ {compliance.peak_rpm.toLocaleString()} {isGpsOnly ? 'mph' : 'RPM'}
+                      @ {isGpsOnly ? formatSpeedFromMph(compliance.peak_rpm, unitSystem, 0) : `${compliance.peak_rpm.toLocaleString()} RPM`}
                     </span>
                   </div>
                   <div className="text-[11px] text-slate-600">
@@ -637,7 +701,7 @@ ${certEl.innerHTML}
                   {isGpsOnly ? (
                     <>
                       <div className="text-xl sm:text-2xl font-black text-slate-400">
-                        &mdash; lb-ft{' '}
+                        &mdash; {tqUnit}{' '}
                         <span className="text-xs font-semibold text-sky-700 whitespace-nowrap">
                           GPS-Only Mode
                         </span>
@@ -649,16 +713,13 @@ ${certEl.innerHTML}
                   ) : (
                     <>
                       <div className="text-xl sm:text-2xl font-black text-sky-700">
-                        {tqSummary.peakWtqLbFt.toFixed(1)} lb-ft{' '}
+                        {convertTorque(tqSummary.peakWtqLbFt, unitSystem).toFixed(1)} {tqUnit}{' '}
                         <span className="text-xs font-semibold text-slate-600 whitespace-nowrap">
                           @ {tqSummary.peakWtqRpm.toLocaleString()} RPM
                         </span>
                       </div>
                       <div className="text-[11px] text-slate-600">
-                        Midrange Avg: <strong>{tqSummary.midrangeAvgWtqLbFt.toFixed(1)} lb-ft</strong>{' '}
-                        &bull;{' '}
-                        {(compliance.scale_weight_lbs / Math.max(tqSummary.peakWtqLbFt, 1)).toFixed(2)}{' '}
-                        lbs/lb-ft
+                        Midrange Avg: <strong>{convertTorque(tqSummary.midrangeAvgWtqLbFt, unitSystem).toFixed(1)} {tqUnit}</strong>
                       </div>
                     </>
                   )}
@@ -666,16 +727,46 @@ ${certEl.innerHTML}
               </div>
             </div>
 
+            {/* Tech / Class Inspection Verdict Banner (Shown in Tech Inspection Mode) */}
+            {isTechInspect && (
+              <div
+                className={`p-3 rounded border-2 flex flex-wrap items-center justify-between gap-2 font-mono text-xs ${
+                  compliance.verdict === 'FLAGGED' || compliance.tamper_flagged
+                    ? 'bg-red-50 border-red-400 text-red-900'
+                    : compliance.verdict === 'BORDERLINE'
+                      ? 'bg-amber-50 border-amber-400 text-amber-900'
+                      : 'bg-emerald-50 border-emerald-400 text-emerald-900'
+                }`}
+              >
+                <div>
+                  <strong>
+                    CLASS COMPLIANCE ({compliance.selected_class}): {compliance.verdict}
+                  </strong>{' '}
+                  &bull; {compliance.filing_mode === 'nasa_6pt' ? '6-Pt Avg' : 'Peak'}:{' '}
+                  <strong>{compliance.certified_whp_rounded} WHP</strong> &bull; Adj Wt/HP:{' '}
+                  <strong>{compliance.adjusted_wt_hp.toFixed(2)}</strong> (Min{' '}
+                  {compliance.min_class_ratio.toFixed(2)}, Mod {compliance.mod_factor >= 0 ? '+' : ''}
+                  {compliance.mod_factor.toFixed(1)})
+                </div>
+                <span className="font-bold">
+                  Margin: {compliance.margin_wt_hp >= 0 ? '+' : ''}
+                  {compliance.margin_wt_hp.toFixed(2)} Wt/HP
+                </span>
+              </div>
+            )}
+
             {/* 2. Four-Box Run Conditions & Atmospheric Stamp */}
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
               <div className="p-2.5 rounded border border-slate-300 bg-slate-50">
                 <div className="text-[10px] uppercase font-bold text-slate-500">
                   Vehicle &amp; Aero Reference
                 </div>
-                <div className="font-bold text-slate-900 mt-0.5">{chassis.name}</div>
+                <div className="font-bold text-slate-900 mt-0.5">
+                  {formatVehicleDisplayName(chassis.name, workspaceMode)}
+                </div>
                 <div className="font-mono text-[11px] text-slate-600 mt-0.5">
                   Fitted Cd&middot;A: {data.fitted_cda_m2.toFixed(3)} m&sup2;{' '}
-                  {data.vision_override_active ? '(Photo)' : data.bound_cda_prior ? '(Range Locked)' : '(Unconstrained)'}
+                  {data.vision_override_active ? '(Custom / Spec)' : data.bound_cda_prior ? '(Bounded)' : '(Free Fit)'}
                 </div>
               </div>
 
@@ -684,20 +775,20 @@ ${certEl.innerHTML}
                   Test Weight &amp; Lap Window
                 </div>
                 <div className="font-bold font-mono text-slate-900 mt-0.5">
-                  {compliance.scale_weight_lbs.toFixed(0)} lbs ({compliance.scale_weight_kg} kg)
+                  {formatWeight(compliance.scale_weight_lbs, unitSystem)}
                 </div>
                 <div className="font-mono text-[11px] text-slate-600 mt-0.5">
-                  {lapWindowLabel} &bull; {data.wot_samples} WOT pts
+                  {lapWindowLabel} &bull; {data.wot_samples} pull pts
                 </div>
               </div>
 
               <div className="p-2.5 rounded border border-slate-300 bg-slate-50">
                 <div className="text-[10px] uppercase font-bold text-slate-500">
-                  Atmospheric &amp; Wind Vector
+                  Atmospheric &amp; Wind
                 </div>
                 <div className="font-bold font-mono text-slate-900 mt-0.5">
-                  {compliance.ambient_temp_f.toFixed(1)}&deg;F / {compliance.baro_inhg.toFixed(2)}{' '}
-                  inHg / {compliance.humidity_pct.toFixed(0)}% RH
+                  {formatTempFromF(compliance.ambient_temp_f, unitSystem, 1)} /{' '}
+                  {formatBaroFromInhg(compliance.baro_inhg, unitSystem)} / {compliance.humidity_pct.toFixed(0)}% RH
                 </div>
                 <div className="font-mono text-[11px] text-slate-600 mt-0.5">
                   Wind: {windLabel}
@@ -714,14 +805,13 @@ ${certEl.innerHTML}
                       Cap: {acceptedWhpLimit} WHP ({tqSummary.torqueEnvelopeUtilizationPct.toFixed(1)}% Fill)
                     </div>
                     <div className="font-mono text-[11px] text-slate-600 mt-0.5">
-                      {modeMeta.shortLabel} &bull; +{tqSummary.maxHeadroomLbFt.toFixed(1)} lb-ft @{' '}
-                      {tqSummary.maxHeadroomRpm} RPM
+                      {modeMeta.shortLabel} &bull; +{convertTorque(tqSummary.maxHeadroomLbFt, unitSystem).toFixed(1)} {tqUnit}
                     </div>
                   </>
                 ) : (
                   <>
                     <div className="font-bold font-mono text-slate-900 mt-0.5">
-                      {(compliance.scale_weight_lbs / Math.max(dispPeakWhp, 1)).toFixed(2)} lbs/WHP{' '}
+                      {formatWeightToPowerRatio(compliance.scale_weight_lbs, dispPeakWhp, unitSystem)}{' '}
                       <span className="font-normal text-slate-600">
                         ({compliance.peak_spec_w_kg.toFixed(1)} W/kg)
                       </span>
@@ -742,7 +832,9 @@ ${certEl.innerHTML}
                   <strong className="text-slate-900 uppercase tracking-wider">
                     {teamTorqueMode
                       ? `Vector Dyno Graph — WHP, Wheel Torque & ${acceptedWhpLimit} WHP Torque Ceiling`
-                      : 'Vector Dyno Graph — Wheel Horsepower, Wheel Torque & 95% Confidence Band'}
+                      : isGpsOnly
+                        ? 'Vector Dyno Graph — Wheel Horsepower vs. Road Speed & 95% Confidence Band'
+                        : 'Vector Dyno Graph — Wheel Horsepower, Wheel Torque & 95% Confidence Band'}
                   </strong>
                   <div className="flex flex-wrap items-center gap-3">
                     <span className="inline-flex items-center gap-1">
@@ -752,14 +844,23 @@ ${certEl.innerHTML}
                       />{' '}
                       Wheel HP
                     </span>
+                    {!isGpsOnly && (
+                      <span className="inline-flex items-center gap-1">
+                        <span
+                          style={{ backgroundColor: '#0284C7' }}
+                          className="inline-block w-3 h-0.5"
+                        />{' '}
+                        Wheel Torque ({tqUnit})
+                      </span>
+                    )}
                     <span className="inline-flex items-center gap-1">
                       <span
-                        style={{ backgroundColor: '#0284C7' }}
-                        className="inline-block w-3 h-0.5"
+                        style={{ borderTop: '2px dashed #059669' }}
+                        className="inline-block w-3 h-0"
                       />{' '}
-                      Wheel Torque (lb-ft)
+                      Powerband Avg ({dispAvgWhp.toFixed(1)} WHP)
                     </span>
-                    {teamTorqueMode && (
+                    {teamTorqueMode && !isGpsOnly && (
                       <span className="inline-flex items-center gap-1">
                         <span
                           style={{ backgroundColor: '#059669' }}
@@ -821,7 +922,7 @@ ${certEl.innerHTML}
                         >
                           {hpVal}
                         </text>
-                        {tqVal !== undefined && (
+                        {!isGpsOnly && tqVal !== undefined && (
                           <text
                             x={svgChart.padL + svgChart.plotW + 7}
                             y={y + 3.5}
@@ -830,7 +931,7 @@ ${certEl.innerHTML}
                             fontFamily="monospace"
                             fill="#0369A1"
                           >
-                            {tqVal}
+                            {Math.round(convertTorque(tqVal, unitSystem))}
                           </text>
                         )}
                       </g>
@@ -1080,8 +1181,8 @@ ${certEl.innerHTML}
               </div>
             )}
 
-            {/* 4. MyLaps / Speedhive Official Transponder Timing Cross-Check */}
-            {transponder_audit && (
+            {/* 4. MyLaps / Speedhive Official Transponder Timing Cross-Check (Tech Inspection Mode Only) */}
+            {isTechInspect && transponder_audit && (
               <div className="rounded border border-slate-300 bg-slate-50 p-3 space-y-2">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-slate-800">
@@ -1341,51 +1442,95 @@ ${certEl.innerHTML}
               </div>
             </div>
 
-            {/* 6. Six-Gate Signal & Kinematic Integrity Verification */}
-            <div>
-              <h3 className="text-xs font-bold uppercase tracking-wider text-slate-700 mb-1.5">
-                Telemetry Signal &amp; Kinematic Integrity Audit
-              </h3>
-              <div className="overflow-x-auto rounded border border-slate-300">
-                <table className="w-full text-left border-collapse text-[11px]">
-                  <thead>
-                    <tr className="bg-slate-100 text-slate-700 border-b border-slate-300">
-                      <th className="py-1.5 px-2.5 border border-slate-300">Gate</th>
-                      <th className="py-1.5 px-2.5 border border-slate-300">Verification</th>
-                      <th className="py-1.5 px-2.5 border border-slate-300">Measured</th>
-                      <th className="py-1.5 px-2.5 border border-slate-300">Status</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {anticheat_gates.map((g) => (
-                      <tr key={g.gate_id} className="border-b border-slate-200">
-                        <td className="py-1 px-2.5 border border-slate-200 font-mono font-semibold text-slate-700">
-                          {g.gate_id}
-                        </td>
-                        <td className="py-1 px-2.5 border border-slate-200 text-slate-900">
-                          {g.name}
-                        </td>
-                        <td className="py-1 px-2.5 border border-slate-200 font-mono text-slate-700">
-                          {g.metric_value}
-                        </td>
-                        <td className="py-1 px-2.5 border border-slate-200 font-mono font-bold">
-                          <span
-                            className={
-                              g.status === 'PASS'
-                                ? 'text-emerald-700'
-                                : g.status === 'WARN'
-                                  ? 'text-amber-700'
-                                  : 'text-red-700'
-                            }
-                          >
-                            {g.status}
-                          </span>
-                        </td>
+            {/* 6. Mode-Aware Log Quality Summary (Compact in Personal Mode, Full 6-Gate Table in Tech Inspection) */}
+            {isTechInspect ? (
+              <div>
+                <h3 className="text-xs font-bold uppercase tracking-wider text-slate-700 mb-1.5">
+                  Telemetry Signal &amp; Kinematic Integrity Audit
+                </h3>
+                <div className="overflow-x-auto rounded border border-slate-300">
+                  <table className="w-full text-left border-collapse text-[11px]">
+                    <thead>
+                      <tr className="bg-slate-100 text-slate-700 border-b border-slate-300">
+                        <th className="py-1.5 px-2.5 border border-slate-300">Gate</th>
+                        <th className="py-1.5 px-2.5 border border-slate-300">Verification</th>
+                        <th className="py-1.5 px-2.5 border border-slate-300">Measured</th>
+                        <th className="py-1.5 px-2.5 border border-slate-300">Status</th>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
+                    </thead>
+                    <tbody>
+                      {anticheat_gates.map((g) => (
+                        <tr key={g.gate_id} className="border-b border-slate-200">
+                          <td className="py-1 px-2.5 border border-slate-200 font-mono font-semibold text-slate-700">
+                            {g.gate_id}
+                          </td>
+                          <td className="py-1 px-2.5 border border-slate-200 text-slate-900">
+                            {g.name}
+                          </td>
+                          <td className="py-1 px-2.5 border border-slate-200 font-mono text-slate-700">
+                            {g.metric_value}
+                          </td>
+                          <td className="py-1 px-2.5 border border-slate-200 font-mono font-bold">
+                            <span
+                              className={
+                                g.status === 'PASS'
+                                  ? 'text-emerald-700'
+                                  : g.status === 'WARN'
+                                    ? 'text-amber-700'
+                                    : 'text-red-700'
+                              }
+                            >
+                              {g.status}
+                            </span>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
               </div>
+            ) : (
+              <div className="p-3 rounded border border-slate-300 bg-slate-50 flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div className="flex items-center gap-2 font-semibold text-slate-800">
+                  <ShieldCheck className="w-4 h-4 text-emerald-700 shrink-0" />
+                  <span>
+                    Log Quality Verification:{' '}
+                    {anticheat_gates.filter((g) => g.status === 'PASS').length}/
+                    {anticheat_gates.length} automated GPS, throttle, gear &amp; stint checks passed
+                  </span>
+                </div>
+                {anticheat_gates.some((g) => g.status === 'FAIL') ? (
+                  <span className="font-mono font-bold px-2 py-0.5 rounded bg-red-100 text-red-800 border border-red-300">
+                    INTEGRITY FLAG NOTED
+                  </span>
+                ) : (
+                  <span className="font-mono font-bold px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 border border-emerald-300">
+                    LOG QUALITY VERIFIED
+                  </span>
+                )}
+              </div>
+            )}
+
+            {/* 7. Beta Estimate & Liability Disclaimer Footer */}
+            <div
+              className="pt-3 border-t border-slate-300 text-[10.5px] leading-snug text-slate-600"
+              style={{
+                borderTop: '1px solid #cbd5e1',
+                paddingTop: '10px',
+                marginTop: '14px',
+                fontSize: '10.5px',
+                lineHeight: 1.4,
+                color: '#475569',
+              }}
+            >
+              <strong style={{ color: '#0f172a' }}>Beta Estimate &amp; Disclaimer:</strong>{' '}
+              Generated by LapDyno Beta, experimental software provided &ldquo;AS IS&rdquo;
+              without warranty for off-track informational use only. All Wheel HP, torque, drag, and
+              class figures are mathematical estimates derived from user-supplied telemetry logs and
+              setup inputs&mdash;not measurements from a physical dynamometer, ECU calibration
+              advice, or an official sanctioning-body compliance certification. Not affiliated with
+              or endorsed by NASA, SCCA, GRIDLIFE, or any motorsport organization. Creator(s) assume
+              no liability for mechanical damage, competition rulings, or on-track risk.
             </div>
           </div>
         </div>

@@ -17,3 +17,7 @@ data/nick/
 data/RS3/
 .DS_Store
 *.log
+
+# Paddock mode (local event data, participant telemetry)
+paddock_data/
+frontend/dist-paddock/

@@ -1,5 +1,17 @@
 {
   "projects": {
     "default": "trackdyno-cf096"
+  },
+  "targets": {
+    "trackdyno-cf096": {
+      "hosting": {
+        "lapdyno": [
+          "lapdyno"
+        ],
+        "legacy": [
+          "trackdyno-cf096"
+        ]
+      }
+    }
   }
 }

@@ -150,10 +150,30 @@ export function getVehicleCategoryOption(
 export function buildCustomChassisProfile(
   baseOther: ChassisProfile,
   customMakeModel?: string | null,
-  customVehicleCategory?: string | null
+  customVehicleCategory?: string | null,
+  customDrivetrainLossPct?: number | null,
+  customFuelTankLbs?: number | null
 ): ChassisProfile {
   const catOpt = getVehicleCategoryOption(customVehicleCategory);
   const cleanedModel = (customMakeModel || '').trim().slice(0, 120);
+  const dtLoss =
+    typeof customDrivetrainLossPct === 'number' &&
+    Number.isFinite(customDrivetrainLossPct) &&
+    customDrivetrainLossPct >= 5 &&
+    customDrivetrainLossPct <= 35
+      ? Number(customDrivetrainLossPct.toFixed(1))
+      : catOpt
+        ? catOpt.drivetrainLossPct
+        : baseOther.drivetrain_loss_pct;
+  const fuelTank =
+    typeof customFuelTankLbs === 'number' &&
+    Number.isFinite(customFuelTankLbs) &&
+    customFuelTankLbs >= 25 &&
+    customFuelTankLbs <= 220
+      ? Number(customFuelTankLbs.toFixed(1))
+      : catOpt
+        ? catOpt.fuelTankLbs
+        : baseOther.fuel_tank_lbs;
   return {
     ...baseOther,
     id: 'other',
@@ -163,8 +183,8 @@ export function buildCustomChassisProfile(
     default_class: catOpt ? catOpt.defaultClass : baseOther.default_class,
     default_mod_factor: catOpt ? catOpt.defaultModFactor : baseOther.default_mod_factor,
     cda_ref_m2: catOpt ? catOpt.cdaRefM2 : baseOther.cda_ref_m2,
-    drivetrain_loss_pct: catOpt ? catOpt.drivetrainLossPct : baseOther.drivetrain_loss_pct,
-    fuel_tank_lbs: catOpt ? catOpt.fuelTankLbs : baseOther.fuel_tank_lbs,
+    drivetrain_loss_pct: dtLoss,
+    fuel_tank_lbs: fuelTank,
     declared_gear_ratios: {},
     default_cda_bound_pct: 0.18,
   };
@@ -397,6 +417,7 @@ export interface PinnedBaselineRun {
   lap_window_label: string;
   peak_whp_sae: number;
   peak_rpm: number;
+  peak_wtq_sae?: number;
   powerband_avg_whp_sae: number;
   dyno_smooth_50rpm: InterpolatedDynoPoint[];
 }
@@ -482,6 +503,8 @@ export interface SolveParams {
   vision_override_label?: string | null;
   custom_make_model?: string | null;
   custom_vehicle_category?: VehicleCategory | null;
+  custom_drivetrain_loss_pct?: number | null;
+  custom_fuel_tank_lbs?: number | null;
   channel_overrides?: Record<string, ChannelOverrideSpec>;
 }
 

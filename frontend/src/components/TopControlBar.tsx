@@ -1,6 +1,7 @@
 import React, { useRef, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowLeft,
   Calendar,
   Camera,
   CheckCircle2,
@@ -11,33 +12,54 @@ import {
   Download,
   FileSpreadsheet,
   Loader2,
+  Mail,
+  Pencil,
   RefreshCw,
   RotateCcw,
   Scale,
+  Share2,
   SlidersHorizontal,
   Sparkles,
   Upload,
   Wind,
   X,
 } from 'lucide-react';
-import { computeAllCorrectionFactors } from '../exportDynoCsv';
+import {
+  computeAllCorrectionFactors,
+  downloadDyno50RpmCsv,
+  downloadDynojetWinpepCsv,
+} from '../exportDynoCsv';
+import { useAppPreferences } from '../preferencesContext';
 import type {
   AnalysisResponse,
   ChassisProfile,
   CircuitWeatherRecognition,
+  CorrectionDisplayMode,
   LapWindowMode,
   SamplePresetInfo,
   SolveParams,
   TireCompound,
 } from '../types';
 import {
-  canStillBecomeValidScaleWeight,
   getTireCompoundOption,
-  parseScaleWeightLbs,
-  SCALE_WEIGHT_MAX_LBS,
-  SCALE_WEIGHT_MIN_LBS,
   TIRE_COMPOUND_OPTIONS,
 } from '../types';
+import {
+  canStillBecomeValidUserWeight,
+  cToF,
+  formatSpeedFromMph,
+  formatTempFromF,
+  formatVehicleDisplayName,
+  formatWeight,
+  formatWeightNumber,
+  fToC,
+  hpaToInhg,
+  inhgToHpa,
+  parseUserWeightToLbs,
+  SCALE_WEIGHT_MAX_KG,
+  SCALE_WEIGHT_MIN_KG,
+  weightUnitLabel,
+} from '../unitSystem';
 import { degreesToCompassCardinal } from '../weatherCircuitEngine';
 import { SessionDateControl } from './SessionDateControl';
 
@@ -77,6 +99,10 @@ interface TopControlBarProps {
   onStageFiles?: (files: File[]) => void;
   onReset: () => void;
   onExportPdf: () => void;
+  onEmailDynoSheet?: () => void;
+  correctionMode?: CorrectionDisplayMode;
+  savedCarsCount?: number;
+  carTag?: string | null;
 }
 
 export const TopControlBar: React.FC<TopControlBarProps> = ({
@@ -115,21 +141,32 @@ export const TopControlBar: React.FC<TopControlBarProps> = ({
   onStageFiles,
   onReset,
   onExportPdf,
+  onEmailDynoSheet,
+  correctionMode = 'sae_j1349',
+  savedCarsCount = 0,
+  carTag = null,
 }) => {
+  const { unitSystem, workspaceMode } = useAppPreferences();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const secretTapTimestampsRef = useRef<number[]>([]);
   const [showSetupDrawer, setShowSetupDrawer] = useState(false);
+  const [showShareMenu, setShowShareMenu] = useState(false);
 
   const [weightDraft, setWeightDraft] = useState<string | null>(null);
   const weightDraftRef = useRef<string | null>(null);
   const weightSelectOnMouseUpRef = useRef(false);
   const [weightRevertNotice, setWeightRevertNotice] = useState<string | null>(null);
 
+  const minWeightDisplay = unitSystem === 'metric' ? SCALE_WEIGHT_MIN_KG : 1200;
+  const maxWeightDisplay = unitSystem === 'metric' ? SCALE_WEIGHT_MAX_KG : 5500;
+  const weightStepDeltaLbs = unitSystem === 'metric' ? 11.023 : 10; // ~5 kg or 10 lbs
+  const weightStepLabel = unitSystem === 'metric' ? '5' : '10';
+
   const weightInputInvalid =
     weightDraft !== null &&
     weightDraft.trim() !== '' &&
-    parseScaleWeightLbs(weightDraft) === null &&
-    !canStillBecomeValidScaleWeight(weightDraft);
+    parseUserWeightToLbs(weightDraft, unitSystem) === null &&
+    !canStillBecomeValidUserWeight(weightDraft, unitSystem);
 
   const updateWeightDraft = (next: string | null) => {
     weightDraftRef.current = next;
@@ -141,17 +178,19 @@ export const TopControlBar: React.FC<TopControlBarProps> = ({
     updateWeightDraft(null);
     if (draft === null) return;
     const typed = draft.trim();
-    const v = parseScaleWeightLbs(typed);
-    if (v !== null) {
+    const vLbs = parseUserWeightToLbs(typed, unitSystem);
+    if (vLbs !== null) {
       setWeightRevertNotice(null);
-      if (v !== params.scale_weight_lbs) onUpdateParams({ scale_weight_lbs: v });
+      if (Math.abs(vLbs - params.scale_weight_lbs) > 0.05) {
+        onUpdateParams({ scale_weight_lbs: vLbs });
+      }
       return;
     }
-    const kept = params.scale_weight_lbs.toLocaleString();
+    const kept = formatWeight(params.scale_weight_lbs, unitSystem);
     setWeightRevertNotice(
       typed === ''
-        ? `The weight box was left empty, so it stayed at ${kept} lbs.`
-        : `"${typed}" isn't a valid weight, so it stayed at ${kept} lbs. Enter ${SCALE_WEIGHT_MIN_LBS.toLocaleString()}–${SCALE_WEIGHT_MAX_LBS.toLocaleString()} lbs.`
+        ? `Weight was left blank, so it stayed at ${kept}.`
+        : `"${typed}" is outside ${minWeightDisplay.toLocaleString()}–${maxWeightDisplay.toLocaleString()} ${weightUnitLabel(unitSystem)}, so it stayed at ${kept}.`
     );
   };
 
@@ -195,7 +234,9 @@ export const TopControlBar: React.FC<TopControlBarProps> = ({
       ? degreesToCompassCardinal(params.wind_dir_deg)
       : weatherRecognition?.wind_cardinal || '';
   const windSummary =
-    windSpeed > 0.1 ? `Wind ${windSpeed.toFixed(1)} mph ${windCardinal}`.trim() : 'Calm Wind';
+    windSpeed > 0.1
+      ? `Wind ${formatSpeedFromMph(windSpeed, unitSystem, 1)} ${windCardinal}`.trim()
+      : 'Calm Wind';
 
   const detectedIsoDate =
     weatherRecognition?.session_local_ymd ??
@@ -209,18 +250,23 @@ export const TopControlBar: React.FC<TopControlBarProps> = ({
       (weatherRecognition && !weatherRecognition.auto_applied)
   );
 
+  const displayCarTitle = formatVehicleDisplayName(analysis.chassis.name, workspaceMode);
+
   return (
-    <header id="results-session-header" className="impound-panel p-5 sm:p-6 mb-4">
+    <section
+      id="results-session-header"
+      aria-label="Active Vehicle and Session Controls"
+      className="impound-panel p-4 sm:p-5 mb-3"
+    >
       <input
         ref={fileInputRef}
         id="telemetry-file-input"
         type="file"
         multiple
-        accept=".csv,.vbo,.xrk,.xrz,.zip,.tsv,.msl,.txt"
         className="hidden"
         onChange={(e) => {
           const list = e.target.files ? Array.from(e.target.files) : [];
-          if (list.length > 1 && onStageFiles) {
+          if (list.length > 0 && onStageFiles) {
             onStageFiles(list);
           } else if (list[0]) {
             onStageFile(list[0]);
@@ -229,57 +275,96 @@ export const TopControlBar: React.FC<TopControlBarProps> = ({
         }}
       />
 
-      {/* Tier 1: Vehicle Identity (Left) + Primary Action Toolbar (Right) */}
-      <div className="flex flex-col min-[1180px]:flex-row min-[1180px]:items-center min-[1180px]:justify-between gap-3.5">
-        <div className="flex items-center gap-3 min-w-0">
+      {/* Tier 1: Unified Vehicle Identity + Consolidated Action Bar */}
+      <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <button
+            id="back-to-my-cars-btn"
+            type="button"
+            disabled={!canReset || isLoading}
+            onClick={handleResetClick}
+            title={
+              workspaceMode === 'tech_inspect'
+                ? 'Start next vehicle inspection'
+                : savedCarsCount > 0
+                  ? 'Return to My Cars & Upload Home'
+                  : 'Return to Upload Home'
+            }
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-[#131C2A] hover:bg-[#1B273A] text-[#CBD5E1] border border-[#2B3B52] shrink-0 cursor-pointer transition-colors disabled:opacity-45"
+          >
+            <ArrowLeft className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+            <span>
+              {workspaceMode === 'tech_inspect'
+                ? 'Next Car'
+                : savedCarsCount > 0
+                  ? `My Cars (${savedCarsCount})`
+                  : 'Home'}
+            </span>
+          </button>
+
           <div
             onClick={handleGaugeIconClick}
-            className={`w-10 h-10 rounded-full flex items-center justify-center shrink-0 select-none border ${
+            className={`w-8 h-8 rounded-full flex items-center justify-center shrink-0 select-none border ${
               failedGatesCount > 0
                 ? 'bg-red-500/15 border-red-500/40 text-red-400'
                 : 'bg-emerald-500/15 border-emerald-500/40 text-emerald-400'
             }`}
           >
             {failedGatesCount > 0 ? (
-              <AlertTriangle className="w-5 h-5" />
+              <AlertTriangle className="w-4 h-4" />
             ) : (
-              <CheckCircle2 className="w-5 h-5" />
+              <CheckCircle2 className="w-4 h-4" />
             )}
           </div>
 
-          <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-[#F8FAFC] leading-tight min-w-0 break-words">
-            {analysis.chassis.name}
-          </h1>
+          <div className="flex flex-wrap items-center gap-2 min-w-0">
+            <h1 className="text-lg sm:text-xl font-bold tracking-tight text-[#F8FAFC] leading-snug break-words">
+              {displayCarTitle}
+            </h1>
+            {carTag && (
+              <span className="text-xs font-mono font-semibold px-2 py-0.5 rounded bg-amber-500/15 border border-amber-500/40 text-amber-300">
+                {carTag}
+              </span>
+            )}
+            <button
+              id="topbar-edit-car-btn"
+              type="button"
+              onClick={onOpenPhotoPriorTab}
+              title="Override detected car model, look up stock specs, or tweak Cd·A"
+              className="touch-inline inline-flex items-center gap-1 px-2 py-1 rounded-md text-xs font-semibold bg-[#131C2A] hover:bg-[#1B273A] text-sky-300 border border-[#2B3B52] whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+            >
+              <Pencil className="w-3 h-3 shrink-0" />
+              <span>Edit Car</span>
+            </button>
+          </div>
         </div>
 
-        {/* Clean Action Buttons — stays single-row inline at >=1180px, stacks cleanly left-aligned below 1180px */}
-        <div className="flex flex-wrap items-center justify-start gap-2 shrink-0">
+        {/* Deduplicated Primary Actions (4 clean controls instead of 10 scattered buttons) */}
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
           <button
-            id="btn-ai-mode"
+            id="topbar-upload-logs-btn"
             type="button"
-            onClick={onToggleAiMode}
-            className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs sm:text-sm font-bold border whitespace-nowrap transition-colors cursor-pointer ${
-              aiModeOpen
-                ? 'bg-sky-500 text-slate-950 border-sky-300 shadow-[0_0_16px_rgba(56,189,248,0.28)]'
-                : 'bg-sky-500/15 hover:bg-sky-500/25 text-sky-200 border-sky-400/50'
-            }`}
+            onClick={() => fileInputRef.current?.click()}
+            title="Upload additional telemetry logs or a .zip batch"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs sm:text-sm font-bold bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-200 border border-emerald-400/50 whitespace-nowrap transition-colors cursor-pointer"
           >
-            <Sparkles className="w-4 h-4 shrink-0" />
-            <span>AI Mode</span>
+            <Upload className="w-4 h-4 text-emerald-300 shrink-0" />
+            <span>+ Add Logs</span>
           </button>
 
           <button
             id="btn-weather-solver-options"
             type="button"
+            aria-expanded={showSetupDrawer}
             onClick={() => setShowSetupDrawer((v) => !v)}
-            className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs sm:text-sm font-semibold border whitespace-nowrap transition-colors cursor-pointer ${
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs sm:text-sm font-semibold border whitespace-nowrap transition-colors cursor-pointer ${
               showSetupDrawer
                 ? 'bg-[#1B273A] border-amber-500/60 text-amber-300'
                 : 'bg-[#131C2A] hover:bg-[#1B273A] text-[#E2E8F0] border-[#2B3B52]'
             }`}
           >
             <SlidersHorizontal className="w-4 h-4 text-sky-400 shrink-0" />
-            <span>Edit Setup &amp; Weather</span>
+            <span>Setup &amp; Weather</span>
             {hasCustomOverrides && <span className="w-2 h-2 rounded-full bg-amber-400 shrink-0" />}
             {showSetupDrawer ? (
               <ChevronUp className="w-4 h-4 text-[#94A3B8] shrink-0" />
@@ -289,57 +374,134 @@ export const TopControlBar: React.FC<TopControlBarProps> = ({
           </button>
 
           <button
-            id="export-pdf-btn"
+            id="btn-ai-mode"
             type="button"
-            disabled={isExportingPdf}
-            onClick={onExportPdf}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs sm:text-sm font-bold bg-amber-500 hover:bg-amber-400 text-[#0A0D12] border border-amber-300 whitespace-nowrap transition-colors disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
-          >
-            <Download className="w-4 h-4 shrink-0" />
-            <span>{isExportingPdf ? 'Exporting...' : 'Export Dyno Sheet'}</span>
-          </button>
-
-          <button
-            id="reset-session-btn"
-            type="button"
-            disabled={!canReset || isLoading}
-            onClick={handleResetClick}
-            title="Clear current telemetry & results to load another file"
-            className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs sm:text-sm font-semibold border whitespace-nowrap transition-colors ${
-              !canReset || isLoading
-                ? 'bg-[#121722] text-[#64748B] border-[#222C3C] cursor-not-allowed'
-                : 'bg-[#131C2A] hover:bg-[#1B273A] text-[#CBD5E1] border-[#2B3B52] cursor-pointer'
+            aria-expanded={aiModeOpen}
+            onClick={onToggleAiMode}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs sm:text-sm font-bold border whitespace-nowrap transition-colors cursor-pointer ${
+              aiModeOpen
+                ? 'bg-sky-500 text-slate-950 border-sky-300 shadow-[0_0_16px_rgba(56,189,248,0.28)]'
+                : 'bg-sky-500/15 hover:bg-sky-500/25 text-sky-200 border-sky-400/50'
             }`}
           >
-            <RotateCcw className="w-4 h-4 text-sky-400 shrink-0" />
-            <span>Reset</span>
+            <Sparkles className="w-4 h-4 shrink-0" />
+            <span>AI Analyst</span>
           </button>
+
+          {/* Consolidated Share / Export Menu */}
+          <div className="relative">
+            <div className="inline-flex rounded-lg shadow-xs">
+              <button
+                id="export-pdf-btn"
+                type="button"
+                disabled={isExportingPdf}
+                onClick={onExportPdf}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-l-lg text-xs sm:text-sm font-bold bg-amber-500 hover:bg-amber-400 text-[#0A0D12] border border-amber-300 whitespace-nowrap transition-colors disabled:opacity-45 cursor-pointer"
+              >
+                <Download className="w-4 h-4 shrink-0" />
+                <span>{isExportingPdf ? 'Exporting...' : 'Dyno Sheet'}</span>
+              </button>
+              <button
+                id="share-export-menu-btn"
+                type="button"
+                aria-label="More export and share options"
+                aria-expanded={showShareMenu}
+                onClick={() => setShowShareMenu((o) => !o)}
+                className="inline-flex items-center px-2 py-1.5 rounded-r-lg bg-amber-500 hover:bg-amber-400 text-[#0A0D12] border-y border-r border-amber-300 border-l border-l-[#0A0D12]/25 cursor-pointer"
+              >
+                <ChevronDown className="w-4 h-4" />
+              </button>
+            </div>
+
+            {showShareMenu && (
+              <div
+                role="menu"
+                onMouseLeave={() => setShowShareMenu(false)}
+                className="absolute right-0 z-30 mt-1.5 w-56 rounded-lg border border-[#384A64] bg-[#0F1520] shadow-2xl py-1 text-xs"
+              >
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setShowShareMenu(false);
+                    onExportPdf();
+                  }}
+                  className="w-full text-left px-3 py-2 hover:bg-[#1A2434] flex items-center gap-2 text-[#F8FAFC] font-semibold cursor-pointer"
+                >
+                  <Share2 className="w-3.5 h-3.5 text-amber-400" />
+                  <span>Preview &amp; Print PDF Sheet</span>
+                </button>
+                {onEmailDynoSheet && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setShowShareMenu(false);
+                      onEmailDynoSheet();
+                    }}
+                    className="w-full text-left px-3 py-2 hover:bg-[#1A2434] flex items-center gap-2 text-[#F8FAFC] cursor-pointer"
+                  >
+                    <Mail className="w-3.5 h-3.5 text-sky-400" />
+                    <span>Email PDF Dyno Sheet</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setShowShareMenu(false);
+                    downloadDynojetWinpepCsv(analysis, { correctionMode });
+                  }}
+                  className="w-full text-left px-3 py-2 hover:bg-[#1A2434] flex items-center gap-2 text-[#F8FAFC] cursor-pointer"
+                >
+                  <FileSpreadsheet className="w-3.5 h-3.5 text-amber-300" />
+                  <span>Download Dynojet CSV</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setShowShareMenu(false);
+                    downloadDyno50RpmCsv(analysis, {
+                      teamTorqueMode: false,
+                      acceptedWhpLimit: 255,
+                      correctionMode,
+                    });
+                  }}
+                  className="w-full text-left px-3 py-2 hover:bg-[#1A2434] flex items-center gap-2 text-[#F8FAFC] cursor-pointer"
+                >
+                  <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-400" />
+                  <span>Download Full 50-RPM CSV</span>
+                </button>
+              </div>
+            )}
+          </div>
         </div>
       </div>
 
-      {/* Tier 2: Full-Width Left-Aligned Status & Session Metadata Strip */}
-      <div className="mt-3.5 pt-3 border-t border-[#1B2536] space-y-2">
-        <div className="flex flex-wrap items-center justify-start gap-x-2.5 gap-y-1.5 text-xs sm:text-sm text-[#CBD5E1]">
+      {/* Tier 2: Compact Metadata Strip */}
+      <div className="mt-2.5 pt-2.5 border-t border-[#1B2536] flex flex-wrap items-center justify-between gap-2 text-xs text-[#CBD5E1]">
+        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
           {failedGatesCount > 0 ? (
-            <span className="inline-flex items-center gap-1.5 text-xs font-semibold px-2.5 py-0.5 rounded-full bg-red-500/15 border border-red-500/40 text-red-300">
-              <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-              {failedGatesCount} Log Integrity Flag{failedGatesCount > 1 ? 's' : ''}
+            <span className="inline-flex items-center gap-1 font-semibold px-2 py-0.5 rounded-full bg-red-500/20 border border-red-500/50 text-red-200">
+              <AlertTriangle className="w-3.5 h-3.5 text-red-400 shrink-0" />
+              {failedGatesCount} Integrity Flag{failedGatesCount > 1 ? 's' : ''}
             </span>
           ) : (
-            <span className="inline-flex items-center gap-1.5 text-xs font-semibold px-2.5 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/35 text-emerald-300">
+            <span className="inline-flex items-center gap-1 font-semibold px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/35 text-emerald-300">
               <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-              Log Verified ({passGatesCount}/{totalGatesCount} Gates Clear)
+              {passGatesCount}/{totalGatesCount} Checks Clear
             </span>
           )}
 
           {isRecognizingWeather ? (
-            <span className="inline-flex items-center gap-1 text-xs px-2.5 py-0.5 rounded-full bg-sky-500/15 border border-sky-500/35 text-sky-300">
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-sky-500/15 border border-sky-500/35 text-sky-300">
               <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
               Updating Weather&hellip;
             </span>
           ) : weatherRecognition ? (
             <span
-              className={`inline-flex items-center gap-1 text-xs font-medium px-2.5 py-0.5 rounded-full border ${
+              className={`inline-flex items-center gap-1 font-medium px-2 py-0.5 rounded-full border ${
                 weatherRecognition.auto_applied
                   ? 'bg-sky-500/10 border-sky-500/30 text-sky-300'
                   : 'bg-amber-500/15 border-amber-500/35 text-amber-300'
@@ -351,59 +513,37 @@ export const TopControlBar: React.FC<TopControlBarProps> = ({
           ) : null}
 
           <span className="font-mono text-sky-300 break-words">{sourceLabel}</span>
-
-          <span className="inline-flex items-center gap-2">
-            <span className="text-slate-600" aria-hidden="true">&bull;</span>
-            <span>{analysis.track_name}</span>
-          </span>
-
-          <span className="inline-flex items-center gap-2">
-            <span className="text-slate-600" aria-hidden="true">&bull;</span>
-            <strong className="font-semibold text-white">
-              {params.scale_weight_lbs.toLocaleString()} lbs w/ Driver
-            </strong>
-          </span>
-
+          <span className="text-[#8E9EB3]" aria-hidden="true">&bull;</span>
+          <span>{analysis.track_name}</span>
+          <span className="text-[#8E9EB3]" aria-hidden="true">&bull;</span>
+          <strong className="font-semibold text-[#F8FAFC]">
+            {formatWeight(params.scale_weight_lbs, unitSystem)} w/ Driver
+          </strong>
           {selectedTire && (
-            <span className="inline-flex items-center gap-2">
-              <span className="text-slate-600" aria-hidden="true">&bull;</span>
+            <>
+              <span className="text-[#8E9EB3]" aria-hidden="true">&bull;</span>
               <span>{selectedTire.shortLabel}</span>
-            </span>
+            </>
           )}
-
-          <span className="inline-flex items-center gap-2">
-            <span className="text-slate-600" aria-hidden="true">&bull;</span>
-            <span>
-              {params.ambient_temp_f.toFixed(0)}&deg;F, {windSummary}
-            </span>
+          <span className="text-[#8E9EB3]" aria-hidden="true">&bull;</span>
+          <span>
+            {formatTempFromF(params.ambient_temp_f, unitSystem, 0)}, {windSummary}
           </span>
         </div>
 
-        {weatherRecognition && (
-          <div
-            id="metar-datetime-badge"
-            className="flex flex-wrap items-center justify-start gap-x-2 gap-y-1 text-xs text-slate-400"
-          >
-            <span className="inline-flex items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-[#94A3B8]">
+          {weatherRecognition && (
+            <span className="inline-flex items-center gap-1">
               <Clock className="w-3.5 h-3.5 text-sky-400 shrink-0" />
-              <span>Session Date &amp; Time:</span>
-              <strong className="font-semibold text-slate-200">
-                {weatherRecognition.session_time_label}
-              </strong>
+              <span>{weatherRecognition.session_time_label}</span>
             </span>
-            {solveTimeMs !== null && (
-              <span className="inline-flex items-center gap-1.5 text-slate-500">
-                <span aria-hidden="true">&bull;</span>
-                <span>
-                  Calculated in{' '}
-                  {solveTimeMs >= 1000
-                    ? `${(solveTimeMs / 1000).toFixed(2)}s`
-                    : `${solveTimeMs.toFixed(0)} ms`}
-                </span>
-              </span>
-            )}
-          </div>
-        )}
+          )}
+          {solveTimeMs !== null && (
+            <span className="font-mono text-[#8E9EB3]">
+              ({solveTimeMs >= 1000 ? `${(solveTimeMs / 1000).toFixed(2)}s` : `${Math.max(1, Math.round(solveTimeMs))} ms`})
+            </span>
+          )}
+        </div>
       </div>
 
       {/* Inline Session Date Bar when Telemetry Omits Calendar Date */}
@@ -470,7 +610,7 @@ export const TopControlBar: React.FC<TopControlBarProps> = ({
                     className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-xs font-semibold bg-[#131C2A] hover:bg-[#1B273A] border border-[#2B3B52] text-[#E2E8F0] cursor-pointer"
                   >
                     <Upload className="w-3.5 h-3.5 text-amber-400" />
-                    Choose Another File
+                    Upload / Add Telemetry File(s)
                   </button>
                 </div>
               </div>
@@ -489,7 +629,10 @@ export const TopControlBar: React.FC<TopControlBarProps> = ({
                           onClick={onOpenPhotoPriorTab}
                           className="hover:underline cursor-pointer"
                         >
-                          Photo {params.cda_override_m2.toFixed(2)}m²
+                          {(params.vision_override_label || '').includes('Stock Spec')
+                            ? 'Stock Spec'
+                            : 'Photo'}{' '}
+                          {params.cda_override_m2.toFixed(2)}m²
                         </button>
                         <button
                           type="button"
@@ -513,7 +656,11 @@ export const TopControlBar: React.FC<TopControlBarProps> = ({
                       <option key={c.id} value={c.id}>
                         {c.name} (
                         {aeroConfirmed && c.id === params.chassis_id && params.cda_override_m2 != null
-                          ? `Photo Cd·A ${params.cda_override_m2.toFixed(3)} m²`
+                          ? `${
+                              (params.vision_override_label || '').includes('Stock Spec')
+                                ? 'Stock Spec'
+                                : 'Photo'
+                            } Cd·A ${params.cda_override_m2.toFixed(3)} m²`
                           : `Cd·A ${c.cda_ref_m2.toFixed(2)} m²`}
                         )
                       </option>
@@ -551,32 +698,32 @@ export const TopControlBar: React.FC<TopControlBarProps> = ({
                     className="text-xs font-semibold text-[#E2E8F0] flex items-center gap-1"
                   >
                     <Scale className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                    <span>Weight w/ Driver (lbs)</span>
+                    <span>Weight w/ Driver ({weightUnitLabel(unitSystem)})</span>
                   </label>
                   <div className="flex items-center">
                     <button
                       id="weight-step-down-btn"
                       type="button"
                       disabled={!weightConfirmed}
-                      aria-label="Decrease weight by 10 lbs"
+                      aria-label={`Decrease weight by ${weightStepLabel} ${weightUnitLabel(unitSystem)}`}
                       onClick={() => {
                         setWeightRevertNotice(null);
-                        onStepWeight(-10);
+                        onStepWeight(-weightStepDeltaLbs);
                       }}
-                      className="px-2 py-1.5 bg-[#171E2B] hover:bg-[#222C3F] border border-[#2C3A4E] rounded-l text-xs font-mono whitespace-nowrap cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                      className="px-3 py-1.5 bg-[#171E2B] hover:bg-[#222C3F] border border-[#2C3A4E] rounded-l text-xs font-mono whitespace-nowrap cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                     >
-                      &minus;10
+                      &minus;{weightStepLabel}
                     </button>
                     <input
                       id="weight-input"
                       type="number"
                       step={1}
-                      min={SCALE_WEIGHT_MIN_LBS}
-                      max={SCALE_WEIGHT_MAX_LBS}
+                      min={minWeightDisplay}
+                      max={maxWeightDisplay}
                       inputMode="numeric"
-                      placeholder="Enter lbs"
+                      placeholder={`Enter ${weightUnitLabel(unitSystem)}`}
                       aria-invalid={weightInputInvalid}
-                      value={weightDraft ?? String(params.scale_weight_lbs)}
+                      value={weightDraft ?? formatWeightNumber(params.scale_weight_lbs, unitSystem, 0)}
                       onFocus={(e) => {
                         setWeightRevertNotice(null);
                         if (e.currentTarget.value) {
@@ -615,22 +762,22 @@ export const TopControlBar: React.FC<TopControlBarProps> = ({
                       id="weight-step-up-btn"
                       type="button"
                       disabled={!weightConfirmed}
-                      aria-label="Increase weight by 10 lbs"
+                      aria-label={`Increase weight by ${weightStepLabel} ${weightUnitLabel(unitSystem)}`}
                       onClick={() => {
                         setWeightRevertNotice(null);
-                        onStepWeight(10);
+                        onStepWeight(weightStepDeltaLbs);
                       }}
-                      className="px-2 py-1.5 bg-[#171E2B] hover:bg-[#222C3F] border border-[#2C3A4E] rounded-r text-xs font-mono whitespace-nowrap cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                      className="px-3 py-1.5 bg-[#171E2B] hover:bg-[#222C3F] border border-[#2C3A4E] rounded-r text-xs font-mono whitespace-nowrap cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                     >
-                      +10
+                      +{weightStepLabel}
                     </button>
                   </div>
                   {weightInputInvalid ? (
-                    <p id="weight-input-error" role="alert" className="text-[11px] leading-snug text-red-300">
-                      Enter {SCALE_WEIGHT_MIN_LBS.toLocaleString()}–{SCALE_WEIGHT_MAX_LBS.toLocaleString()} lbs.
+                    <p id="weight-input-error" role="alert" className="text-xs leading-snug text-red-300">
+                      Enter {minWeightDisplay.toLocaleString()}–{maxWeightDisplay.toLocaleString()} {weightUnitLabel(unitSystem)}.
                     </p>
                   ) : weightRevertNotice ? (
-                    <p id="weight-input-reverted" role="status" className="text-[11px] leading-snug text-amber-300">
+                    <p id="weight-input-reverted" role="status" className="text-xs leading-snug text-amber-300">
                       {weightRevertNotice}
                     </p>
                   ) : null}
@@ -658,10 +805,10 @@ export const TopControlBar: React.FC<TopControlBarProps> = ({
                     <button
                       type="button"
                       onClick={onReapplyTracksideWeather}
-                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-sky-500/15 hover:bg-sky-500/25 border border-sky-400/45 text-[11px] font-semibold text-sky-200 cursor-pointer"
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-sky-500/15 hover:bg-sky-500/25 border border-sky-400/45 text-xs font-semibold text-sky-200 cursor-pointer"
                     >
                       <RefreshCw className="w-3 h-3" />
-                      Re-Apply Auto METAR
+                      Re-Apply Auto Weather
                     </button>
                   )}
                   <button
@@ -687,19 +834,29 @@ export const TopControlBar: React.FC<TopControlBarProps> = ({
                         true
                       );
                     }}
-                    className="px-2.5 py-1 rounded text-[11px] font-medium bg-[#171E2B] hover:bg-[#222C3F] border border-[#2C3A4E] text-[#CBD5E1] cursor-pointer"
+                    className="px-2.5 py-1 rounded text-xs font-medium bg-[#171E2B] hover:bg-[#222C3F] border border-[#2C3A4E] text-[#CBD5E1] cursor-pointer"
                   >
                     Reset SAE Std Day
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleResetClick}
+                    className="px-2.5 py-1 rounded text-xs font-medium bg-[#171E2B] hover:bg-[#222C3F] border border-[#2C3A4E] text-[#CBD5E1] cursor-pointer"
+                  >
+                    <RotateCcw className="w-3 h-3 inline mr-1 text-sky-400" />
+                    Clear Session
                   </button>
                 </div>
               </div>
 
-              {/* Session Calendar Date (always available inside drawer to update session date; cannot clear to empty when file omits date) */}
+              {/* Session Calendar Date */}
               {onChangeSessionDate && (
                 <div className="p-2.5 rounded bg-[#101620] border border-[#1E2A3C] flex flex-wrap items-center justify-between gap-2 text-xs">
                   <div className="flex items-center gap-2 text-[#CBD5E1]">
                     <Calendar className="w-3.5 h-3.5 text-sky-400 shrink-0" />
-                    <span>Session Calendar Date (for historical airport METAR &amp; wind lookup):</span>
+                    <span title="Used to retrieve historical airport weather station (METAR) temperature, barometer, and wind">
+                      Session Calendar Date (for automatic trackside weather &amp; wind):
+                    </span>
                   </div>
                   <SessionDateControl
                     idPrefix="drawer-session-date"
@@ -718,16 +875,25 @@ export const TopControlBar: React.FC<TopControlBarProps> = ({
                 <div>
                   <label htmlFor="temp-input" className="text-xs text-[#94A3B8] flex items-center gap-1 mb-1">
                     <CloudSun className="w-3.5 h-3.5 text-amber-400" />
-                    Ambient Temp (°F)
+                    Ambient Temp ({unitSystem === 'metric' ? '°C' : '°F'})
                   </label>
                   <input
                     id="temp-input"
                     type="number"
                     step={1}
-                    value={params.ambient_temp_f}
+                    value={
+                      unitSystem === 'metric'
+                        ? Number(fToC(params.ambient_temp_f).toFixed(1))
+                        : Number(params.ambient_temp_f.toFixed(1))
+                    }
                     onChange={(e) => {
                       const v = parseFloat(e.target.value);
-                      if (!Number.isNaN(v)) onUpdateParams({ ambient_temp_f: v }, true);
+                      if (!Number.isNaN(v)) {
+                        onUpdateParams(
+                          { ambient_temp_f: unitSystem === 'metric' ? cToF(v) : v },
+                          true
+                        );
+                      }
                     }}
                     className="impound-input px-2.5 py-1.5 text-xs font-mono w-full"
                   />
@@ -735,16 +901,25 @@ export const TopControlBar: React.FC<TopControlBarProps> = ({
 
                 <div>
                   <label htmlFor="baro-input" className="text-xs text-[#94A3B8] block mb-1">
-                    Station Baro (inHg)
+                    Station Baro ({unitSystem === 'metric' ? 'hPa' : 'inHg'})
                   </label>
                   <input
                     id="baro-input"
                     type="number"
-                    step={0.05}
-                    value={params.baro_inhg}
+                    step={unitSystem === 'metric' ? 1 : 0.05}
+                    value={
+                      unitSystem === 'metric'
+                        ? Number(inhgToHpa(params.baro_inhg).toFixed(1))
+                        : Number(params.baro_inhg.toFixed(2))
+                    }
                     onChange={(e) => {
                       const v = parseFloat(e.target.value);
-                      if (!Number.isNaN(v)) onUpdateParams({ baro_inhg: v }, true);
+                      if (!Number.isNaN(v)) {
+                        onUpdateParams(
+                          { baro_inhg: unitSystem === 'metric' ? hpaToInhg(v) : v },
+                          true
+                        );
+                      }
                     }}
                     className="impound-input px-2.5 py-1.5 text-xs font-mono w-full"
                   />
@@ -970,6 +1145,6 @@ export const TopControlBar: React.FC<TopControlBarProps> = ({
           </div>
         );
       })()}
-    </header>
+    </section>
   );
 };

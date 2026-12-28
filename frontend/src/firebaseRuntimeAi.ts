@@ -13,23 +13,24 @@ export const FIREBASE_WEB_CONFIG = {
 };
 
 export const LATEST_GEMINI_MODEL_ALIAS = 'latest';
-export const DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite';
+export const DEFAULT_GEMINI_MODEL = 'gemini-3-flash-preview';
 const FAST_VISION_GEMINI_CANDIDATES = [
-  'gemini-3.5-flash-lite',
   'gemini-3-flash-preview',
+  'gemini-3.5-flash-lite',
   'gemini-3.8-flash',
 ];
 const FIREBASE_AI_LOGIC_CANDIDATES = [
-  'gemini-3.5-flash-lite',
   'gemini-3-flash-preview',
+  'gemini-3.5-flash-lite',
   'gemini-3.8-flash',
 ];
 
-// Priority list of current Gemini 4 frontier models (plus high-throughput 3.5 fallback)
+// Priority list of current Gemini 4 frontier models (plus high-throughput 3.x fallback)
 const KNOWN_LATEST_GEMINI_CANDIDATES = [
-  'gemini-4-hydrogen',
+  'gemini-4-neon',
   'gemini-4-argon',
   'gemini-4-carbon',
+  'gemini-3-flash-preview',
   'gemini-3.5-flash-lite',
 ];
 
@@ -79,6 +80,7 @@ function getTrackDynoFirebaseApp(): FirebaseApp {
 }
 
 const EXCLUDED_SPECIALIZED_MODEL_TOKENS = [
+  'hydrogen',
   'tts',
   'image',
   'banana',
@@ -109,7 +111,7 @@ function scoreDiscoveredGeminiModel(modelId: string): number {
   let score = versionNum * 1000;
 
   // Within the same major/minor generation, prefer fast interactive flagship general-purpose models first
-  if (lower.includes('hydrogen')) score += 90;
+  if (lower.includes('neon')) score += 90;
   else if (lower.includes('argon')) score += 80;
   else if (lower.includes('carbon')) score += 70;
   else if (lower.includes('pro') && !lower.includes('preview')) score += 65;
@@ -172,7 +174,8 @@ async function resolveGeminiCandidateChain(
   apiKey: string,
   requestedModel?: string | null
 ): Promise<string[]> {
-  const trimmed = (requestedModel || '').trim();
+  const rawTrimmed = (requestedModel || '').trim();
+  const trimmed = rawTrimmed.toLowerCase().includes('hydrogen') ? 'gemini-4-neon' : rawTrimmed;
   const isAutoLatest =
     !trimmed ||
     trimmed === LATEST_GEMINI_MODEL_ALIAS ||
@@ -217,6 +220,11 @@ async function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T
   });
 }
 
+const workingTextRouteCache = new Map<
+  string,
+  { modelName: string; preferGenerateContent: boolean }
+>();
+
 async function runGeminiTextInteraction(opts: {
   apiKey: string;
   requestedModel?: string | null;
@@ -226,9 +234,55 @@ async function runGeminiTextInteraction(opts: {
   timeoutMs: number;
 }): Promise<{ text: string; modelUsed: string } | null> {
   const client = getGenAiClient(opts.apiKey);
-  const candidates = await resolveGeminiCandidateChain(opts.apiKey, opts.requestedModel);
+  const baseCandidates = await resolveGeminiCandidateChain(opts.apiKey, opts.requestedModel);
+  const cacheKey = `${opts.apiKey.slice(0, 8)}:${opts.apiKey.length}:${opts.requestedModel || 'auto'}`;
+  const cachedRoute = workingTextRouteCache.get(cacheKey);
+  const candidates = cachedRoute
+    ? [cachedRoute.modelName, ...baseCandidates.filter((m) => m !== cachedRoute.modelName)]
+    : baseCandidates;
+
+  const callGenerateContent = async (modelName: string): Promise<string | null> => {
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+      modelName
+    )}:generateContent`;
+    const resp = await withTimeout(
+      fetch(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': opts.apiKey,
+        },
+        body: JSON.stringify({
+          systemInstruction: { parts: [{ text: opts.systemInstruction }] },
+          contents: [{ role: 'user', parts: [{ text: opts.input }] }],
+          generationConfig: opts.jsonOutput
+            ? { temperature: 0.2, responseMimeType: 'application/json' }
+            : { temperature: 0.25, maxOutputTokens: 1200 },
+        }),
+      }),
+      opts.timeoutMs
+    );
+    if (!resp.ok) return null;
+    const j = await resp.json();
+    const text = (j?.candidates?.[0]?.content?.parts?.[0]?.text || '').trim();
+    return text || null;
+  };
 
   for (const modelName of candidates.slice(0, 4)) {
+    const useGenContentFirst =
+      cachedRoute?.modelName === modelName && cachedRoute.preferGenerateContent;
+
+    if (useGenContentFirst) {
+      try {
+        const directText = await callGenerateContent(modelName);
+        if (directText) {
+          return { text: directText, modelUsed: modelName };
+        }
+      } catch {
+        // Fall through to interactions check
+      }
+    }
+
     try {
       // 1. Primary modern Interactions API (`@google/genai` >= 3.2)
       const interaction = await withTimeout(
@@ -247,40 +301,21 @@ async function runGeminiTextInteraction(opts: {
       );
       const out = (interaction.output_text || '').trim();
       if (out) {
+        workingTextRouteCache.set(cacheKey, { modelName, preferGenerateContent: false });
         return { text: out, modelUsed: modelName };
       }
     } catch {
       // Fallback check via v1beta generateContent in case a specific model SKU only exposes generateContent
-      try {
-        const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-          modelName
-        )}:generateContent`;
-        const resp = await withTimeout(
-          fetch(url, {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              'x-goog-api-key': opts.apiKey,
-            },
-            body: JSON.stringify({
-              systemInstruction: { parts: [{ text: opts.systemInstruction }] },
-              contents: [{ role: 'user', parts: [{ text: opts.input }] }],
-              generationConfig: opts.jsonOutput
-                ? { temperature: 0.2, responseMimeType: 'application/json' }
-                : { temperature: 0.25, maxOutputTokens: 1400 },
-            }),
-          }),
-          opts.timeoutMs
-        );
-        if (resp.ok) {
-          const j = await resp.json();
-          const text = (j?.candidates?.[0]?.content?.parts?.[0]?.text || '').trim();
+      if (!useGenContentFirst) {
+        try {
+          const text = await callGenerateContent(modelName);
           if (text) {
+            workingTextRouteCache.set(cacheKey, { modelName, preferGenerateContent: true });
             return { text, modelUsed: modelName };
           }
+        } catch {
+          // Try next latest candidate model
         }
-      } catch {
-        // Try next latest candidate model
       }
     }
   }
@@ -385,6 +420,164 @@ export async function generateRuntimeJson<T>(
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         if (msg.includes('config not found') || msg.includes('PERMISSION_DENIED') || msg.includes('API_KEY')) {
+          firebaseAiOperational = false;
+          break;
+        }
+      }
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Single-RTT low-bandwidth JSON call tuned for weak/moderate trackside cellular coverage (no /models list round-trip,
+ * zero thinking tokens, <1 KB payload). Ideal for instant stock vehicle Cd*A & curb weight spec lookups.
+ */
+export async function generateFastRuntimeJson<T>(
+  prompt: string,
+  systemInstruction: string,
+  providerConfig?: FrontierProviderConfig,
+  timeoutMs = 10000
+): Promise<{ data: T; engineBadge: string } | null> {
+  const isOffline =
+    typeof navigator !== 'undefined' && navigator.onLine === false;
+  if (isOffline) return null;
+
+  const geminiKey = getEffectiveGeminiKey(providerConfig);
+  if (geminiKey) {
+    const trimmedReq = (providerConfig?.modelName || '').trim();
+    const isAutoModel =
+      !trimmedReq ||
+      trimmedReq === LATEST_GEMINI_MODEL_ALIAS ||
+      trimmedReq === 'offline-edge-v1' ||
+      trimmedReq.startsWith('gemini-2.') ||
+      trimmedReq.startsWith('gemini-1.');
+    const candidates = isAutoModel
+      ? FAST_VISION_GEMINI_CANDIDATES
+      : Array.from(new Set([trimmedReq, ...FAST_VISION_GEMINI_CANDIDATES]));
+
+    for (const modelName of candidates.slice(0, 3)) {
+      try {
+        const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+          modelName
+        )}:generateContent`;
+        const generationConfig: Record<string, unknown> = {
+          temperature: 0.1,
+          maxOutputTokens: 450,
+          responseMimeType: 'application/json',
+        };
+        if (modelName === 'gemini-3-flash-preview') {
+          generationConfig.thinkingConfig = { thinkingLevel: 'MINIMAL' };
+        } else if (
+          modelName.startsWith('gemini-3.8') ||
+          modelName === 'gemini-3.5-flash' ||
+          modelName === 'gemini-3.5-flash-lite'
+        ) {
+          generationConfig.thinkingConfig = { thinkingBudget: 0 };
+        }
+
+        const resp = await withTimeout(
+          fetch(url, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'x-goog-api-key': geminiKey,
+            },
+            body: JSON.stringify({
+              systemInstruction: { parts: [{ text: systemInstruction }] },
+              contents: [{ role: 'user', parts: [{ text: prompt }] }],
+              generationConfig,
+            }),
+          }),
+          timeoutMs
+        );
+        if (resp.ok) {
+          const j = await resp.json();
+          const text = (j?.candidates?.[0]?.content?.parts?.[0]?.text || '').trim();
+          if (text) {
+            return {
+              data: parseLooseJson<T>(text),
+              engineBadge: `Gemini • ${modelName}`,
+            };
+          }
+        }
+      } catch {
+        // Try next fast Flash candidate
+      }
+    }
+  }
+
+  const openAiKey = providerConfig?.mode === 'openai' ? providerConfig.apiKey?.trim() : '';
+  if (openAiKey) {
+    try {
+      const modelName = providerConfig?.modelName?.trim() || 'gpt-4o-mini';
+      const resp = await withTimeout(
+        fetch('https://api.openai.com/v1/chat/completions', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${openAiKey}`,
+          },
+          body: JSON.stringify({
+            model: modelName,
+            temperature: 0.1,
+            max_tokens: 450,
+            response_format: { type: 'json_object' },
+            messages: [
+              { role: 'system', content: systemInstruction },
+              { role: 'user', content: prompt },
+            ],
+          }),
+        }),
+        timeoutMs
+      );
+      if (resp.ok) {
+        const j = await resp.json();
+        const text = j?.choices?.[0]?.message?.content || '';
+        if (text) {
+          return {
+            data: parseLooseJson<T>(text),
+            engineBadge: `OpenAI • ${modelName}`,
+          };
+        }
+      }
+    } catch {
+      // Fall through to Firebase AI Logic
+    }
+  }
+
+  if (firebaseAiOperational !== false) {
+    const app = getTrackDynoFirebaseApp();
+    const ai = getAI(app, { backend: new GoogleAIBackend() });
+    for (const candidateModel of FIREBASE_AI_LOGIC_CANDIDATES) {
+      try {
+        const model = getGenerativeModel(ai, {
+          model: candidateModel,
+          systemInstruction,
+          generationConfig: {
+            temperature: 0.1,
+            maxOutputTokens: 450,
+            responseMimeType: 'application/json',
+          },
+        });
+        const result = await withTimeout(model.generateContent(prompt), timeoutMs);
+        const rawText = (result.response.text() || '').trim();
+        if (rawText) {
+          const parsed = parseLooseJson<T>(rawText);
+          firebaseAiOperational = true;
+          return {
+            data: parsed,
+            engineBadge: `Firebase AI • ${candidateModel}`,
+          };
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (
+          msg.includes('config not found') ||
+          msg.includes('PERMISSION_DENIED') ||
+          msg.includes('API_KEY')
+        ) {
           firebaseAiOperational = false;
           break;
         }

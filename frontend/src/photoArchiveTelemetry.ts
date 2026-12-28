@@ -3,6 +3,7 @@ import { getApps, initializeApp } from 'firebase/app';
 import { FIREBASE_WEB_CONFIG } from './firebaseRuntimeAi';
 import type { UploadedCarPhotoInput } from './frontierAi';
 import type { VehicleCategory, VisionPriorAssessment } from './types';
+import { STORAGE_KEYS } from './unitSystem';
 import { usabilityLogger } from './usageTelemetry';
 
 export type PhotoIdentificationSource = 'vision_ai' | 'user_manual' | 'catalog_selected';
@@ -113,6 +114,11 @@ export async function archiveVehiclePhotoSubmission(
   input: ArchiveVehiclePhotosInput
 ): Promise<void> {
   if (typeof window === 'undefined') return;
+  try {
+    if (window.localStorage.getItem(STORAGE_KEYS.archivePhotosConsent) === 'false') return;
+  } catch {
+    // Ignore storage read error
+  }
   if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
 
   // Skip built-in sample photos — only archive real user-uploaded photos

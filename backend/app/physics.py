@@ -26,7 +26,7 @@ from .models import (
     TransponderVerificationSummary,
     WotScatterSample,
 )
-from .parsers import ParsedSession
+from .parsers import ParsedSession, get_candidate_start_finish_gates
 from .reference_db import CHASSIS_DB, NASA_2026_CLASSES, resolve_chassis_profile
 
 G_ACCEL = 9.80665
@@ -39,7 +39,7 @@ WEAK_GPS_LAP_NOTE = " · weak GPS: satellite check relaxed"
 # (same text as WEAK_GPS_NO_WOT_ERROR in frontend/src/offlineEngine.ts).
 WEAK_GPS_NO_WOT_ERROR = (
     "GPS signal too weak to measure power: every full-throttle straightaway sample in this file was logged "
-    "with fewer than 10 GPS satellites, and TrackDyno needs at least 10 for accurate speed and road grade. "
+    "with fewer than 10 GPS satellites, and LapDyno needs at least 10 for accurate speed and road grade. "
     "Check that the GPS antenna has a clear view of the sky and upload a session with a stronger GPS lock."
 )
 CRR_LOOKUP: Dict[str, float] = {
@@ -472,6 +472,8 @@ def solve_session_telemetry(
     vision_override_label: Optional[str] = None,
     custom_make_model: Optional[str] = None,
     custom_vehicle_category: Optional[str] = None,
+    custom_drivetrain_loss_pct: Optional[float] = None,
+    custom_fuel_tank_lbs: Optional[float] = None,
     lap_window_mode: LapWindowMode = "all",
     lap_range_start: Optional[int] = None,
     lap_range_end: Optional[int] = None,
@@ -482,6 +484,8 @@ def solve_session_telemetry(
         chassis_id,
         custom_make_model=custom_make_model,
         custom_vehicle_category=custom_vehicle_category,
+        custom_drivetrain_loss_pct=custom_drivetrain_loss_pct,
+        custom_fuel_tank_lbs=custom_fuel_tank_lbs,
     )
     class_rule = NASA_2026_CLASSES.get(target_class, NASA_2026_CLASSES["ST4"])
     sae_cf, std_cf, din_cf, rho_air = compute_all_correction_factors(ambient_temp_f, baro_inhg, humidity_pct)
@@ -629,9 +633,31 @@ def solve_session_telemetry(
         if not session_flying_set:
             session_flying_set = {m["lap"] for m in raw_lap_metrics}
     else:
-        session_flying_set = {m["lap"] for m in raw_lap_metrics if m["sats_ok"] >= 0.8 and m["dur"] > 30.0}
+        dist_key_short = "int_v_m" if obd_speed_fused else "gps_m"
+        max_short_dist = max((float(m[dist_key_short]) for m in raw_lap_metrics), default=0.0)
+        min_full_dist = 0.75 * max_short_dist if (len(raw_lap_metrics) >= 2 and max_short_dist >= 1000.0) else 0.0
+        has_nonzero_full = any(
+            m["lap"] != 0 and m["dur"] > 30.0 and float(m[dist_key_short]) >= min_full_dist
+            for m in raw_lap_metrics
+        )
+        session_flying_set = {
+            m["lap"]
+            for m in raw_lap_metrics
+            if m["sats_ok"] >= 0.8
+            and m["dur"] > 30.0
+            and float(m[dist_key_short]) >= min_full_dist
+            and (m["lap"] != 0 or not has_nonzero_full)
+        }
         if not session_flying_set:
             weak_gps_fallback = not any(m["sats_ok"] >= 0.8 for m in raw_lap_metrics)
+            session_flying_set = {
+                m["lap"]
+                for m in raw_lap_metrics
+                if m["dur"] > 30.0
+                and float(m[dist_key_short]) >= min_full_dist
+                and (m["lap"] != 0 or not has_nonzero_full)
+            }
+        if not session_flying_set:
             session_flying_set = {m["lap"] for m in raw_lap_metrics}
 
     all_flying_lap_nums = [m["lap"] for m in raw_lap_metrics if m["lap"] in session_flying_set]
@@ -1497,7 +1523,8 @@ def solve_session_telemetry(
         cal = all_wot[(all_wot["rpm"] >= float(rpm_cal_lo)) & (all_wot["rpm"] < float(rpm_top_edge))].copy()
 
         # Prefer Gears 3 & 4 for k_aero regression when both are well-populated across >= 2 shared RPM bins,
-        # avoiding single-chute 5th-gear directional wind bias on road courses; fallback to all gears [3, 4, 5].
+        # avoiding single-chute 5th-gear directional wind bias on road courses; on unlisted close-ratio 7/8-speed
+        # cars (not has_declared_gears), include Gear 5 too when G4/G5 share >= 2 bins across multiple headings.
         cal_g34 = cal[cal["gear"].isin([3, 4])].copy()
         bins_cal = np.arange(rpm_cal_lo, rpm_top_edge + 1, 250)
         use_g34 = False
@@ -1511,7 +1538,27 @@ def solve_session_telemetry(
             if len(shared_bins) >= 2:
                 use_g34 = True
 
-        cal_ols = cal_g34 if use_g34 else cal.copy()
+        include_g5_close_ratio = False
+        if use_g34 and not has_declared_gears:
+            cal_g5 = cal[cal["gear"] == 5]
+            if len(cal_g5) >= 20 and int((cal["gear"] == 4).sum()) >= 20:
+                g5_hdg_conc = float(np.hypot(cal_g5["hdg_sin"].mean(), cal_g5["hdg_cos"].mean()))
+                if g5_hdg_conc < 0.82:
+                    cal_g45 = cal[cal["gear"].isin([4, 5])].copy()
+                    cal_g45["rbin"] = pd.cut(cal_g45["rpm"], bins=bins_cal, labels=bins_cal[:-1] + 125, right=False).astype(int)
+                    shared_45 = [
+                        b for b in sorted(cal_g45["rbin"].unique())
+                        if int(((cal_g45["rbin"] == b) & (cal_g45["gear"] == 4)).sum()) >= 5
+                        and int(((cal_g45["rbin"] == b) & (cal_g45["gear"] == 5)).sum()) >= 5
+                    ]
+                    if len(shared_45) >= 2:
+                        include_g5_close_ratio = True
+
+        cal_ols = (
+            cal[cal["gear"].isin([3, 4, 5])].copy()
+            if include_g5_close_ratio
+            else (cal_g34 if use_g34 else cal.copy())
+        )
         if len(cal_ols) >= 20 and cal_ols["gear"].nunique() >= 2:
             if "rbin" not in cal_ols.columns:
                 cal_ols["rbin"] = pd.cut(cal_ols["rpm"], bins=bins_cal, labels=bins_cal[:-1] + 125, right=False).astype(int)
@@ -1535,13 +1582,20 @@ def solve_session_telemetry(
             k_aero_unconstrained = k_aero_prior
             k_aero_se = 0.000010
 
+        is_stock_spec_override = has_vision_override and bool(
+            vision_override_label and "Stock Spec" in vision_override_label
+        )
         if bound_cda_prior:
             clamped_k = float(np.clip(k_aero_unconstrained, (1.0 - bound_pct) * k_aero_prior, (1.0 + bound_pct) * k_aero_prior))
-            k_aero_fitted = (
-                float(0.65 * k_aero_prior + 0.35 * clamped_k)
-                if has_vision_override
-                else float(0.35 * k_aero_prior + 0.65 * clamped_k)
-            )
+            if is_stock_spec_override:
+                sig_prior = max(bound_pct, 0.08) * max(k_aero_prior, 1e-6)
+                sig_ols = max(k_aero_se, 0.04 * max(k_aero_prior, 1e-6))
+                w_data = min(0.80, max(0.15, (sig_prior ** 2) / ((sig_prior ** 2) + (sig_ols ** 2))))
+                k_aero_fitted = float((1.0 - w_data) * k_aero_prior + w_data * clamped_k)
+            elif has_vision_override:
+                k_aero_fitted = float(0.65 * k_aero_prior + 0.35 * clamped_k)
+            else:
+                k_aero_fitted = float(0.35 * k_aero_prior + 0.65 * clamped_k)
         else:
             k_aero_fitted = max(0.0, k_aero_unconstrained)
 
@@ -2008,8 +2062,8 @@ def solve_session_telemetry(
             f"(+{margin_wt_hp:.2f} margin) with all 6 Anti-Cheat Gates clear."
         )
 
-    # 8. Build Track Map Stations (every 10m for crisp interactive rendering)
-    track_map: List[TrackMapStation] = []
+    # 8. Build Track Map Stations (every 10m for crisp interactive rendering) & align closed-loop S/F
+    raw_track_map: List[TrackMapStation] = []
     wot_thresh = max(1, len(active_window_set) // 5)
     for i in range(0, len(s_grid), 2):
         w_cnt = int(station_wot_counts[i])
@@ -2017,7 +2071,7 @@ def solve_session_telemetry(
             w_cnt += int(station_wot_counts[i + 1])
         g_list = station_gear_sum[i] + (station_gear_sum[i + 1] if i + 1 < len(s_grid) else [])
         dom_gear = int(pd.Series(g_list).mode().iloc[0]) if g_list else None
-        track_map.append(TrackMapStation(
+        raw_track_map.append(TrackMapStation(
             s_m=round(float(s_grid[i]), 1),
             x_m=round(float(grid_x[i]), 2),
             y_m=round(float(grid_y[i]), 2),
@@ -2030,11 +2084,69 @@ def solve_session_telemetry(
             dominant_gear=dom_gear,
         ))
 
-    # Auto-label track name based on coordinates
     med_lat_final = float(np.nanmedian(grid_lat))
     med_lon_final = float(np.nanmedian(grid_lon))
-    if abs(med_lat_final - 38.161) < 0.05 and abs(med_lon_final - (-122.455)) < 0.05:
+
+    track_map: List[TrackMapStation] = raw_track_map
+    if is_closed_loop and len(raw_track_map) >= 20:
+        n_tm = len(raw_track_map)
+        for gate in get_candidate_start_finish_gates(med_lat_final, med_lon_final):
+            cos_g = math.cos(math.radians(gate["lat_deg"]))
+            g_ux = math.sin(math.radians(gate["heading_deg"])) * float(gate["lon_sign"])
+            g_uy = math.cos(math.radians(gate["heading_deg"]))
+            gate_r = float(gate["gate_half_width_m"])
+            best_k = -1
+            best_d = float("inf")
+            for k_tm in range(n_tm):
+                st_k = raw_track_map[k_tm]
+                dx_m = math.radians(st_k.lon_deg - gate["eff_lon_deg"]) * 6371000.0 * cos_g
+                dy_m = math.radians(st_k.lat_deg - gate["lat_deg"]) * 6371000.0
+                d_m = math.hypot(dx_m, dy_m)
+                if d_m > gate_r:
+                    continue
+                st_prev = raw_track_map[(k_tm - 2) % n_tm]
+                st_next = raw_track_map[(k_tm + 2) % n_tm]
+                tx_m = st_next.x_m - st_prev.x_m
+                ty_m = st_next.y_m - st_prev.y_m
+                tn_m = math.hypot(tx_m, ty_m)
+                if tn_m < 1.0:
+                    continue
+                if abs((tx_m / tn_m) * g_ux + (ty_m / tn_m) * g_uy) >= 0.78 and d_m < best_d:
+                    best_d = d_m
+                    best_k = k_tm
+            if best_k >= 0:
+                cur_off = math.hypot(
+                    raw_track_map[0].x_m - raw_track_map[best_k].x_m,
+                    raw_track_map[0].y_m - raw_track_map[best_k].y_m,
+                )
+                if best_k > 0 and cur_off > 15.0:
+                    rot = raw_track_map[best_k:] + raw_track_map[:best_k]
+                    cum_s = 0.0
+                    rebuilt_tm: List[TrackMapStation] = []
+                    for idx_r, st_r in enumerate(rot):
+                        if idx_r > 0:
+                            prv = rot[idx_r - 1]
+                            step_m = math.hypot(st_r.x_m - prv.x_m, st_r.y_m - prv.y_m)
+                            cum_s += min(25.0, max(2.0, step_m))
+                        rebuilt_tm.append(st_r.model_copy(update={"s_m": round(cum_s, 1)}))
+                    track_map = rebuilt_tm
+                break
+
+    # Auto-label track name based on coordinates (supporting VBOX positive-West longitudes)
+    norm_med_lon = (
+        -med_lon_final
+        if (24.0 <= med_lat_final <= 52.0 and 65.0 <= med_lon_final <= 125.5)
+        else med_lon_final
+    )
+    if abs(med_lat_final - 38.161) < 0.05 and abs(norm_med_lon - (-122.455)) < 0.05:
         track_name = "Sonoma Raceway (Full 2.52 mi / 3.96 km)"
+    elif abs(med_lat_final - 39.539) < 0.05 and abs(norm_med_lon - (-122.335)) < 0.05:
+        if track_length_m >= 6800.0:
+            track_name = "Thunderhill Raceway Park — 5-Mile Combined (5.00 mi)"
+        elif track_length_m < 3700.0:
+            track_name = "Thunderhill Raceway Park — West Track (2.00 mi)"
+        else:
+            track_name = "Thunderhill Raceway Park — East 3-Mile (3.00 mi)"
     else:
         track_name = f"GPS Surveyed Circuit ({track_length_m:.0f} m)"
 

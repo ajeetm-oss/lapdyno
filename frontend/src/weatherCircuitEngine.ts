@@ -1,12 +1,16 @@
 import { unzipSync } from 'fflate';
 import { computeAllCorrectionFactors } from './exportDynoCsv';
 import { generateRuntimeJson } from './firebaseRuntimeAi';
+import {
+  extractBinaryGeoAndTimestamp,
+  isSupportedBinaryTelemetryBytes,
+} from './nativeBinaryParsers';
 import type {
   ChannelOverrideSpec,
   CircuitWeatherRecognition,
   FrontierProviderConfig,
+  TrackMapStation,
 } from './types';
-import { extractXrkGeoAndTimestamp, isXrkOrXrzBytes } from './xrkParser';
 
 export interface MotorsportCircuitSpec {
   id: string;
@@ -61,7 +65,7 @@ export const MOTORSPORT_CIRCUITS: MotorsportCircuitSpec[] = [
     configs: [
       { minM: 6800, maxM: 9000, label: '5-Mile Combined (5.00 mi)' },
       { minM: 4200, maxM: 5400, label: 'East Bypass / Cyclone (3.00 mi)' },
-      { minM: 2700, maxM: 3600, label: 'West Track (2.00 mi)' },
+      { minM: 2350, maxM: 3600, label: 'West Track (2.00 mi)' },
     ],
     typicalTempF: 76,
     typicalHumidityPct: 32,
@@ -632,8 +636,12 @@ export function recognizeCircuitByCoords(
   let nearest: MotorsportCircuitSpec | null = null;
   let bestDist = Infinity;
 
+  const vboxPosWest =
+    latDeg >= 24.0 && latDeg <= 52.0 && lonDeg >= 65.0 && lonDeg <= 125.5;
+  const normLonDeg = vboxPosWest ? -lonDeg : lonDeg;
+
   for (const c of MOTORSPORT_CIRCUITS) {
-    const d = haversineKm(latDeg, lonDeg, c.lat, c.lon);
+    const d = haversineKm(latDeg, normLonDeg, c.lat, c.lon);
     if (d < bestDist) {
       bestDist = d;
       nearest = c;
@@ -642,7 +650,15 @@ export function recognizeCircuitByCoords(
 
   if (nearest && bestDist <= nearest.radiusKm) {
     let configLabel = nearest.defaultConfig;
-    if (trackLengthM && nearest.configs) {
+    if (nearest.id === 'thunderhill') {
+      if (trackLengthM && trackLengthM >= 6800) {
+        configLabel = '5-Mile Combined (5.00 mi)';
+      } else if (normLonDeg < -122.3372 && (!trackLengthM || trackLengthM <= 3750)) {
+        configLabel = 'West Track (2.00 mi)';
+      } else {
+        configLabel = 'East Bypass / Cyclone (3.00 mi)';
+      }
+    } else if (trackLengthM && nearest.configs) {
       const matched = nearest.configs.find(
         (cfg) => trackLengthM >= cfg.minM && trackLengthM <= cfg.maxM
       );
@@ -673,7 +689,7 @@ function evalSaeJ1349(
   return computeAllCorrectionFactors(ambientTempF, baroInhg, humidityPct);
 }
 
-const WEATHER_SUPPORTED_EXT_RE = /\.(csv|vbo|tsv|msl|txt|xrk|xrz)$/i;
+const WEATHER_SUPPORTED_EXT_RE = /\.(csv|vbo|tsv|msl|txt|log|xrk|xrz|zrk|ld|ibt)$/i;
 
 function trimUtf8SliceTail(bytes: Uint8Array): Uint8Array {
   const len = bytes.length;
@@ -2396,8 +2412,165 @@ async function resolveUnknownCircuitViaAiOrGeocode(
   return null;
 }
 
-function sleepMs(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+export interface CircuitStartFinishGate {
+  id: string;
+  circuitId: string;
+  label: string;
+  latDeg: number;
+  lonDeg: number;
+  headingDeg: number;
+  gateHalfWidthM: number;
+}
+
+/**
+ * High-precision WGS84 Start/Finish line coordinates & straightaway headings (degrees clockwise from true North).
+ * Ordered so Thunderhill East / 5-Mile Main Pit Straight takes priority on 5-Mile Combined sessions while
+ * standalone Thunderhill West 2-Mile sessions match West Pit Straight cleanly.
+ */
+export const CIRCUIT_START_FINISH_GATES: CircuitStartFinishGate[] = [
+  {
+    id: 'thunderhill_east',
+    circuitId: 'thunderhill',
+    label: 'Thunderhill East / 5-Mile Start/Finish',
+    latDeg: 39.5384764,
+    lonDeg: -122.3311785,
+    headingDeg: 179.6,
+    gateHalfWidthM: 34.0,
+  },
+  {
+    id: 'thunderhill_west',
+    circuitId: 'thunderhill',
+    label: 'Thunderhill West Start/Finish',
+    latDeg: 39.5374544,
+    lonDeg: -122.3387965,
+    headingDeg: 353.3,
+    gateHalfWidthM: 34.0,
+  },
+  {
+    id: 'sonoma_main',
+    circuitId: 'sonoma',
+    label: 'Sonoma Raceway Start/Finish',
+    latDeg: 38.16151,
+    lonDeg: -122.454711,
+    headingDeg: 307.4,
+    gateHalfWidthM: 34.0,
+  },
+  {
+    id: 'laguna_seca_main',
+    circuitId: 'laguna_seca',
+    label: 'Laguna Seca Start/Finish',
+    latDeg: 36.5864582,
+    lonDeg: -121.7566371,
+    headingDeg: 22.0,
+    gateHalfWidthM: 34.0,
+  },
+];
+
+export interface ResolvedCircuitStartFinishGate extends CircuitStartFinishGate {
+  effLonDeg: number;
+  lonSign: number;
+}
+
+export function getCandidateStartFinishGates(
+  medLatDeg: number,
+  medLonDeg: number
+): ResolvedCircuitStartFinishGate[] {
+  if (!Number.isFinite(medLatDeg) || !Number.isFinite(medLonDeg)) return [];
+  const vboxPosWest =
+    medLatDeg >= 24.0 && medLatDeg <= 52.0 && medLonDeg >= 65.0 && medLonDeg <= 125.5;
+  const normLon = vboxPosWest ? -medLonDeg : medLonDeg;
+  const lonSign = vboxPosWest ? -1.0 : 1.0;
+  const cosLat = Math.cos((medLatDeg * Math.PI) / 180.0);
+  return CIRCUIT_START_FINISH_GATES.filter((g) => {
+    const dyM = (g.latDeg - medLatDeg) * 111320.0;
+    const dxM = (g.lonDeg - normLon) * 111320.0 * cosLat;
+    return Math.hypot(dxM, dyM) <= 6000.0;
+  }).map((g) => ({
+    ...g,
+    effLonDeg: vboxPosWest ? -g.lonDeg : g.lonDeg,
+    lonSign,
+  }));
+}
+
+/**
+ * Cyclically rotate a closed-loop TrackMapStation[] array so index 0 (s_m = 0, where "S/F" is rendered)
+ * aligns with the circuit's real-world Start/Finish straightaway gate (e.g. Thunderhill East/5-Mile or West).
+ */
+export function alignClosedLoopTrackMapToStartFinish(
+  stations: TrackMapStation[]
+): TrackMapStation[] {
+  const n = stations.length;
+  if (n < 20) return stations;
+  const endGapM = Math.hypot(
+    stations[n - 1].x_m - stations[0].x_m,
+    stations[n - 1].y_m - stations[0].y_m
+  );
+  if (endGapM > 120.0) return stations;
+
+  const validCoords = stations.filter(
+    (s) => Number.isFinite(s.lat_deg) && Number.isFinite(s.lon_deg) && Math.abs(s.lat_deg) > 0.1
+  );
+  if (validCoords.length < 20) return stations;
+
+  const medLat = medianNum(validCoords.map((s) => s.lat_deg));
+  const medLon = medianNum(validCoords.map((s) => s.lon_deg));
+  const candidates = getCandidateStartFinishGates(medLat, medLon);
+  if (candidates.length === 0) return stations;
+
+  const deg2Rad = Math.PI / 180.0;
+  for (const gate of candidates) {
+    const cosGate = Math.cos(gate.latDeg * deg2Rad);
+    const gateUx = Math.sin(gate.headingDeg * deg2Rad) * gate.lonSign;
+    const gateUy = Math.cos(gate.headingDeg * deg2Rad);
+
+    let bestK = -1;
+    let bestDistM = Infinity;
+    for (let k = 0; k < n; k++) {
+      const st = stations[k];
+      if (!Number.isFinite(st.lat_deg) || !Number.isFinite(st.lon_deg)) continue;
+      const dxM = (st.lon_deg - gate.effLonDeg) * deg2Rad * 6371000.0 * cosGate;
+      const dyM = (st.lat_deg - gate.latDeg) * deg2Rad * 6371000.0;
+      const distM = Math.hypot(dxM, dyM);
+      if (distM > gate.gateHalfWidthM) continue;
+
+      const kPrev = (k - 2 + n) % n;
+      const kNext = (k + 2) % n;
+      const tx = stations[kNext].x_m - stations[kPrev].x_m;
+      const ty = stations[kNext].y_m - stations[kPrev].y_m;
+      const tNorm = Math.hypot(tx, ty);
+      if (tNorm < 1.0) continue;
+      const align = Math.abs((tx / tNorm) * gateUx + (ty / tNorm) * gateUy);
+      if (align >= 0.78 && distM < bestDistM) {
+        bestDistM = distM;
+        bestK = k;
+      }
+    }
+
+    if (bestK >= 0) {
+      const curOffsetM = Math.hypot(
+        stations[0].x_m - stations[bestK].x_m,
+        stations[0].y_m - stations[bestK].y_m
+      );
+      if (bestK === 0 || curOffsetM <= 15.0) {
+        return stations;
+      }
+      const rotatedRaw = [...stations.slice(bestK), ...stations.slice(0, bestK)];
+      let cumS = 0.0;
+      return rotatedRaw.map((st, idx) => {
+        if (idx > 0) {
+          const prev = rotatedRaw[idx - 1];
+          const step = Math.hypot(st.x_m - prev.x_m, st.y_m - prev.y_m);
+          cumS += Math.min(25.0, Math.max(2.0, step));
+        }
+        return {
+          ...st,
+          s_m: Number(cumS.toFixed(1)),
+        };
+      });
+    }
+  }
+
+  return stations;
 }
 
 async function buildRecognitionFromGeo(
@@ -2406,9 +2579,6 @@ async function buildRecognitionFromGeo(
   providerConfig?: FrontierProviderConfig,
   opts?: { telemetryOmitsDate?: boolean; sessionDateOverride?: string | null }
 ): Promise<CircuitWeatherRecognition> {
-  const tStart = performance.now();
-  const minPaceMs = Math.round(410 + Math.random() * 290);
-
   const matched = recognizeCircuitByCoords(geo.latDeg, geo.lonDeg, trackLengthM);
   const prelimElevM = Math.max(
     0,
@@ -2558,11 +2728,6 @@ async function buildRecognitionFromGeo(
 
   const { saeCf, stdCf, dinCf, rhoAir } = evalSaeJ1349(ambientTempF, baroInhg, humidityPct);
 
-  const elapsed = performance.now() - tStart;
-  if (elapsed < minPaceMs) {
-    await sleepMs(minPaceMs - elapsed);
-  }
-
   return {
     circuit_id: matched.spec?.id ?? 'custom_gps',
     circuit_name: circuitName,
@@ -2676,30 +2841,54 @@ export async function recognizeWeatherAndCircuitFromFile(
 
     if (file.name.toLowerCase().endsWith('.zip')) {
       const unzipped = unzipSync(buf);
-      const entries = Object.entries(unzipped)
-        .filter(([name]) => {
+      const summaryNames = new Set([
+        'laptimerdb.csv',
+        'laptimercardb.csv',
+        'laptimertrackdb.csv',
+        'laptimereventdb.csv',
+        'session_summary.csv',
+        'lap_summary.csv',
+      ]);
+      let entries = Object.entries(unzipped)
+        .filter(([name, bytes]) => {
           const base = name.split('/').pop() || name;
           return (
             !name.endsWith('/') &&
             !name.includes('__MACOSX') &&
             !base.startsWith('.') &&
             !base.startsWith('__') &&
+            bytes.length > 0 &&
             WEATHER_SUPPORTED_EXT_RE.test(base)
           );
         })
         .sort(([a], [b]) => a.localeCompare(b, undefined, { numeric: true }));
+      if (entries.length > 1) {
+        const nonSummary = entries.filter(
+          ([name]) => !summaryNames.has((name.split('/').pop() || name).toLowerCase())
+        );
+        if (nonSummary.length > 0) entries = nonSummary;
+        const nonSidecarTxt = entries.filter(([name, bytes]) => {
+          const lowBase = (name.split('/').pop() || name).toLowerCase();
+          if (!lowBase.endsWith('.txt')) return true;
+          if (bytes.length < 48) return false;
+          return !/^(readme|license|copying|changelog|notes?|info|manifest|summary|vehicle)(\b|_|-|\.)/i.test(
+            lowBase
+          );
+        });
+        if (nonSidecarTxt.length > 0) entries = nonSidecarTxt;
+      }
       if (entries.length === 0) return null;
       const pick = entries[Math.floor(entries.length / 2)];
       entryName = pick[0];
       targetBytes = pick[1];
     }
 
-    if (isXrkOrXrzBytes(targetBytes, entryName)) {
-      const xrkGeo = extractXrkGeoAndTimestamp(targetBytes, entryName);
-      if (!xrkGeo) return null;
+    if (isSupportedBinaryTelemetryBytes(targetBytes, entryName)) {
+      const binGeo = extractBinaryGeoAndTimestamp(targetBytes, entryName);
+      if (!binGeo) return null;
       const baseGeo: ExtractedSessionGeo = {
-        ...xrkGeo,
-        timestampPrecision: xrkGeo.utcTimestampIso ? 'exact_telemetry' : 'climatology_no_date',
+        ...binGeo,
+        timestampPrecision: binGeo.utcTimestampIso ? 'exact_telemetry' : 'climatology_no_date',
       };
       const { effectiveGeo, telemetryOmitsDate, cleanDateOverride } = applySessionDateOverrideToGeo(
         baseGeo,

@@ -5,6 +5,21 @@
       "collectionGroup": "usability_batches",
       "fieldPath": "events",
       "indexes": []
+    },
+    {
+      "collectionGroup": "user_feedback",
+      "fieldPath": "message",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "user_feedback",
+      "fieldPath": "context_summary",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "user_feedback",
+      "fieldPath": "user_agent_short",
+      "indexes": []
     }
   ]
 }

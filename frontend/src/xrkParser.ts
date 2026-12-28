@@ -1,4 +1,4 @@
-import { inflateSync, unzlibSync } from 'fflate';
+import { gunzipSync, inflateSync, unzipSync, unzlibSync } from 'fflate';
 
 /**
  * Native client-side binary parser for AiM RaceStudio 2/3 .XRK and zlib-compressed .XRZ logs.
@@ -127,7 +127,7 @@ function nullTermStr(buf: Uint8Array, start: number, end: number): string {
 }
 
 export function hasXrkMagic(buf: Uint8Array): boolean {
-  const limit = Math.min(buf.length, 64);
+  const limit = Math.min(buf.length, 512);
   for (let idx = 0; idx + 12 <= buf.length && idx < limit; idx++) {
     if (buf[idx] === 0x3c && buf[idx + 1] === 0x68 && buf[idx + 11] === 0x3e) {
       let validTok = true;
@@ -152,16 +152,72 @@ export function looksLikeZlib(buf: Uint8Array): boolean {
   return (((b0 << 8) | b1) % 31) === 0;
 }
 
+export function looksLikeGzip(buf: Uint8Array): boolean {
+  return buf.length >= 18 && buf[0] === 0x1f && buf[1] === 0x8b && buf[2] === 0x08;
+}
+
+export function looksLikePkZip(buf: Uint8Array): boolean {
+  return (
+    buf.length >= 4 &&
+    buf[0] === 0x50 &&
+    buf[1] === 0x4b &&
+    (buf[2] === 0x03 || buf[2] === 0x05 || buf[2] === 0x07)
+  );
+}
+
 export function decompressXrzIfNeeded(
   rawBytes: Uint8Array,
-  filename = ''
+  filename = '',
+  depth = 0
 ): { data: Uint8Array; wasCompressed: boolean } {
   if (hasXrkMagic(rawBytes)) {
     return { data: rawBytes, wasCompressed: false };
   }
 
   const lowerName = filename.toLowerCase();
-  if (looksLikeZlib(rawBytes) || lowerName.endsWith('.xrz')) {
+  const isAimCompressedExt = lowerName.endsWith('.xrz') || lowerName.endsWith('.zrk');
+
+  if (depth < 2 && looksLikePkZip(rawBytes)) {
+    try {
+      const unzipped = unzipSync(rawBytes);
+      const entries = Object.entries(unzipped).filter(([entryPath, eb]) => {
+        const base = (entryPath.split('/').pop() || entryPath).trim();
+        return (
+          !entryPath.endsWith('/') &&
+          !entryPath.includes('__MACOSX') &&
+          Boolean(base) &&
+          !base.startsWith('.') &&
+          !base.startsWith('__') &&
+          eb.length > 0
+        );
+      });
+      for (const [entryPath, entryBytes] of entries) {
+        try {
+          const inner = decompressXrzIfNeeded(entryBytes, entryPath, depth + 1);
+          if (hasXrkMagic(inner.data)) {
+            return { data: inner.data, wasCompressed: true };
+          }
+        } catch {
+          // Continue checking remaining entries
+        }
+      }
+    } catch {
+      // Fall through to stream decompressors
+    }
+  }
+
+  if (looksLikeGzip(rawBytes)) {
+    try {
+      const decompGz = gunzipSync(rawBytes);
+      if (hasXrkMagic(decompGz)) {
+        return { data: decompGz, wasCompressed: true };
+      }
+    } catch {
+      // Fall through
+    }
+  }
+
+  if (looksLikeZlib(rawBytes) || isAimCompressedExt || lowerName.endsWith('.xrk')) {
     try {
       const decomp = unzlibSync(rawBytes);
       if (hasXrkMagic(decomp)) {
@@ -188,9 +244,9 @@ export function decompressXrzIfNeeded(
     } catch {
       // Ignore
     }
-    if (lowerName.endsWith('.xrz')) {
+    if (isAimCompressedExt) {
       throw new Error(
-        `File '${filename}' could not be decompressed as a valid AiM .XRZ telemetry archive.`
+        `File '${filename}' could not be decompressed as a valid AiM .XRZ/.ZRK telemetry archive.`
       );
     }
   }
@@ -200,11 +256,18 @@ export function decompressXrzIfNeeded(
 
 export function isXrkOrXrzBytes(rawBytes: Uint8Array, filename = ''): boolean {
   const lowerName = filename.toLowerCase();
-  if (lowerName.endsWith('.xrk') || lowerName.endsWith('.xrz')) {
+  if (lowerName.endsWith('.xrk') || lowerName.endsWith('.xrz') || lowerName.endsWith('.zrk')) {
     return true;
   }
   if (hasXrkMagic(rawBytes)) {
     return true;
+  }
+  if (looksLikeGzip(rawBytes)) {
+    try {
+      return hasXrkMagic(gunzipSync(rawBytes));
+    } catch {
+      return false;
+    }
   }
   if (looksLikeZlib(rawBytes)) {
     try {
@@ -573,12 +636,14 @@ export function parseXrkBytes(rawBytes: Uint8Array, filename = ''): XrkParseOutp
   const { data, wasCompressed } = decompressXrzIfNeeded(rawBytes, filename);
   if (!hasXrkMagic(data)) {
     throw new Error(
-      `File '${filename || 'telemetry.xrk'}' is not a valid AiM .XRK/.XRZ binary telemetry log.`
+      `File '${filename || 'telemetry.xrk'}' is not a valid AiM .XRK/.XRZ/.ZRK binary telemetry log.`
     );
   }
 
-  const platform =
-    wasCompressed || filename.toLowerCase().endsWith('.xrz')
+  const lowerFname = filename.toLowerCase();
+  const platform = lowerFname.endsWith('.zrk')
+    ? 'AiM RaceStudio 3 (.ZRK)'
+    : wasCompressed || lowerFname.endsWith('.xrz')
       ? 'AiM RaceStudio 3 (.XRZ)'
       : 'AiM RaceStudio 3 (.XRK)';
 

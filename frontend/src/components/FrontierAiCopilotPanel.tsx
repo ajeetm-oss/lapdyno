@@ -12,9 +12,11 @@ import {
   Loader2,
   RefreshCw,
   RotateCcw,
+  Search,
   ShieldAlert,
   ShieldCheck,
   Sliders,
+  Sparkles,
   Trash2,
   Upload,
   X,
@@ -27,8 +29,18 @@ import {
   runZeroShotChannelMapper,
 } from '../frontierAi';
 import { archiveVehiclePhotoSubmission } from '../photoArchiveTelemetry';
+import { useAppPreferences } from '../preferencesContext';
 import { createObfuscatedCustomEcuDemoFile } from '../offlineEngine';
 import { SAMPLE_IMPOUND_PHOTOS, type SampleImpoundPhoto } from '../sampleImpoundPhotos';
+import {
+  buildStockSpecOverrideLabel,
+  computeEffectiveStockCdaM2,
+  DEFAULT_DRIVER_GEAR_WEIGHT_LBS,
+  HPDE_OPEN_WINDOWS_DELTA_CDA_M2,
+  lookupStockVehicleSpecs,
+  STOCK_SPEC_CDA_BOUND_PCT,
+} from '../stockSpecLookup';
+import type { ApplyVisionPriorOptions } from './PreRunPhotoAeroCard';
 import type {
   ChannelOverrideSpec,
   ChassisProfile,
@@ -55,11 +67,7 @@ interface FrontierAiCopilotPanelProps {
   onChangeVisionAssessment: (next: VisionPriorAssessment | null) => void;
   zeroShotSchema: ZeroShotSchemaResult | null;
   onChangeZeroShotSchema: (next: ZeroShotSchemaResult | null) => void;
-  onApplyVisionPrior: (opts: {
-    cdaOverrideM2: number;
-    cdaBoundPct: number;
-    label: string;
-  }) => void;
+  onApplyVisionPrior: (opts: ApplyVisionPriorOptions) => void;
   onClearVisionPrior: () => void;
   onStageCustomDemoFile: (file: File) => Promise<void>;
   onApplyChannelOverrides: (overrides: Record<string, ChannelOverrideSpec>) => void;
@@ -75,17 +83,17 @@ interface PhotoInputItem {
 }
 
 // ---------------------------------------------------------------------------
-// Custom Column Mapper: the 4 channels the solver cannot run without (labels match
-// checkStagedTelemetryReadiness), plus the unit choices that BOTH the TS offline engine and
-// the Python parsers convert for each canonical channel.
+// Custom Column Mapper: GPS-Only WHP Mode only strictly requires Speed + GPS Lat/Lon;
+// Engine Speed (RPM) is surfaced prominently at the top as Recommended (unlocks Torque & Gears).
 // ---------------------------------------------------------------------------
-const REQUIRED_MAPPER_CHANNELS: { key: string; label: string; unit: string }[] = [
+const CORE_MAPPER_CHANNELS: { key: string; label: string; unit: string; required: boolean }[] = [
   // '' = Auto: the engines check the speed unit against the GPS track when the file is run.
-  { key: 'velocity_kmh', label: 'Ground Speed', unit: '' },
-  { key: 'rpm', label: 'Engine Speed (RPM)', unit: 'rpm' },
-  { key: 'lat_deg', label: 'GPS Latitude', unit: 'deg' },
-  { key: 'lon_deg', label: 'GPS Longitude', unit: 'deg' },
+  { key: 'velocity_kmh', label: 'Ground Speed', unit: '', required: true },
+  { key: 'lat_deg', label: 'GPS Latitude', unit: 'deg', required: true },
+  { key: 'lon_deg', label: 'GPS Longitude', unit: 'deg', required: true },
+  { key: 'rpm', label: 'Engine Speed (RPM — optional for GPS-Only WHP)', unit: 'rpm', required: false },
 ];
+const REQUIRED_MAPPER_CHANNELS = CORE_MAPPER_CHANNELS.filter((c) => c.required);
 const REQUIRED_MAPPER_KEYS = new Set(REQUIRED_MAPPER_CHANNELS.map((c) => c.key));
 
 const MAPPER_UNIT_OPTIONS: Record<string, string[]> = {
@@ -108,7 +116,7 @@ const MAPPER_UNIT_LABELS: Record<string, string> = {
 };
 
 const mapperChannelLabel = (m: ZeroShotChannelMapItem): string =>
-  REQUIRED_MAPPER_CHANNELS.find((c) => c.key === m.canonical_key)?.label ?? m.canonical_label;
+  CORE_MAPPER_CHANNELS.find((c) => c.key === m.canonical_key)?.label ?? m.canonical_label;
 
 /** Unit choices for a row; always includes the currently detected unit so the select never shows blank. */
 const mapperUnitOptions = (m: ZeroShotChannelMapItem): string[] => {
@@ -118,9 +126,9 @@ const mapperUnitOptions = (m: ZeroShotChannelMapItem): string[] => {
   return base.length > 0 ? base : current ? [current] : [];
 };
 
-/** Guarantees a selectable row for every required channel (cloud analyzers may omit unmapped ones). */
+/** Guarantees a selectable row for every core channel (Speed, Lat, Lon, and optional RPM). */
 const withRequiredMapperRows = (mappings: ZeroShotChannelMapItem[]): ZeroShotChannelMapItem[] => {
-  const synthesized = REQUIRED_MAPPER_CHANNELS.filter(
+  const synthesized = CORE_MAPPER_CHANNELS.filter(
     (c) => !mappings.some((m) => m.canonical_key === c.key)
   ).map<ZeroShotChannelMapItem>((c) => ({
     canonical_key: c.key,
@@ -128,7 +136,9 @@ const withRequiredMapperRows = (mappings: ZeroShotChannelMapItem[]): ZeroShotCha
     source_column: null,
     inferred_unit: c.unit,
     confidence_pct: 0,
-    rationale: `Required — select ${c.label} column`,
+    rationale: c.required
+      ? `Required — select ${c.label} column`
+      : 'Recommended for Wheel Torque & Gears (leave blank for 10+ Hz GPS-Only WHP)',
   }));
   return synthesized.length > 0 ? [...synthesized, ...mappings] : mappings;
 };
@@ -185,13 +195,71 @@ export const FrontierAiCopilotPanel: React.FC<FrontierAiCopilotPanelProps> = ({
   onApplyChannelOverrides,
   onClearChannelOverrides,
 }) => {
+  const { archivePhotosConsent, setArchivePhotosConsent } = useAppPreferences();
   const photoInputRef = useRef<HTMLInputElement | null>(null);
   const lastAnalyzedChassisIdRef = useRef<string>(selectedChassis.id);
-  const [photos, setPhotos] = useState<PhotoInputItem[]>([]);
+  const [showAdvancedAiSettings, setShowAdvancedAiSettings] = useState(false);
+  const [photos, setPhotos] = useState<PhotoInputItem[]>(() =>
+    (visionAssessment?.photo_thumbnails || []).map((dataUrl, i) => ({
+      id: `seeded_photo_${i}`,
+      label: visionAssessment?.photo_viewpoints?.[i]?.photo_name || `Photo ${i + 1}`,
+      dataUrl,
+    }))
+  );
   const [isDraggingPhoto, setIsDraggingPhoto] = useState(false);
   const [isBusyVision, setIsBusyVision] = useState(false);
   const [isBusyMapper, setIsBusyMapper] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
+
+  // Quick Stock Car Override & Baseline Lookup (never requires manual numerical Cd·A entry)
+  const [quickCarQuery, setQuickCarQuery] = useState<string>(
+    params.custom_make_model || (params.chassis_id === 'other' ? '' : selectedChassis.make_model)
+  );
+  const [quickDriverLbsText, setQuickDriverLbsText] = useState<string>(
+    String(DEFAULT_DRIVER_GEAR_WEIGHT_LBS)
+  );
+  const [quickWindowsDown, setQuickWindowsDown] = useState<boolean>(true);
+  const [isLookingUpQuickSpec, setIsLookingUpQuickSpec] = useState<boolean>(false);
+  const [quickSpecStatus, setQuickSpecStatus] = useState<string | null>(null);
+
+  const handleQuickStockLookupAndApply = async () => {
+    const q = quickCarQuery.trim();
+    if (q.length < 2) {
+      setLocalError('Enter Year, Make & Model first (e.g. "2019 Audi RS3").');
+      return;
+    }
+    setLocalError(null);
+    setQuickSpecStatus(null);
+    setIsLookingUpQuickSpec(true);
+    try {
+      const spec = await lookupStockVehicleSpecs(q, providerConfig);
+      const effCda = computeEffectiveStockCdaM2(spec.stock_cda_m2, quickWindowsDown);
+      const drv = Number(quickDriverLbsText);
+      const driverLbs = Number.isFinite(drv) && drv >= 0 && drv <= 500 ? Math.round(drv) : 190;
+      const totalLbs = Math.round(spec.curb_weight_lbs + driverLbs);
+      setQuickCarQuery(spec.canonical_name);
+      onApplyVisionPrior({
+        cdaOverrideM2: effCda,
+        cdaBoundPct: STOCK_SPEC_CDA_BOUND_PCT,
+        label: buildStockSpecOverrideLabel(spec.canonical_name, quickWindowsDown),
+        chassisIdOverride: 'other',
+        customMakeModel: spec.canonical_name,
+        customVehicleCategory: spec.vehicle_category,
+        customDrivetrainLossPct: spec.drivetrain_loss_pct,
+        customFuelTankLbs: spec.fuel_tank_lbs,
+        scaleWeightLbsOverride: totalLbs,
+        forceWeightSync: true,
+        autoDetectedReason: `Stock spec lookup (${effCda.toFixed(3)} m²)`,
+      });
+      setQuickSpecStatus(
+        `Applied ${spec.canonical_name}: Baseline Cd·A ${effCda.toFixed(3)} m², ${totalLbs.toLocaleString()} lbs (${spec.curb_weight_lbs.toLocaleString()} curb + ${driverLbs} driver), ${spec.drivetrain} ${spec.drivetrain_loss_pct.toFixed(1)}% loss.`
+      );
+    } catch (err) {
+      setLocalError(err instanceof Error ? err.message : 'Unable to look up stock vehicle specs.');
+    } finally {
+      setIsLookingUpQuickSpec(false);
+    }
+  };
 
   const runVisionOnPhotos = async (
     nextPhotos: PhotoInputItem[],
@@ -363,7 +431,10 @@ export const FrontierAiCopilotPanel: React.FC<FrontierAiCopilotPanelProps> = ({
     stagedFileRef.current = stagedFile;
   }, [stagedFile]);
 
-  const handleInspectFileSchema = async (targetFile: File | null) => {
+  const handleInspectFileSchema = async (
+    targetFile: File | null,
+    forceLocalInstant = false
+  ) => {
     if (!targetFile) {
       setLocalError('Stage a telemetry file (.xrk, .xrz, .csv, .vbo, .zip, .tsv, .msl, .txt) first or click Stage Sample Custom ECU Log.');
       return;
@@ -371,7 +442,10 @@ export const FrontierAiCopilotPanel: React.FC<FrontierAiCopilotPanelProps> = ({
     setLocalError(null);
     setIsBusyMapper(true);
     try {
-      const { schema } = await runZeroShotChannelMapper(targetFile, providerConfig);
+      const effectiveCfg: FrontierProviderConfig = forceLocalInstant
+        ? { mode: 'offline_edge', apiKey: '', modelName: 'offline-edge-v1' }
+        : providerConfig;
+      const { schema } = await runZeroShotChannelMapper(targetFile, effectiveCfg);
       // Ignore results for a file that is no longer staged (user dropped a new file mid-scan)
       if (stagedFileRef.current === targetFile) {
         onChangeZeroShotSchema(schema);
@@ -386,22 +460,20 @@ export const FrontierAiCopilotPanel: React.FC<FrontierAiCopilotPanelProps> = ({
     }
   };
 
-  // Opening the Custom Column Mapper with a staged file auto-scans it with the built-in local
-  // analyzer (no extra click for track admins). Cloud analyzers are only called on explicit click.
-  const usesLocalAnalyzer = providerConfig.mode === 'offline_edge' || !providerConfig.apiKey.trim();
+  // Opening the Custom Column Mapper with a staged file auto-scans it instantaneously (<5ms)
+  // using the deterministic local header analyzer; optional cloud AI runs on explicit click.
   const inspectFileSchemaRef = useRef(handleInspectFileSchema);
   useEffect(() => {
     inspectFileSchemaRef.current = handleInspectFileSchema;
   });
   useEffect(() => {
-    if (activeTab !== 'mapper' || !stagedFile || zeroShotSchema || isBusyMapper || !usesLocalAnalyzer) {
+    if (activeTab !== 'mapper' || !stagedFile || zeroShotSchema || isBusyMapper) {
       return;
     }
-    // The attempt ref prevents re-scan loops if inspection fails for this file.
     if (autoInspectAttemptRef.current === stagedFile) return;
     autoInspectAttemptRef.current = stagedFile;
-    void inspectFileSchemaRef.current(stagedFile);
-  }, [activeTab, stagedFile, zeroShotSchema, isBusyMapper, usesLocalAnalyzer]);
+    void inspectFileSchemaRef.current(stagedFile, true);
+  }, [activeTab, stagedFile, zeroShotSchema, isBusyMapper]);
 
   const handleLoadAndInspectCustomEcuDemo = async () => {
     setLocalError(null);
@@ -519,6 +591,12 @@ export const FrontierAiCopilotPanel: React.FC<FrontierAiCopilotPanelProps> = ({
   const handleApplyZeroShotMappings = () => {
     if (!zeroShotSchema || mapperMissingRequired.length > 0) return;
     onApplyChannelOverrides(mapperOverrides);
+    onClose();
+    if (typeof document !== 'undefined') {
+      window.setTimeout(() => {
+        document.getElementById('staged-run-btn')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }, 60);
+    }
   };
 
   const isVisionOverrideApplied =
@@ -563,8 +641,34 @@ export const FrontierAiCopilotPanel: React.FC<FrontierAiCopilotPanelProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2 min-w-0 max-w-full">
-          <div className="flex flex-wrap items-center gap-1.5 min-w-0 max-w-full bg-[#0A0E15] border border-[#283548] rounded-md px-2.5 py-1">
-            <span className="text-xs text-[#94A3B8] shrink-0">Analysis:</span>
+          <button
+            type="button"
+            aria-expanded={showAdvancedAiSettings}
+            onClick={() => setShowAdvancedAiSettings((v) => !v)}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-medium bg-[#0A0E15] border border-[#283548] text-[#CBD5E1] hover:text-[#F8FAFC] cursor-pointer"
+          >
+            <Sliders className="w-3.5 h-3.5 text-sky-400" />
+            <span>Advanced AI Settings</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close Car Photo and Custom Column Mapper panel"
+            title="Close panel (active settings remain applied)"
+            className="icon-action-btn p-2 rounded-md text-[#94A3B8] hover:text-[#F8FAFC] hover:bg-[#1B2434] cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      </div>
+
+      {showAdvancedAiSettings && (
+        <div className="mb-3 p-3 rounded-lg bg-[#0A0E15] border border-[#283548] flex flex-wrap items-center gap-3">
+          <div className="flex items-center gap-2">
+            <label htmlFor="frontier-provider-select" className="text-xs font-semibold text-[#CBD5E1]">
+              Analyzer Engine:
+            </label>
             <select
               id="frontier-provider-select"
               value={providerConfig.mode}
@@ -574,49 +678,38 @@ export const FrontierAiCopilotPanel: React.FC<FrontierAiCopilotPanelProps> = ({
                   mode,
                   modelName:
                     mode === 'gemini'
-                      ? 'gemini-4-hydrogen'
+                      ? 'latest'
                       : mode === 'openai'
-                      ? 'gpt-4o'
-                      : 'offline-edge-v1',
+                        ? 'gpt-4o'
+                        : 'offline-edge-v1',
                 });
               }}
-              className="min-w-0 max-w-full flex-1 bg-transparent text-xs font-mono font-semibold text-sky-300 focus:outline-none cursor-pointer"
+              className="impound-input px-2.5 py-1.5 text-xs font-mono"
             >
-              <option value="offline_edge" className="bg-[#0F141D] text-[#E2E8F0]">
-                Built-in Local Analyzer (Default)
-              </option>
-              <option value="gemini" className="bg-[#0F141D] text-[#E2E8F0]">
-                Google Gemini (Optional API Key)
-              </option>
-              <option value="openai" className="bg-[#0F141D] text-[#E2E8F0]">
-                OpenAI GPT-4o (Optional API)
-              </option>
+              <option value="gemini">Built-in Cloud + Offline AI (Auto)</option>
+              <option value="offline_edge">Strict Offline Local Analyzer</option>
+              <option value="openai">Custom OpenAI GPT-4o (BYO Key)</option>
             </select>
           </div>
 
           {providerConfig.mode !== 'offline_edge' && (
-            <div className="flex items-center gap-1.5 bg-[#0A0E15] border border-amber-500/40 rounded-md px-2.5 py-1">
+            <div className="flex items-center gap-2">
               <KeyRound className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+              <label htmlFor="frontier-byo-api-key" className="text-xs text-[#94A3B8]">
+                Custom API Key (opt):
+              </label>
               <input
+                id="frontier-byo-api-key"
                 type="password"
-                placeholder={`${providerConfig.mode === 'gemini' ? 'Gemini' : 'OpenAI'} API Key`}
+                placeholder={`${providerConfig.mode === 'gemini' ? 'Gemini' : 'OpenAI'} API key (optional)`}
                 value={providerConfig.apiKey}
                 onChange={(e) => onUpdateProviderConfig({ apiKey: e.target.value })}
-                className="bg-transparent text-xs font-mono text-[#F1F5F9] placeholder-[#64748B] focus:outline-none w-44"
+                className="impound-input px-2.5 py-1 text-xs font-mono w-48"
               />
             </div>
           )}
-
-          <button
-            type="button"
-            onClick={onClose}
-            title="Close panel (active settings remain applied)"
-            className="p-1.5 rounded-md text-[#94A3B8] hover:text-[#F8FAFC] hover:bg-[#1B2434] cursor-pointer"
-          >
-            <X className="w-4 h-4" />
-          </button>
         </div>
-      </div>
+      )}
 
       {/* 2 Clean Tabs */}
       <div className="flex flex-wrap items-center gap-2 mb-4">
@@ -631,7 +724,7 @@ export const FrontierAiCopilotPanel: React.FC<FrontierAiCopilotPanelProps> = ({
           }`}
         >
           <Camera className="w-3.5 h-3.5 text-sky-400" />
-          1. Car Photo Aero Check (Cd·A)
+          1. Car Model Override, Stock Lookup &amp; Photo Aero (Cd·A)
         </button>
 
         <button
@@ -657,20 +750,111 @@ export const FrontierAiCopilotPanel: React.FC<FrontierAiCopilotPanelProps> = ({
           </div>
           <button
             type="button"
+            aria-label="Dismiss error banner"
             onClick={() => setLocalError(null)}
-            className="text-red-300 hover:text-white cursor-pointer"
+            className="icon-action-btn p-1.5 text-red-300 hover:text-white cursor-pointer"
           >
-            <X className="w-3.5 h-3.5" />
+            <X className="w-4 h-4" />
           </button>
         </div>
       )}
 
       {/* ==================== TAB 1: VISION CHASSIS PRIOR OVERWRITE ==================== */}
       {activeTab === 'vision' && (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+        <div className="space-y-4">
+          {/* Quick Car Model Lookup & Automatic Baseline Cd·A Readout */}
+          <div className="rounded-lg border border-sky-500/35 bg-[#0A0E15] p-3.5 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-xs sm:text-sm font-bold text-white">
+                <Search className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                <span>Search / Lookup Car Baseline Specs (or Drop Photos Below for Aero)</span>
+              </div>
+              <label className="inline-flex items-center gap-1.5 text-xs text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={quickWindowsDown}
+                  onChange={(e) => setQuickWindowsDown(e.target.checked)}
+                  className="accent-sky-400 w-3.5 h-3.5"
+                />
+                <span>Windows Down (+{HPDE_OPEN_WINDOWS_DELTA_CDA_M2.toFixed(3)} m²)</span>
+              </label>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-end">
+              <div className="sm:col-span-5 space-y-1">
+                <label htmlFor="frontier-quick-car-input" className="block text-xs font-semibold text-slate-300">
+                  Year, Make &amp; Model
+                </label>
+                <input
+                  id="frontier-quick-car-input"
+                  type="text"
+                  value={quickCarQuery}
+                  placeholder="e.g. 2019 Audi RS3"
+                  onChange={(e) => setQuickCarQuery(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      void handleQuickStockLookupAndApply();
+                    }
+                  }}
+                  className="impound-input px-2.5 py-1.5 text-xs sm:text-sm font-medium w-full"
+                />
+              </div>
+
+              <div className="sm:col-span-2 space-y-1">
+                <label htmlFor="frontier-quick-driver-input" className="block text-xs font-semibold text-slate-300">
+                  Driver (lbs)
+                </label>
+                <input
+                  id="frontier-quick-driver-input"
+                  type="number"
+                  min={0}
+                  max={500}
+                  step={5}
+                  value={quickDriverLbsText}
+                  onChange={(e) => setQuickDriverLbsText(e.target.value)}
+                  className="impound-input px-2 py-1.5 font-mono text-xs sm:text-sm w-full"
+                />
+              </div>
+
+              <div className="sm:col-span-2">
+                <button
+                  type="button"
+                  disabled={isLookingUpQuickSpec || quickCarQuery.trim().length < 2}
+                  onClick={() => void handleQuickStockLookupAndApply()}
+                  className="w-full inline-flex items-center justify-center gap-1 rounded-md bg-sky-500 hover:bg-sky-400 disabled:bg-slate-800 disabled:text-slate-500 px-2.5 py-1.5 text-xs font-bold text-slate-950 cursor-pointer transition-colors"
+                >
+                  {isLookingUpQuickSpec ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Sparkles className="w-3.5 h-3.5" />
+                  )}
+                  Lookup &amp; Apply
+                </button>
+              </div>
+
+              <div className="sm:col-span-3 space-y-1">
+                <span className="block text-xs font-semibold text-slate-300">
+                  Active Drag Area (Cd&middot;A)
+                </span>
+                <div className="rounded-md bg-[#111826] border border-slate-700/90 px-2.5 py-1.5 font-mono text-xs sm:text-sm font-bold text-sky-200">
+                  {(params.cda_override_m2 ?? selectedChassis.cda_ref_m2).toFixed(3)} m²
+                </div>
+              </div>
+            </div>
+
+            {quickSpecStatus && (
+              <div className="text-xs font-medium text-emerald-300">{quickSpecStatus}</div>
+            )}
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
           <div className="lg:col-span-5 space-y-3">
             <div
               id="vehicle-photo-dropzone"
+              role="button"
+              tabIndex={0}
+              aria-label="Upload car photos to refine aerodynamic drag"
               onDragOver={(e) => {
                 e.preventDefault();
                 setIsDraggingPhoto(true);
@@ -682,6 +866,12 @@ export const FrontierAiCopilotPanel: React.FC<FrontierAiCopilotPanelProps> = ({
                 handleUploadPhotoFiles(e.dataTransfer.files);
               }}
               onClick={() => photoInputRef.current?.click()}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  photoInputRef.current?.click();
+                }
+              }}
               className={`rounded-lg border border-dashed p-4 text-center cursor-pointer transition-colors ${
                 isDraggingPhoto
                   ? 'border-sky-400 bg-sky-500/15'
@@ -718,6 +908,18 @@ export const FrontierAiCopilotPanel: React.FC<FrontierAiCopilotPanelProps> = ({
                 </div>
               </div>
             </div>
+
+            <label className="flex items-start gap-2 text-xs text-[#94A3B8] cursor-pointer px-0.5">
+              <input
+                type="checkbox"
+                checked={archivePhotosConsent}
+                onChange={(e) => setArchivePhotosConsent(e.target.checked)}
+                className="mt-0.5 w-4 h-4 accent-sky-400 rounded shrink-0"
+              />
+              <span>
+                Help improve aero estimates by sharing anonymized car photo &amp; Cd·A — uncheck to keep strictly on-device.
+              </span>
+            </label>
 
             {photos.length > 0 && (
               <div className="p-3 rounded-lg bg-[#0A0E15] border border-[#223044] space-y-2.5">
@@ -1020,7 +1222,7 @@ export const FrontierAiCopilotPanel: React.FC<FrontierAiCopilotPanelProps> = ({
                                     +{feat.delta_cda_m2.toFixed(3)} m² Cd·A
                                   </span>
                                   {isOccluded && (
-                                    <span className="text-[10px] px-1.5 py-0.2 rounded bg-[#1A2435] border border-[#2F415B] text-sky-300">
+                                    <span className="text-xs px-1.5 py-0.5 rounded bg-[#1A2435] border border-[#2F415B] text-sky-300">
                                       not visible in angle
                                     </span>
                                   )}
@@ -1083,6 +1285,7 @@ export const FrontierAiCopilotPanel: React.FC<FrontierAiCopilotPanelProps> = ({
                 </p>
               </div>
             )}
+          </div>
           </div>
         </div>
       )}
@@ -1209,9 +1412,9 @@ export const FrontierAiCopilotPanel: React.FC<FrontierAiCopilotPanelProps> = ({
                         : `${mapperMissingRequired.length} required columns are missing:`}
                     </strong>{' '}
                     {mapperMissingLabels.join(', ')}. Pick the matching column from your file in the{' '}
-                    <strong>Mapped File Column</strong> list below. <strong>Apply</strong> unlocks once all 4
-                    required channels (Ground Speed, Engine Speed (RPM), GPS Latitude, GPS Longitude) are
-                    selected.
+                    <strong>Mapped File Column</strong> list below. <strong>Apply</strong> unlocks once Ground Speed,
+                    GPS Latitude, and GPS Longitude are selected (Engine Speed RPM is recommended for Torque &amp; Gears,
+                    or leave unmapped for 10+ Hz GPS-Only WHP).
                   </span>
                 </div>
               ) : isMappingAppliedAndCurrent ? (

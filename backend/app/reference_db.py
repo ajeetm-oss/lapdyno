@@ -272,7 +272,7 @@ CHASSIS_DB: Dict[str, ChassisProfile] = {
     "other": ChassisProfile(
         id="other",
         car_number="OTH",
-        name="Other (Auto-Detect from Photos)",
+        name="Other / Unlisted Car (Lookup or Photo)",
         make_model="Unlisted Vehicle",
         default_class="ST4",
         default_weight_lbs=2850.0,
@@ -291,6 +291,8 @@ def resolve_chassis_profile(
     chassis_id: str,
     custom_make_model: Optional[str] = None,
     custom_vehicle_category: Optional[str] = None,
+    custom_drivetrain_loss_pct: Optional[float] = None,
+    custom_fuel_tank_lbs: Optional[float] = None,
 ) -> ChassisProfile:
     base = CHASSIS_DB.get(chassis_id, CHASSIS_DB["bmw_e36_e46_m3"])
     if base.id != "other":
@@ -300,8 +302,22 @@ def resolve_chassis_profile(
     cleaned_model = (custom_make_model or "").strip()[:120]
 
     cda_ref = float(cat_spec["cda_ref_m2"]) if cat_spec else base.cda_ref_m2
-    dt_loss = float(cat_spec["drivetrain_loss_pct"]) if cat_spec else base.drivetrain_loss_pct
-    fuel_lbs = float(cat_spec["fuel_tank_lbs"]) if cat_spec else base.fuel_tank_lbs
+    if (
+        custom_drivetrain_loss_pct is not None
+        and 5.0 <= float(custom_drivetrain_loss_pct) <= 35.0
+    ):
+        dt_loss = round(float(custom_drivetrain_loss_pct), 1)
+    else:
+        dt_loss = float(cat_spec["drivetrain_loss_pct"]) if cat_spec else base.drivetrain_loss_pct
+
+    if (
+        custom_fuel_tank_lbs is not None
+        and 25.0 <= float(custom_fuel_tank_lbs) <= 220.0
+    ):
+        fuel_lbs = round(float(custom_fuel_tank_lbs), 1)
+    else:
+        fuel_lbs = float(cat_spec["fuel_tank_lbs"]) if cat_spec else base.fuel_tank_lbs
+
     def_cls = str(cat_spec["default_class"]) if cat_spec else base.default_class
     def_mod = float(cat_spec["default_mod_factor"]) if cat_spec else base.default_mod_factor
 

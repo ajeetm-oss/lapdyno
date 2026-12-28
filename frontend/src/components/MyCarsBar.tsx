@@ -6,7 +6,13 @@ import {
   type SavedCarProfile,
   type StoredGarageSession,
 } from '../localGarageStore';
+import { useAppPreferences } from '../preferencesContext';
 import { computeTeamTorqueSummary } from '../torquePhysics';
+import {
+  formatTorque,
+  formatVehicleDisplayName,
+  formatWeight,
+} from '../unitSystem';
 
 interface MyCarsBarProps {
   cars: SavedCarProfile[];
@@ -21,6 +27,7 @@ export const MyCarsBar: React.FC<MyCarsBarProps> = ({
   onOpenCar,
   onDeleteCar,
 }) => {
+  const { unitSystem, workspaceMode } = useAppPreferences();
   if (cars.length === 0) return null;
 
   return (
@@ -35,7 +42,7 @@ export const MyCarsBar: React.FC<MyCarsBarProps> = ({
             My Cars ({cars.length})
           </span>
         </div>
-        <span className="text-xs text-[#64748B]">
+        <span className="text-xs text-[#94A3B8]">
           Saved in this browser &bull; Drop new logs above to sharpen accuracy
         </span>
       </div>
@@ -62,6 +69,7 @@ export const MyCarsBar: React.FC<MyCarsBarProps> = ({
               : 0;
           const acc = getAccuracyTier(pool.length);
           const activeSetup = car.setups.find((st) => st.id === car.activeSetupId);
+          const cleanName = formatVehicleDisplayName(car.displayName, workspaceMode);
 
           return (
             <div
@@ -71,15 +79,20 @@ export const MyCarsBar: React.FC<MyCarsBarProps> = ({
               <div className="min-w-0 flex-1">
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="text-sm sm:text-base font-bold text-[#F8FAFC] truncate">
-                    {car.displayName}
+                    {cleanName}
                   </span>
+                  {car.carTag && (
+                    <span className="text-xs font-mono font-semibold px-2 py-0.5 rounded bg-sky-500/15 border border-sky-400/40 text-sky-200">
+                      {car.carTag}
+                    </span>
+                  )}
                   {car.setups.length > 1 && activeSetup && (
-                    <span className="text-[11px] font-medium px-2 py-0.5 rounded bg-amber-500/15 border border-amber-500/35 text-amber-300">
+                    <span className="text-xs font-medium px-2 py-0.5 rounded bg-amber-500/15 border border-amber-500/35 text-amber-300">
                       {activeSetup.name}
                     </span>
                   )}
                   <span
-                    className={`text-[11px] font-semibold px-2 py-0.5 rounded-full border ${acc.toneClass}`}
+                    className={`text-xs font-semibold px-2 py-0.5 rounded-full border ${acc.toneClass}`}
                   >
                     {pool.length} {pool.length === 1 ? 'session' : 'sessions'} &bull;{' '}
                     {acc.shortBadge}
@@ -90,10 +103,13 @@ export const MyCarsBar: React.FC<MyCarsBarProps> = ({
                   {!isGpsOnly && peakWtq > 0 && (
                     <>
                       {' '}
-                      / <strong className="text-sky-300">{peakWtq.toFixed(1)} lb-ft</strong>
+                      /{' '}
+                      <strong className="text-sky-300">
+                        {formatTorque(peakWtq, unitSystem)}
+                      </strong>
                     </>
                   )}{' '}
-                  (SAE) &bull; {car.scaleWeightLbs.toLocaleString()} lbs
+                  (SAE) &bull; {formatWeight(car.scaleWeightLbs, unitSystem)}
                 </div>
               </div>
 
@@ -108,17 +124,18 @@ export const MyCarsBar: React.FC<MyCarsBarProps> = ({
                 </button>
                 <button
                   type="button"
-                  title={`Remove ${car.displayName} from this browser`}
+                  title={`Remove ${cleanName} from this browser`}
+                  aria-label={`Remove ${cleanName} from saved cars`}
                   onClick={() => {
                     if (
                       window.confirm(
-                        `Remove "${car.displayName}" and its ${carSessions.length} saved session(s) from this browser?`
+                        `Remove "${cleanName}" and its ${carSessions.length} saved session(s) from this browser?`
                       )
                     ) {
                       onDeleteCar(car.id);
                     }
                   }}
-                  className="p-1.5 rounded-lg text-[#64748B] hover:text-rose-400 hover:bg-rose-950/30 cursor-pointer transition-colors"
+                  className="icon-action-btn p-2 rounded-lg text-[#94A3B8] hover:text-rose-400 hover:bg-rose-950/30 cursor-pointer transition-colors"
                 >
                   <Trash2 className="w-4 h-4" />
                 </button>

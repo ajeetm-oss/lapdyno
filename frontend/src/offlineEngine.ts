@@ -1,8 +1,17 @@
-import { unzipSync } from 'fflate';
+import { unzipSync, zipSync } from 'fflate';
 import rawEmbedded from './embeddedCatalogData.json';
 import { computeAllCorrectionFactors } from './exportDynoCsv';
-import { degreesToCompassCardinal, recognizeCircuitByCoords } from './weatherCircuitEngine';
-import { isXrkOrXrzBytes, parseXrkBytes, type XrkParseOutput } from './xrkParser';
+import {
+  alignClosedLoopTrackMapToStartFinish,
+  degreesToCompassCardinal,
+  getCandidateStartFinishGates,
+  recognizeCircuitByCoords,
+} from './weatherCircuitEngine';
+import {
+  isSupportedBinaryTelemetryBytes,
+  parseSupportedBinaryTelemetryBytes,
+} from './nativeBinaryParsers';
+import { isXrkOrXrzBytes, looksLikePkZip, type XrkParseOutput } from './xrkParser';
 import {
   buildCustomChassisProfile,
   type AnalysisResponse,
@@ -42,7 +51,7 @@ const DEG2RAD = Math.PI / 180.0;
 const WEAK_GPS_LAP_NOTE = ' · weak GPS: satellite check relaxed';
 /** Raised when full-throttle straightaway samples exist but every one was logged with < 10 GPS satellites. */
 const WEAK_GPS_NO_WOT_ERROR =
-  'GPS signal too weak to measure power: every full-throttle straightaway sample in this file was logged with fewer than 10 GPS satellites, and TrackDyno needs at least 10 for accurate speed and road grade. Check that the GPS antenna has a clear view of the sky and upload a session with a stronger GPS lock.';
+  'GPS signal too weak to measure power: every full-throttle straightaway sample in this file was logged with fewer than 10 GPS satellites, and LapDyno needs at least 10 for accurate speed and road grade. Check that the GPS antenna has a clear view of the sky and upload a session with a stronger GPS lock.';
 const CRR_LOOKUP: Record<TireCompound, number> = {
   street: 0.015,
   hoosier_rces: 0.0185,
@@ -112,7 +121,9 @@ function resolveClassRule(targetClass: string): NasaClassRule {
 function resolveChassis(
   chassisId: string,
   customMakeModel?: string | null,
-  customVehicleCategory?: string | null
+  customVehicleCategory?: string | null,
+  customDrivetrainLossPct?: number | null,
+  customFuelTankLbs?: number | null
 ): ChassisProfile {
   const found =
     EMBEDDED.catalog.chassis_list.find((c) => c.id === chassisId) ||
@@ -120,7 +131,13 @@ function resolveChassis(
   if (found.id !== 'other') {
     return found;
   }
-  return buildCustomChassisProfile(found, customMakeModel, customVehicleCategory);
+  return buildCustomChassisProfile(
+    found,
+    customMakeModel,
+    customVehicleCategory,
+    customDrivetrainLossPct,
+    customFuelTankLbs
+  );
 }
 
 function hydratePreset(key: string): AnalysisResponse {
@@ -348,7 +365,9 @@ export function recomputeSessionWithParams(base: AnalysisResponse, params: Solve
   const chassis = resolveChassis(
     params.chassis_id,
     params.custom_make_model,
-    params.custom_vehicle_category
+    params.custom_vehicle_category,
+    params.custom_drivetrain_loss_pct,
+    params.custom_fuel_tank_lbs
   );
   const classRule = resolveClassRule(params.target_class);
 
@@ -499,10 +518,26 @@ export function recomputeSessionWithParams(base: AnalysisResponse, params: Solve
     (1.0 - boundPct) * kAeroPrior,
     Math.min((1.0 + boundPct) * kAeroPrior, kUnconstrained)
   );
+  const isStockSpecOverride =
+    hasVisionOverride &&
+    Boolean(params.vision_override_label && params.vision_override_label.includes('Stock Spec'));
+  const kSeScaled =
+    base.k_aero_se_m_inv *
+    (baseMassKg / Math.max(mKg, 1.0)) *
+    (rhoAir / Math.max(baseRhoAir, 1e-6)) *
+    aeroQScale;
+  const sigPriorRec = Math.max(boundPct, 0.08) * Math.max(kAeroPrior, 1e-6);
+  const sigOlsRec = Math.max(kSeScaled, 0.04 * Math.max(kAeroPrior, 1e-6));
+  const wDataRec = Math.min(
+    0.8,
+    Math.max(0.15, (sigPriorRec * sigPriorRec) / (sigPriorRec * sigPriorRec + sigOlsRec * sigOlsRec))
+  );
   const kFitted = params.bound_cda_prior
-    ? hasVisionOverride
-      ? 0.65 * kAeroPrior + 0.35 * clampedK
-      : 0.35 * kAeroPrior + 0.65 * clampedK
+    ? isStockSpecOverride
+      ? (1.0 - wDataRec) * kAeroPrior + wDataRec * clampedK
+      : hasVisionOverride
+        ? 0.65 * kAeroPrior + 0.35 * clampedK
+        : 0.35 * kAeroPrior + 0.65 * clampedK
     : Math.max(0.0, kUnconstrained);
   const fittedCdaM2 = (kFitted * mKg) / Math.max(0.5 * rhoAir, 1e-6);
 
@@ -867,16 +902,14 @@ export function analyzeOfflinePreset(params: SolveParams): AnalysisResponse {
 // Mirrors backend/app/parsers.py, physics.py, and anticheat.py 1-to-1
 // ============================================================================
 
-export const SUPPORTED_TEXT_EXT_RE = /\.(csv|vbo|tsv|msl|txt)$/i;
-export const SUPPORTED_TELEMETRY_EXT_RE = /\.(csv|vbo|tsv|msl|txt|xrk|xrz)$/i;
+export const SUPPORTED_TEXT_EXT_RE = /\.(csv|vbo|tsv|msl|txt|log)$/i;
+export const SUPPORTED_TELEMETRY_EXT_RE = /\.(csv|vbo|tsv|msl|txt|log|xrk|xrz|zrk|ld|ibt)$/i;
 
 export const BINARY_LOGGER_HINTS: Record<string, string> = {
   '.drk': 'AiM RaceStudio 2/3 (open the .DRK file and choose Export -> CSV)',
-  '.ld': 'MoTeC i2 Pro (open the .LD log and choose File -> Export Data -> CSV)',
-  '.ldx': 'MoTeC i2 Pro (export the corresponding .LD telemetry log to CSV; .LDX only stores metadata)',
+  '.ldx': 'MoTeC i2 Pro (.LDX only stores lap/beacon metadata — upload the corresponding .LD telemetry log)',
   '.rcz': 'RaceChrono Pro (open the session and export as CSV v3 or VBO)',
   '.dbn': 'RaceBox app (export the session as CSV or VBO)',
-  '.ibt': 'iRacing / MoTeC (export the session to CSV)',
   '.hmp': "SoloStorm / Harry's LapTimer (export the session as CSV)",
 };
 
@@ -1279,6 +1312,9 @@ export const CHANNEL_ALIASES: Record<string, string[]> = {
     'accely',
     'accel_y',
     'lateral',
+    'cg accel lateral',
+    'cg_accel_lateral',
+    'lataccel',
   ],
   steer_deg: [
     'steering_angle',
@@ -1295,6 +1331,7 @@ export const CHANNEL_ALIASES: Record<string, string[]> = {
     'swa',
     'steer_ang',
     'steering_wheel_angle',
+    'steeringwheelangle',
     'handwheel_angle',
     'str_ang',
     'can_steer',
@@ -1346,6 +1383,8 @@ export const CHANNEL_ALIASES: Record<string, string[]> = {
     'dist_mi',
     'gps_distance',
     'run_distance',
+    'lapdist',
+    'lap_dist',
   ],
   fuel_pct: [
     'fuel_level',
@@ -1354,6 +1393,8 @@ export const CHANNEL_ALIASES: Record<string, string[]> = {
     'fuel (%)',
     'fuel_pct',
     'fuellevel',
+    'fuellevelpct',
+    'fuel_level_pct',
     'fuel_lvl',
     'fuel_remaining',
     'fuel_tank_pct',
@@ -2237,7 +2278,7 @@ function parseSingleTelemetryText(
   }
   if (idxLat < 0 || idxLon < 0) {
     throw new Error(
-      'Telemetry file is missing GPS Latitude / Longitude columns. TrackDyno requires 2D GPS coordinates to map track grade and verify speed. If your log uses custom headers, click "Car Photo & Columns" -> "Custom Column Mapper".'
+      'Telemetry file is missing GPS Latitude / Longitude columns. LapDyno requires 2D GPS coordinates to map track grade and verify speed. If your log uses custom headers, click "Car Photo & Columns" -> "Custom Column Mapper".'
     );
   }
 
@@ -3140,7 +3181,7 @@ function parseXrkTelemetryColumns(
   }
   if (idxLat < 0 || idxLon < 0) {
     throw new Error(
-      'Telemetry file is missing GPS Latitude / Longitude columns. TrackDyno requires 2D GPS coordinates to map track grade and verify speed. If your log uses custom headers, click "Car Photo & Columns" -> "Custom Column Mapper".'
+      'Telemetry file is missing GPS Latitude / Longitude columns. LapDyno requires 2D GPS coordinates to map track grade and verify speed. If your log uses custom headers, click "Car Photo & Columns" -> "Custom Column Mapper".'
     );
   }
 
@@ -3454,7 +3495,8 @@ function parseXrkTelemetryColumns(
 function parseSingleTelemetryBytes(
   bytes: Uint8Array,
   filename: string,
-  channelOverrides?: Record<string, ChannelOverrideSpec>
+  channelOverrides?: Record<string, ChannelOverrideSpec>,
+  companionLdxBytes?: Uint8Array | null
 ): {
   platform: string;
   samples: RawSample[];
@@ -3469,14 +3511,22 @@ function parseSingleTelemetryBytes(
       `File "${filename}" is a binary ${ext.toUpperCase()} telemetry log. Please export it to CSV or VBO in ${BINARY_LOGGER_HINTS[ext]} and upload again.`
     );
   }
-  if (isXrkOrXrzBytes(bytes, filename)) {
-    const xrk = parseXrkBytes(bytes, filename);
-    return parseXrkTelemetryColumns(xrk, channelOverrides);
+  if (isSupportedBinaryTelemetryBytes(bytes, filename)) {
+    const binParsed = parseSupportedBinaryTelemetryBytes(bytes, filename, companionLdxBytes);
+    return parseXrkTelemetryColumns(binParsed, channelOverrides);
   }
-  if (ext === '.xrk' || ext === '.xrz') {
+  if (ext === '.xrk' || ext === '.xrz' || ext === '.zrk') {
     throw new Error(
-      `File "${filename}" does not have a valid AiM RaceStudio .XRK or zlib-compressed .XRZ binary header.`
+      `File "${filename}" does not have a valid AiM RaceStudio .XRK/.XRZ/.ZRK binary header.`
     );
+  }
+  if (ext === '.ld') {
+    const binParsed = parseSupportedBinaryTelemetryBytes(bytes, filename, companionLdxBytes);
+    return parseXrkTelemetryColumns(binParsed, channelOverrides);
+  }
+  if (ext === '.ibt') {
+    const binParsed = parseSupportedBinaryTelemetryBytes(bytes, filename, companionLdxBytes);
+    return parseXrkTelemetryColumns(binParsed, channelOverrides);
   }
   const text = decodeTelemetryBytes(bytes, filename);
   return parseSingleTelemetryText(text, filename, channelOverrides);
@@ -3562,41 +3612,99 @@ function segmentSamplesIntoLaps(samples: RawSample[], beacons: number[]): Map<nu
     y[i] = (samples[i].lat - meanLat) * DEG2RAD * EARTH_R;
   }
 
-  // Pick anchor point at high speed (>= 80 km/h) near 25% into the session to guarantee an on-track straight
-  let anchorIdx = Math.min(Math.floor(n / 4), Math.max(0, n - 20));
-  while (anchorIdx < n - 20 && samples[anchorIdx].velocity_kmh < 80.0) {
-    anchorIdx++;
-  }
-  const x0 = x[anchorIdx];
-  const y0 = y[anchorIdx];
-  const iAhead = Math.min(anchorIdx + 5, n - 1);
-  const iBehind = Math.max(anchorIdx - 5, 0);
-  const vx = x[iAhead] - x[iBehind];
-  const vy = y[iAhead] - y[iBehind];
-  const vNorm = Math.max(Math.hypot(vx, vy), 1e-6);
-  const ux = vx / vNorm;
-  const uy = vy / vNorm;
+  // Pick known circuit Start/Finish gate when available (e.g. Thunderhill East/5-Mile or West),
+  // falling back to a high-speed (>= 80 km/h) straightaway point near 25% into the session.
+  const collectGateCrossings = (
+    gx: number,
+    gy: number,
+    gux: number,
+    guy: number,
+    gateRadiusM: number
+  ): number[] => {
+    const out: number[] = [0];
+    let prevT = -999.0;
+    let prevAlong = (x[0] - gx) * gux + (y[0] - gy) * guy;
+    for (let i = 1; i < n; i++) {
+      const dx = x[i] - gx;
+      const dy = y[i] - gy;
+      const dGate = Math.hypot(dx, dy);
+      const curAlong = dx * gux + dy * guy;
+      const tRel = samples[i].time_s - t0;
+      if (dGate < gateRadiusM && prevAlong <= 0.0 && curAlong > 0.0) {
+        if (tRel - prevT >= 55.0) {
+          if (i > 30) out.push(i);
+          prevT = tRel;
+        }
+      }
+      prevAlong = curAlong;
+    }
+    out.push(n);
+    return out;
+  };
 
-  const crossings: number[] = [0];
-  let lastT = -999.0;
-  let alongPrev = (x[0] - x0) * ux + (y[0] - y0) * uy;
+  let crossings: number[] | null = null;
+  const candidateGates = getCandidateStartFinishGates(meanLat, meanLon);
+  for (const gate of candidateGates) {
+    const gx = (gate.effLonDeg - meanLon) * DEG2RAD * EARTH_R * cosLat0;
+    const gy = (gate.latDeg - meanLat) * DEG2RAD * EARTH_R;
+    if (
+      Math.hypot(x[0] - gx, y[0] - gy) <= 60.0 ||
+      Math.hypot(x[n - 1] - gx, y[n - 1] - gy) <= 60.0
+    ) {
+      continue;
+    }
+    const gateAxisX = Math.sin(gate.headingDeg * DEG2RAD) * gate.lonSign;
+    const gateAxisY = Math.cos(gate.headingDeg * DEG2RAD);
 
-  for (let i = 1; i < n; i++) {
-    const dx = x[i] - x0;
-    const dy = y[i] - y0;
-    const distGate = Math.hypot(dx, dy);
-    const alongCur = dx * ux + dy * uy;
-    const tRel = samples[i].time_s - t0;
-
-    if (distGate < 35.0 && alongPrev <= 0.0 && alongCur > 0.0) {
-      if (tRel - lastT >= 55.0) {
-        if (i > 30) crossings.push(i);
-        lastT = tRel;
+    let bestPassIdx = -1;
+    let bestPassDist = Infinity;
+    for (let i = 6; i < n - 6; i++) {
+      if (samples[i].velocity_kmh < 55.0) continue;
+      const d = Math.hypot(x[i] - gx, y[i] - gy);
+      if (d > gate.gateHalfWidthM) continue;
+      const vxCand = x[i + 5] - x[i - 5];
+      const vyCand = y[i + 5] - y[i - 5];
+      const vNormCand = Math.hypot(vxCand, vyCand);
+      if (vNormCand < 1.0) continue;
+      const align = Math.abs((vxCand / vNormCand) * gateAxisX + (vyCand / vNormCand) * gateAxisY);
+      if (align >= 0.78 && d < bestPassDist) {
+        bestPassDist = d;
+        bestPassIdx = i;
       }
     }
-    alongPrev = alongCur;
+
+    if (bestPassIdx >= 0) {
+      const vxPass = x[Math.min(bestPassIdx + 5, n - 1)] - x[Math.max(bestPassIdx - 5, 0)];
+      const vyPass = y[Math.min(bestPassIdx + 5, n - 1)] - y[Math.max(bestPassIdx - 5, 0)];
+      const vNormPass = Math.max(Math.hypot(vxPass, vyPass), 1e-6);
+      const candCrossings = collectGateCrossings(
+        x[bestPassIdx],
+        y[bestPassIdx],
+        vxPass / vNormPass,
+        vyPass / vNormPass,
+        35.0
+      );
+      if (candCrossings.length >= 3) {
+        crossings = candCrossings;
+        break;
+      }
+    }
   }
-  crossings.push(n);
+
+  if (!crossings) {
+    let anchorIdx = Math.min(Math.floor(n / 4), Math.max(0, n - 20));
+    while (anchorIdx < n - 20 && samples[anchorIdx].velocity_kmh < 80.0) {
+      anchorIdx++;
+    }
+    const x0 = x[anchorIdx];
+    const y0 = y[anchorIdx];
+    const iAhead = Math.min(anchorIdx + 5, n - 1);
+    const iBehind = Math.max(anchorIdx - 5, 0);
+    const vx = x[iAhead] - x[iBehind];
+    const vy = y[iAhead] - y[iBehind];
+    const vNorm = Math.max(Math.hypot(vx, vy), 1e-6);
+    crossings = collectGateCrossings(x0, y0, vx / vNorm, vy / vNorm, 35.0);
+  }
 
   let lapNum = 1;
   for (let k = 0; k < crossings.length - 1; k++) {
@@ -4049,7 +4157,7 @@ function interp1d(xGrid: number[], xBasis: number[], yBasis: number[]): number[]
   return out;
 }
 
-const SUMMARY_METADATA_ZIP_NAMES = new Set([
+export const SUMMARY_METADATA_ZIP_NAMES = new Set([
   'laptimerdb.csv',
   'laptimercardb.csv',
   'laptimertrackdb.csv',
@@ -4058,13 +4166,610 @@ const SUMMARY_METADATA_ZIP_NAMES = new Set([
   'lap_summary.csv',
 ]);
 
+const NON_TELEMETRY_TXT_PREFIX_RE =
+  /^(readme|license|copying|changelog|notes?|info|manifest|summary|vehicle)(\b|_|-|\.)/i;
+const PER_LAP_FILENAME_RE = /^(.*?)[\s,._-]*\blap[\s_-]*0*(\d+)\b(.*)$/i;
+
+const OUTER_ARCHIVE_NAME_BY_FILE = new WeakMap<File, string>();
+const COMPANION_VEHICLE_HINT_BY_FILE = new WeakMap<File, string>();
+const COMPANION_LDX_BYTES_BY_FILE = new WeakMap<File, Uint8Array>();
+
+export function isTelemetryTableTxtBytes(bytes: Uint8Array, entryName: string): boolean {
+  const base = (entryName.split('/').pop() || entryName).trim().toLowerCase();
+  if (!base.endsWith('.txt')) return true;
+  if (NON_TELEMETRY_TXT_PREFIX_RE.test(base)) return false;
+  if (bytes.length < 48) return false;
+  let sample = '';
+  try {
+    sample = decodeTelemetryBytes(
+      bytes.subarray(0, Math.min(bytes.length, 8192)),
+      entryName,
+      bytes.length > 8192
+    );
+  } catch {
+    return false;
+  }
+  const low = sample.toLowerCase();
+  if (low.includes('[column names]') && low.includes('[data]')) return true;
+  const lines = sample
+    .replace(/\r\n/g, '\n')
+    .replace(/\r/g, '\n')
+    .split('\n')
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0 && !l.startsWith('#') && !l.startsWith('//'));
+  if (lines.length < 4) return false;
+
+  let numericRows = 0;
+  const maxProbe = Math.min(20, lines.length);
+  for (let i = 1; i < maxProbe; i++) {
+    const row = lines[i];
+    const cells = row.includes('\t')
+      ? row.split('\t')
+      : row.includes(',')
+        ? row.split(',')
+        : row.includes(';')
+          ? row.split(';')
+          : row.split(/\s{2,}/);
+    if (cells.length < 3) continue;
+    let finCnt = 0;
+    for (const c of cells) {
+      const tok = c.trim().replace(/^["']|["']$/g, '').replace(',', '.');
+      if (tok && Number.isFinite(Number(tok))) finCnt++;
+    }
+    if (finCnt >= 2) {
+      numericRows++;
+      if (numericRows >= 2) return true;
+    }
+  }
+  return false;
+}
+
+function extractCompanionTxtVehicleHint(bytes: Uint8Array, entryName: string): string | null {
+  if (bytes.length === 0 || bytes.length > 256) return null;
+  try {
+    const txt = decodeTelemetryBytes(bytes, entryName, false).trim();
+    if (!txt) return null;
+    const lines = txt
+      .replace(/\r\n/g, '\n')
+      .replace(/\r/g, '\n')
+      .split('\n')
+      .map((l) => l.trim())
+      .filter((l) => l.length > 0);
+    if (lines.length === 0 || lines.length > 3) return null;
+    const first = lines[0].replace(/^(?:vehicle|car|chassis)\s*[:=-]\s*/i, '').trim();
+    if (
+      first.length >= 2 &&
+      first.length <= 64 &&
+      /[a-z0-9]/i.test(first) &&
+      !/^(?:readme|http|www\.|trackdyno|lapdyno|export|session\b)/i.test(first)
+    ) {
+      return first;
+    }
+  } catch {
+    // Ignore non-text companion bytes
+  }
+  return null;
+}
+
 function filterZipTelemetryEntries(entries: [string, Uint8Array][]): [string, Uint8Array][] {
   if (entries.length <= 1) return entries;
-  const nonSummary = entries.filter(([name]) => {
+  let filtered = entries.filter(([name]) => {
     const base = (name.split('/').pop() || name).toLowerCase();
     return !SUMMARY_METADATA_ZIP_NAMES.has(base);
   });
-  return nonSummary.length > 0 ? nonSummary : entries;
+  if (filtered.length === 0) filtered = entries;
+  if (filtered.length > 1) {
+    const nonNoteTxt = filtered.filter(([name, bytes]) => isTelemetryTableTxtBytes(bytes, name));
+    if (nonNoteTxt.length > 0) filtered = nonNoteTxt;
+  }
+  return filtered;
+}
+
+export interface MergedLapGroupInfo {
+  sessionPrefix: string;
+  fileCount: number;
+  filenames: string[];
+  lapNumbers: number[];
+}
+
+const MERGED_LAP_GROUP_BY_FILE = new WeakMap<File, MergedLapGroupInfo>();
+
+export function getMergedLapGroupInfo(file: File | null | undefined): MergedLapGroupInfo | null {
+  if (!file) return null;
+  return MERGED_LAP_GROUP_BY_FILE.get(file) ?? null;
+}
+
+export interface ExpandedTelemetryUpload {
+  files: File[];
+  sourceArchiveName: string | null;
+  ignoredCompanionCount: number;
+}
+
+interface FlatZipCandidate {
+  path: string;
+  baseName: string;
+  bytes: Uint8Array;
+}
+
+function collectFlatZipCandidates(
+  zipBytes: Uint8Array,
+  archiveName: string,
+  depth = 0
+): {
+  validZip: boolean;
+  candidates: FlatZipCandidate[];
+  companionHintsByStem: Map<string, string>;
+  ldxBytesByStem: Map<string, Uint8Array>;
+  consensusCompanionHint: string | null;
+  ignoredCompanionCount: number;
+} {
+  let unzipped: Record<string, Uint8Array>;
+  try {
+    unzipped = unzipSync(zipBytes);
+  } catch {
+    return {
+      validZip: false,
+      candidates: [],
+      companionHintsByStem: new Map(),
+      ldxBytesByStem: new Map(),
+      consensusCompanionHint: null,
+      ignoredCompanionCount: 0,
+    };
+  }
+
+  const rawCandidates: FlatZipCandidate[] = [];
+  const companionHintsByStem = new Map<string, string>();
+  const ldxBytesByStem = new Map<string, Uint8Array>();
+  const hintSet = new Set<string>();
+  let ignoredCompanionCount = 0;
+
+  for (const [entryPath, entryBytes] of Object.entries(unzipped)) {
+    if (entryPath.endsWith('/') || entryPath.includes('__MACOSX')) continue;
+    const baseName = (entryPath.split('/').pop() || entryPath).trim();
+    if (!baseName || baseName.startsWith('.') || baseName.startsWith('__')) continue;
+    const lowBase = baseName.toLowerCase();
+    if (lowBase === 'thumbs.db' || lowBase === 'desktop.ini') continue;
+
+    if (lowBase.endsWith('.ldx') && entryBytes.length > 0) {
+      const dotIdx = baseName.lastIndexOf('.');
+      const stem = (dotIdx > 0 ? baseName.slice(0, dotIdx) : baseName).toLowerCase();
+      ldxBytesByStem.set(stem, entryBytes);
+      continue;
+    }
+
+    if (lowBase.endsWith('.zip') && depth < 2 && entryBytes.length >= 4) {
+      const nested = collectFlatZipCandidates(entryBytes, baseName, depth + 1);
+      if (nested.validZip && nested.candidates.length > 0) {
+        for (const sub of nested.candidates) {
+          rawCandidates.push({
+            path: `${entryPath}/${sub.path}`,
+            baseName: sub.baseName,
+            bytes: sub.bytes,
+          });
+        }
+        for (const [k, v] of nested.companionHintsByStem.entries()) {
+          companionHintsByStem.set(k, v);
+          hintSet.add(v);
+        }
+        for (const [k, v] of nested.ldxBytesByStem.entries()) {
+          ldxBytesByStem.set(k, v);
+        }
+        ignoredCompanionCount += nested.ignoredCompanionCount;
+        continue;
+      }
+    }
+
+    if (SUPPORTED_TELEMETRY_EXT_RE.test(lowBase) && entryBytes.length > 0) {
+      rawCandidates.push({ path: entryPath, baseName, bytes: entryBytes });
+    }
+  }
+
+  if (rawCandidates.length > 0 && ldxBytesByStem.size > 0) {
+    ignoredCompanionCount += ldxBytesByStem.size;
+  }
+
+  if (rawCandidates.length <= 1) {
+    return {
+      validZip: true,
+      candidates: rawCandidates,
+      companionHintsByStem,
+      ldxBytesByStem,
+      consensusCompanionHint: null,
+      ignoredCompanionCount,
+    };
+  }
+
+  let working = rawCandidates;
+  const nonSummary = working.filter((c) => !SUMMARY_METADATA_ZIP_NAMES.has(c.baseName.toLowerCase()));
+  if (nonSummary.length > 0 && nonSummary.length < working.length) {
+    ignoredCompanionCount += working.length - nonSummary.length;
+    working = nonSummary;
+  }
+
+  const nonNote: FlatZipCandidate[] = [];
+  const noteEntries: FlatZipCandidate[] = [];
+  for (const c of working) {
+    if (isTelemetryTableTxtBytes(c.bytes, c.baseName)) {
+      nonNote.push(c);
+    } else {
+      noteEntries.push(c);
+    }
+  }
+
+  if (nonNote.length > 0 && noteEntries.length > 0) {
+    ignoredCompanionCount += noteEntries.length;
+    for (const note of noteEntries) {
+      const hint = extractCompanionTxtVehicleHint(note.bytes, note.baseName);
+      if (hint) {
+        const dotIdx = note.baseName.lastIndexOf('.');
+        const stem = (dotIdx > 0 ? note.baseName.slice(0, dotIdx) : note.baseName).toLowerCase();
+        companionHintsByStem.set(stem, hint);
+        hintSet.add(hint);
+      }
+    }
+    working = nonNote;
+  }
+
+  working.sort((a, b) => a.path.localeCompare(b.path, undefined, { numeric: true }));
+  const consensusCompanionHint = hintSet.size === 1 ? [...hintSet][0] : null;
+  void archiveName;
+  return {
+    validZip: true,
+    candidates: working,
+    companionHintsByStem,
+    ldxBytesByStem,
+    consensusCompanionHint,
+    ignoredCompanionCount,
+  };
+}
+
+const NON_TELEMETRY_ZIP_CONTAINERS_RE = /\.(docx|xlsx|pptx|odt|ods|odp|apk|jar|ipa|epub|rcz)$/i;
+
+export async function expandUploadedTelemetryFiles(
+  inputFiles: File[]
+): Promise<ExpandedTelemetryUpload> {
+  if (inputFiles.length === 0) {
+    return { files: [], sourceArchiveName: null, ignoredCompanionCount: 0 };
+  }
+
+  const outFiles: File[] = [];
+  const unpackedArchiveNames: string[] = [];
+  let totalIgnoredCompanions = 0;
+
+  // Pre-scan direct native multi-file uploads for companion .ldx beacon XMLs and TrackAddict .txt vehicle notes
+  const directLdxByStem = new Map<string, Uint8Array>();
+  const directTxtNoteFiles: Array<{ file: File; stem: string; hint: string | null }> = [];
+  const hasPrimaryDirectTelemetry = inputFiles.some((f) => {
+    const low = f.name.trim().toLowerCase();
+    return (
+      !low.endsWith('.ldx') &&
+      !low.endsWith('.txt') &&
+      (low.endsWith('.zip') || SUPPORTED_TELEMETRY_EXT_RE.test(low))
+    );
+  });
+
+  if (inputFiles.length > 1) {
+    for (const f of inputFiles) {
+      const base = f.name.trim();
+      const low = base.toLowerCase();
+      const dotIdx = base.lastIndexOf('.');
+      const stem = (dotIdx > 0 ? base.slice(0, dotIdx) : base).toLowerCase();
+      if (low.endsWith('.ldx') && f.size > 0) {
+        try {
+          directLdxByStem.set(stem, new Uint8Array(await f.arrayBuffer()));
+        } catch {
+          // Ignore unreadable sidecar
+        }
+      } else if (low.endsWith('.txt') && hasPrimaryDirectTelemetry && f.size > 0 && f.size <= 4096) {
+        try {
+          const b = new Uint8Array(await f.arrayBuffer());
+          if (!isTelemetryTableTxtBytes(b, base)) {
+            directTxtNoteFiles.push({
+              file: f,
+              stem,
+              hint: extractCompanionTxtVehicleHint(b, base),
+            });
+          }
+        } catch {
+          // Ignore
+        }
+      }
+    }
+  }
+
+  const skippedDirectSidecars = new Set<File>();
+  const directHintsByStem = new Map<string, string>();
+  const directHintSet = new Set<string>();
+  for (const item of directTxtNoteFiles) {
+    skippedDirectSidecars.add(item.file);
+    totalIgnoredCompanions++;
+    if (item.hint) {
+      directHintsByStem.set(item.stem, item.hint);
+      directHintSet.add(item.hint);
+    }
+  }
+  const hasAnyDirectLd = inputFiles.some((f) => f.name.trim().toLowerCase().endsWith('.ld'));
+  if (hasAnyDirectLd && directLdxByStem.size > 0) {
+    for (const f of inputFiles) {
+      if (f.name.trim().toLowerCase().endsWith('.ldx')) {
+        skippedDirectSidecars.add(f);
+        totalIgnoredCompanions++;
+      }
+    }
+  }
+  const directConsensusHint = directHintSet.size === 1 ? [...directHintSet][0] : null;
+
+  const directNonZipBuffer: Array<{ file: File; baseName: string }> = [];
+
+  for (const file of inputFiles) {
+    if (skippedDirectSidecars.has(file)) continue;
+    const trimmedName = file.name.trim();
+    const lowerName = trimmedName.toLowerCase();
+
+    if (file.size < 4 || NON_TELEMETRY_ZIP_CONTAINERS_RE.test(lowerName)) {
+      directNonZipBuffer.push({ file, baseName: trimmedName });
+      continue;
+    }
+
+    let head4: Uint8Array;
+    try {
+      head4 = new Uint8Array(await file.slice(0, 4).arrayBuffer());
+    } catch {
+      directNonZipBuffer.push({ file, baseName: trimmedName });
+      continue;
+    }
+
+    const isPkZip = looksLikePkZip(head4);
+    if (!lowerName.endsWith('.zip') && !isPkZip) {
+      directNonZipBuffer.push({ file, baseName: trimmedName });
+      continue;
+    }
+
+    let buf: Uint8Array;
+    try {
+      buf = new Uint8Array(await file.arrayBuffer());
+    } catch {
+      directNonZipBuffer.push({ file, baseName: trimmedName });
+      continue;
+    }
+    if (!looksLikePkZip(buf)) {
+      directNonZipBuffer.push({ file, baseName: trimmedName });
+      continue;
+    }
+
+    // Keep single-stream PKZIP-compressed .zrk / .xrz / .xrk files under their native filename
+    // when decompressXrzIfNeeded can read them directly (unless it is a multi-session archive)
+    const collected = collectFlatZipCandidates(buf, trimmedName, 0);
+    if (!collected.validZip || collected.candidates.length === 0) {
+      directNonZipBuffer.push({ file, baseName: trimmedName });
+      continue;
+    }
+    if (
+      !lowerName.endsWith('.zip') &&
+      (lowerName.endsWith('.zrk') || lowerName.endsWith('.xrz') || lowerName.endsWith('.xrk')) &&
+      collected.candidates.length === 1 &&
+      isXrkOrXrzBytes(collected.candidates[0].bytes, collected.candidates[0].baseName)
+    ) {
+      directNonZipBuffer.push({ file, baseName: trimmedName });
+      continue;
+    }
+
+    totalIgnoredCompanions += collected.ignoredCompanionCount;
+    const { candidates, companionHintsByStem, ldxBytesByStem, consensusCompanionHint } = collected;
+
+    // Group per-lap single-session files (e.g. "VBOX0036-Race, Lap 1..34.csv") so multi-lap VBOX sessions stay intact
+    const lapGroups = new Map<
+      string,
+      Array<{ lapNum: number; candidate: FlatZipCandidate; prefixRaw: string }>
+    >();
+    for (const cand of candidates) {
+      const m = cand.baseName.match(PER_LAP_FILENAME_RE);
+      if (m) {
+        const lastSlash = cand.path.lastIndexOf('/');
+        const parentDir = lastSlash >= 0 ? cand.path.slice(0, lastSlash).toLowerCase() : '';
+        const prefixNorm = m[1].trim().toLowerCase();
+        const lapNum = Number(m[2]);
+        const suffixNorm = m[3].trim().toLowerCase();
+        const gKey = `${parentDir}::${prefixNorm}::${suffixNorm}`;
+        const list = lapGroups.get(gKey) || [];
+        list.push({ lapNum, candidate: cand, prefixRaw: m[1].trim() });
+        lapGroups.set(gKey, list);
+      }
+    }
+
+    const validLapGroupKeys = new Set<string>();
+    for (const [gk, list] of lapGroups.entries()) {
+      const distinctLaps = new Set(list.map((it) => it.lapNum));
+      if (distinctLaps.size >= 2) {
+        validLapGroupKeys.add(gk);
+      }
+    }
+
+    // If the entire ZIP is a single per-lap VBOX archive, keep it together as one session File
+    if (lowerName.endsWith('.zip') && validLapGroupKeys.size === 1) {
+      const onlyKey = [...validLapGroupKeys][0];
+      const onlyGroup = lapGroups.get(onlyKey)!;
+      if (onlyGroup.length === candidates.length) {
+        const sortedGrp = [...onlyGroup].sort((a, b) => a.lapNum - b.lapNum);
+        const cleanPrefix =
+          sortedGrp[0].prefixRaw.replace(/[\s,_-]+$/, '').trim() ||
+          trimmedName.replace(/\.zip$/i, '') ||
+          'MultiLap_Session';
+        MERGED_LAP_GROUP_BY_FILE.set(file, {
+          sessionPrefix: cleanPrefix,
+          fileCount: sortedGrp.length,
+          filenames: sortedGrp.map((it) => it.candidate.baseName),
+          lapNumbers: sortedGrp.map((it) => it.lapNum),
+        });
+        outFiles.push(file);
+        continue;
+      }
+    }
+
+    const consumedPaths = new Set<string>();
+    for (const gk of validLapGroupKeys) {
+      for (const it of lapGroups.get(gk)!) {
+        consumedPaths.add(it.candidate.path);
+      }
+    }
+
+    const standaloneCandidates = candidates.filter((c) => !consumedPaths.has(c.path));
+    const baseNameCounts = new Map<string, number>();
+    for (const sc of standaloneCandidates) {
+      const k = sc.baseName.toLowerCase();
+      baseNameCounts.set(k, (baseNameCounts.get(k) || 0) + 1);
+    }
+
+    const emittedGroupKeys = new Set<string>();
+    unpackedArchiveNames.push(trimmedName);
+
+    for (const cand of candidates) {
+      if (consumedPaths.has(cand.path)) {
+        for (const gk of validLapGroupKeys) {
+          if (emittedGroupKeys.has(gk)) continue;
+          const grp = lapGroups.get(gk)!;
+          if (!grp.some((it) => it.candidate.path === cand.path)) continue;
+          emittedGroupKeys.add(gk);
+          const zipPayload: Record<string, Uint8Array> = {};
+          for (const it of grp) {
+            zipPayload[it.candidate.baseName] = it.candidate.bytes;
+          }
+          const packedBytes = zipSync(zipPayload, { level: 1 });
+          const cleanPrefix = grp[0].prefixRaw.replace(/[\s,_-]+$/, '').trim();
+          const zipLabel =
+            cleanPrefix || trimmedName.replace(/\.zip$/i, '') || 'MultiLap_Session';
+          const sortedGrp = [...grp].sort((a, b) => a.lapNum - b.lapNum);
+          const repackedFile = new File([packedBytes.slice()], `${zipLabel}.zip`, {
+            type: 'application/zip',
+          });
+          OUTER_ARCHIVE_NAME_BY_FILE.set(repackedFile, trimmedName);
+          MERGED_LAP_GROUP_BY_FILE.set(repackedFile, {
+            sessionPrefix: zipLabel,
+            fileCount: sortedGrp.length,
+            filenames: sortedGrp.map((it) => it.candidate.baseName),
+            lapNumbers: sortedGrp.map((it) => it.lapNum),
+          });
+          outFiles.push(repackedFile);
+        }
+        continue;
+      }
+
+      let displayName = cand.baseName;
+      if ((baseNameCounts.get(cand.baseName.toLowerCase()) || 0) > 1) {
+        const parts = cand.path.split('/').filter(Boolean);
+        if (parts.length >= 2) {
+          displayName = `${parts[parts.length - 2]} — ${cand.baseName}`;
+        }
+      }
+
+      const extractedFile = new File([cand.bytes.slice()], displayName, {
+        type: 'application/octet-stream',
+      });
+      OUTER_ARCHIVE_NAME_BY_FILE.set(extractedFile, trimmedName);
+
+      const dotIdx = cand.baseName.lastIndexOf('.');
+      const stem = (dotIdx > 0 ? cand.baseName.slice(0, dotIdx) : cand.baseName).toLowerCase();
+      const matchedHint = companionHintsByStem.get(stem) || consensusCompanionHint;
+      if (matchedHint) {
+        COMPANION_VEHICLE_HINT_BY_FILE.set(extractedFile, matchedHint);
+      }
+      const matchedLdx = ldxBytesByStem.get(stem);
+      if (matchedLdx) {
+        COMPANION_LDX_BYTES_BY_FILE.set(extractedFile, matchedLdx);
+      }
+      outFiles.push(extractedFile);
+    }
+  }
+
+  // Group direct per-lap native selections (e.g. selecting VBOX0036-Race, Lap 1..34.csv directly in Finder)
+  if (directNonZipBuffer.length > 0) {
+    const directLapGroups = new Map<
+      string,
+      Array<{ lapNum: number; file: File; baseName: string; prefixRaw: string }>
+    >();
+    for (const item of directNonZipBuffer) {
+      const m = item.baseName.match(PER_LAP_FILENAME_RE);
+      if (m) {
+        const prefixNorm = m[1].trim().toLowerCase();
+        const lapNum = Number(m[2]);
+        const suffixNorm = m[3].trim().toLowerCase();
+        const gKey = `${prefixNorm}::${suffixNorm}`;
+        const list = directLapGroups.get(gKey) || [];
+        list.push({ lapNum, file: item.file, baseName: item.baseName, prefixRaw: m[1].trim() });
+        directLapGroups.set(gKey, list);
+      }
+    }
+
+    const validDirectGroupKeys = new Set<string>();
+    for (const [gk, list] of directLapGroups.entries()) {
+      const distinctLaps = new Set(list.map((it) => it.lapNum));
+      if (distinctLaps.size >= 2) {
+        validDirectGroupKeys.add(gk);
+      }
+    }
+
+    const consumedDirectFiles = new Set<File>();
+    for (const gk of validDirectGroupKeys) {
+      for (const it of directLapGroups.get(gk)!) {
+        consumedDirectFiles.add(it.file);
+      }
+    }
+    const emittedDirectGroupKeys = new Set<string>();
+
+    for (const item of directNonZipBuffer) {
+      if (consumedDirectFiles.has(item.file)) {
+        for (const gk of validDirectGroupKeys) {
+          if (emittedDirectGroupKeys.has(gk)) continue;
+          const grp = directLapGroups.get(gk)!;
+          if (!grp.some((it) => it.file === item.file)) continue;
+          emittedDirectGroupKeys.add(gk);
+          const zipPayload: Record<string, Uint8Array> = {};
+          for (const it of grp) {
+            zipPayload[it.baseName] = new Uint8Array(await it.file.arrayBuffer());
+          }
+          const packedBytes = zipSync(zipPayload, { level: 1 });
+          const sortedGrp = [...grp].sort((a, b) => a.lapNum - b.lapNum);
+          const cleanPrefix = grp[0].prefixRaw.replace(/[\s,_-]+$/, '').trim() || 'MultiLap_Session';
+          const repackedFile = new File([packedBytes.slice()], `${cleanPrefix}.zip`, {
+            type: 'application/zip',
+          });
+          MERGED_LAP_GROUP_BY_FILE.set(repackedFile, {
+            sessionPrefix: cleanPrefix,
+            fileCount: sortedGrp.length,
+            filenames: sortedGrp.map((it) => it.baseName),
+            lapNumbers: sortedGrp.map((it) => it.lapNum),
+          });
+          outFiles.push(repackedFile);
+        }
+        continue;
+      }
+
+      const dotIdx = item.baseName.lastIndexOf('.');
+      const stem = (dotIdx > 0 ? item.baseName.slice(0, dotIdx) : item.baseName).toLowerCase();
+      const matchedHint = directHintsByStem.get(stem) || directConsensusHint;
+      if (matchedHint) {
+        COMPANION_VEHICLE_HINT_BY_FILE.set(item.file, matchedHint);
+      }
+      const matchedLdx = directLdxByStem.get(stem);
+      if (matchedLdx) {
+        COMPANION_LDX_BYTES_BY_FILE.set(item.file, matchedLdx);
+      }
+      outFiles.push(item.file);
+    }
+  }
+
+  const sourceArchiveName =
+    unpackedArchiveNames.length === 1
+      ? unpackedArchiveNames[0]
+      : unpackedArchiveNames.length > 1
+        ? `${unpackedArchiveNames.length} ZIP archives`
+        : null;
+
+  return {
+    files: outFiles,
+    sourceArchiveName,
+    ignoredCompanionCount: totalIgnoredCompanions,
+  };
 }
 
 export async function parseAndSolveUploadedFile(
@@ -4093,6 +4798,14 @@ export async function parseAndSolveUploadedFile(
         !base.startsWith('__')
       );
     });
+    const ldxMap = new Map<string, Uint8Array>();
+    for (const [name, eb] of allEntries) {
+      const base = (name.split('/').pop() || name).trim();
+      if (base.toLowerCase().endsWith('.ldx') && eb.length > 0) {
+        const dot = base.lastIndexOf('.');
+        ldxMap.set((dot > 0 ? base.slice(0, dot) : base).toLowerCase(), eb);
+      }
+    }
     const rawEntries = allEntries
       .filter(([name]) => {
         const base = name.split('/').pop() || name;
@@ -4115,16 +4828,20 @@ export async function parseAndSolveUploadedFile(
         );
       }
       throw new Error(
-        'ZIP archive contains no supported telemetry logs (.xrk, .xrz, .csv, .vbo, .tsv, .msl, .txt).'
+        'ZIP archive contains no supported telemetry logs (.xrk, .xrz, .zrk, .ld, .ibt, .csv, .vbo, .tsv, .msl, .txt, .log).'
       );
     }
     fileCount = entries.length;
     if (entries.length === 1) {
       const [entryName, entryBytes] = entries[0];
+      const base = (entryName.split('/').pop() || entryName).trim();
+      const dot = base.lastIndexOf('.');
+      const stem = (dot > 0 ? base.slice(0, dot) : base).toLowerCase();
       const parsed = parseSingleTelemetryBytes(
         entryBytes,
         entryName,
-        params.channel_overrides
+        params.channel_overrides,
+        ldxMap.get(stem)
       );
       detectedPlatform = parsed.platform;
       mappings = parsed.mappings;
@@ -4135,12 +4852,16 @@ export async function parseAndSolveUploadedFile(
       let lastParseErr: unknown = null;
       let validFileCount = 0;
       for (const [entryName, entryBytes] of entries) {
+        const base = (entryName.split('/').pop() || entryName).trim();
+        const dot = base.lastIndexOf('.');
+        const stem = (dot > 0 ? base.slice(0, dot) : base).toLowerCase();
         let parsed: ReturnType<typeof parseSingleTelemetryBytes>;
         try {
           parsed = parseSingleTelemetryBytes(
             entryBytes,
             entryName,
-            params.channel_overrides
+            params.channel_overrides,
+            ldxMap.get(stem)
           );
         } catch (err) {
           lastParseErr = err;
@@ -4174,7 +4895,12 @@ export async function parseAndSolveUploadedFile(
       }
     }
   } else {
-    const parsed = parseSingleTelemetryBytes(buf, file.name, params.channel_overrides);
+    const parsed = parseSingleTelemetryBytes(
+      buf,
+      file.name,
+      params.channel_overrides,
+      COMPANION_LDX_BYTES_BY_FILE.get(file)
+    );
     detectedPlatform = parsed.platform;
     mappings = parsed.mappings;
     const segs = segmentSamplesIntoLaps(parsed.samples, parsed.beacons);
@@ -4262,7 +4988,9 @@ function solveParsedTelemetrySession(
   const chassis = resolveChassis(
     params.chassis_id,
     params.custom_make_model,
-    params.custom_vehicle_category
+    params.custom_vehicle_category,
+    params.custom_drivetrain_loss_pct,
+    params.custom_fuel_tank_lbs
   );
   const classRule = resolveClassRule(params.target_class);
   const { saeCf, stdCf, dinCf, rhoAir } = computeSaeJ1349(
@@ -4387,11 +5115,37 @@ function solveParsedTelemetrySession(
       rawLapMetrics.forEach((m) => sessionFlyingSet.add(m.lap));
     }
   } else {
+    const maxShortDist = rawLapMetrics.reduce(
+      (mx, m) => Math.max(mx, obdSpeedFused ? m.intVM : m.gpsM),
+      0
+    );
+    const minFullDist =
+      rawLapMetrics.length >= 2 && maxShortDist >= 1000.0 ? 0.75 * maxShortDist : 0.0;
+    const hasNonzeroFull = rawLapMetrics.some((m) => {
+      const dm = obdSpeedFused ? m.intVM : m.gpsM;
+      return m.lap !== 0 && m.dur > 30.0 && dm >= minFullDist;
+    });
     rawLapMetrics
-      .filter((m) => m.satsOk >= 0.8 && m.dur > 30.0)
+      .filter((m) => {
+        const dm = obdSpeedFused ? m.intVM : m.gpsM;
+        return (
+          m.satsOk >= 0.8 &&
+          m.dur > 30.0 &&
+          dm >= minFullDist &&
+          (m.lap !== 0 || !hasNonzeroFull)
+        );
+      })
       .forEach((m) => sessionFlyingSet.add(m.lap));
     if (sessionFlyingSet.size === 0) {
       weakGpsFallback = !rawLapMetrics.some((m) => m.satsOk >= 0.8);
+      rawLapMetrics
+        .filter((m) => {
+          const dm = obdSpeedFused ? m.intVM : m.gpsM;
+          return m.dur > 30.0 && dm >= minFullDist && (m.lap !== 0 || !hasNonzeroFull);
+        })
+        .forEach((m) => sessionFlyingSet.add(m.lap));
+    }
+    if (sessionFlyingSet.size === 0) {
       rawLapMetrics.forEach((m) => sessionFlyingSet.add(m.lap));
     }
   }
@@ -5371,7 +6125,8 @@ function solveParsedTelemetrySession(
     for (let edge = rpmCalLo; edge < rpmTopEdge; edge += 250) calCenters.push(edge + 125);
   }
 
-  // Prefer Gears 3 & 4 when both are well-populated across >= 2 shared RPM bins to avoid single-chute 5th-gear wind bias
+  // Prefer Gears 3 & 4 when both are well-populated across >= 2 shared RPM bins to avoid single-chute 5th-gear wind bias;
+  // on unlisted close-ratio 7/8-speed cars (!hasDeclaredGears), include Gear 5 too when G4/G5 share >= 2 bins across multiple headings.
   const calG34 = cal.filter((o) => o.gear === 3 || o.gear === 4);
   const g3CalCnt = calG34.filter((o) => o.gear === 3).length;
   const g4CalCnt = calG34.filter((o) => o.gear === 4).length;
@@ -5385,7 +6140,28 @@ function solveParsedTelemetrySession(
     if (sharedBins.length >= 2) useG34 = true;
   }
 
-  const calOls = useG34 ? calG34 : cal;
+  let includeG5CloseRatio = false;
+  if (!gpsOnlyMode && useG34 && !hasDeclaredGears) {
+    const calG5 = cal.filter((o) => o.gear === 5);
+    if (calG5.length >= 20 && g4CalCnt >= 20) {
+      const meanSin5 = calG5.reduce((a, o) => a + o.hdg_sin, 0) / calG5.length;
+      const meanCos5 = calG5.reduce((a, o) => a + o.hdg_cos, 0) / calG5.length;
+      if (Math.hypot(meanSin5, meanCos5) < 0.82) {
+        const shared45 = calCenters.filter((c) => {
+          const n4 = cal.filter((o) => o.gear === 4 && o.rpm >= c - 125 && o.rpm < c + 125).length;
+          const n5 = calG5.filter((o) => o.rpm >= c - 125 && o.rpm < c + 125).length;
+          return n4 >= 5 && n5 >= 5;
+        });
+        if (shared45.length >= 2) includeG5CloseRatio = true;
+      }
+    }
+  }
+
+  const calOls = includeG5CloseRatio
+    ? cal.filter((o) => o.gear === 3 || o.gear === 4 || o.gear === 5)
+    : useG34
+      ? calG34
+      : cal;
   const calGears = new Set(calOls.map((o) => o.gear));
   const bvals = calCenters.filter((c) => calOls.some((o) => o.rpm >= c - 125 && o.rpm < c + 125));
 
@@ -5407,12 +6183,23 @@ function solveParsedTelemetrySession(
     (1.0 - boundPct) * kAeroPrior,
     Math.min((1.0 + boundPct) * kAeroPrior, kAeroUnconstrained)
   );
+  const isStockSpecOverride =
+    hasVisionOverride &&
+    Boolean(params.vision_override_label && params.vision_override_label.includes('Stock Spec'));
+  const sigPrior = Math.max(boundPct, 0.08) * Math.max(kAeroPrior, 1e-6);
+  const sigOls = Math.max(kAeroSe, 0.04 * Math.max(kAeroPrior, 1e-6));
+  const wData = Math.min(
+    0.8,
+    Math.max(0.15, (sigPrior * sigPrior) / (sigPrior * sigPrior + sigOls * sigOls))
+  );
   const kAeroFitted = gpsOnlyMode
     ? kAeroPrior
     : params.bound_cda_prior
-    ? hasVisionOverride
-      ? 0.65 * kAeroPrior + 0.35 * clampedK
-      : 0.35 * kAeroPrior + 0.65 * clampedK
+    ? isStockSpecOverride
+      ? (1.0 - wData) * kAeroPrior + wData * clampedK
+      : hasVisionOverride
+        ? 0.65 * kAeroPrior + 0.35 * clampedK
+        : 0.35 * kAeroPrior + 0.65 * clampedK
     : Math.max(0.0, kAeroUnconstrained);
   const fittedCdaM2 = gpsOnlyMode
     ? effectiveCdaM2
@@ -6373,8 +7160,8 @@ function solveParsedTelemetrySession(
     verdictSubtitle = `Adjusted Wt/HP ${adjustedWtHp.toFixed(2)} : 1 clears ${classRule.label} minimum ${classRule.min_wt_hp.toFixed(2)} : 1 (+${marginWtHp.toFixed(2)} margin) with all 6 Anti-Cheat Gates clear.`;
   }
 
-  // 8. Build Track Map Stations (every 10m)
-  const trackMap: TrackMapStation[] = [];
+  // 8. Build Track Map Stations (every 10m) & align closed-loop origin (s_m = 0) to circuit Start/Finish
+  const rawTrackMap: TrackMapStation[] = [];
   const wotThresh = Math.max(1, Math.floor(activeWindowSet.size / 5));
   for (let i = 0; i < nGrid; i += 2) {
     const wCnt = stationWotCounts[i] + (stationWotCounts[i + 1] || 0);
@@ -6385,7 +7172,7 @@ function solveParsedTelemetrySession(
       for (const g of gList) counts.set(g, (counts.get(g) || 0) + 1);
       domGear = [...counts.entries()].reduce((a, b) => (b[1] > a[1] ? b : a))[0];
     }
-    trackMap.push({
+    rawTrackMap.push({
       s_m: Number(sGrid[i].toFixed(1)),
       x_m: Number(gridX[i].toFixed(2)),
       y_m: Number(gridY[i].toFixed(2)),
@@ -6398,6 +7185,9 @@ function solveParsedTelemetrySession(
       dominant_gear: domGear,
     });
   }
+  const trackMap: TrackMapStation[] = isClosedLoop
+    ? alignClosedLoopTrackMapToStartFinish(rawTrackMap)
+    : rawTrackMap;
 
   const medLatFinal = median(gridLat);
   const medLonFinal = median(gridLon);
@@ -6557,7 +7347,9 @@ export async function extractTelemetryHeaderPreview(file: File): Promise<RawHead
       .sort(([a], [b]) => a.localeCompare(b, undefined, { numeric: true }));
     const entries = filterZipTelemetryEntries(rawEntries);
     if (entries.length === 0) {
-      throw new Error('ZIP archive contains no supported telemetry files (.xrk, .xrz, .csv, .vbo, .tsv, .msl, .txt).');
+      throw new Error(
+        'ZIP archive contains no supported telemetry files (.xrk, .xrz, .zrk, .ld, .ibt, .csv, .vbo, .tsv, .msl, .txt, .log).'
+      );
     }
     const pick = entries[Math.min(2, entries.length - 1)];
     label = `${file.name} -> ${pick[0]}`;
@@ -6565,14 +7357,18 @@ export async function extractTelemetryHeaderPreview(file: File): Promise<RawHead
     targetBytes = pick[1];
   }
 
-  if (isXrkOrXrzBytes(targetBytes, targetName)) {
-    const xrk = parseXrkBytes(targetBytes, targetName);
+  if (isSupportedBinaryTelemetryBytes(targetBytes, targetName)) {
+    const binParsed = parseSupportedBinaryTelemetryBytes(
+      targetBytes,
+      targetName,
+      COMPANION_LDX_BYTES_BY_FILE.get(file)
+    );
     const chosenIdxs: number[] = [];
-    const contigCap = Math.min(80, xrk.rowCount);
+    const contigCap = Math.min(80, binParsed.rowCount);
     for (let k = 0; k < contigCap; k++) {
       chosenIdxs.push(k);
     }
-    const remCount = xrk.rowCount - contigCap;
+    const remCount = binParsed.rowCount - contigCap;
     if (remCount > 0) {
       const strideSlots = Math.min(240, remCount);
       for (let s = 0; s < strideSlots; s++) {
@@ -6583,21 +7379,24 @@ export async function extractTelemetryHeaderPreview(file: File): Promise<RawHead
         chosenIdxs.push(contigCap + idxInRem);
       }
     }
-    const sampleRows = chosenIdxs.map((rowIdx) => xrk.columns.map((col) => col[rowIdx]));
+    const sampleRows = chosenIdxs.map((rowIdx) => binParsed.columns.map((col) => col[rowIdx]));
     return {
       filename: label,
-      headers: xrk.headers,
-      units: xrk.units,
+      headers: binParsed.headers,
+      units: binParsed.units,
       sampleRows,
       contiguousRows: contigCap,
     };
   }
 
   const lowerTarget = targetName.toLowerCase();
-  if (lowerTarget.endsWith('.xrk') || lowerTarget.endsWith('.xrz')) {
+  if (lowerTarget.endsWith('.xrk') || lowerTarget.endsWith('.xrz') || lowerTarget.endsWith('.zrk')) {
     throw new Error(
-      `File "${targetName}" does not have a valid AiM RaceStudio .XRK or zlib-compressed .XRZ binary header.`
+      `File "${targetName}" does not have a valid AiM RaceStudio .XRK/.XRZ/.ZRK binary header.`
     );
+  }
+  if (lowerTarget.endsWith('.ld') || lowerTarget.endsWith('.ibt')) {
+    parseSupportedBinaryTelemetryBytes(targetBytes, targetName);
   }
 
   if (file.name.toLowerCase().endsWith('.zip')) {
@@ -6920,10 +7719,79 @@ export interface StagedTelemetryReadiness {
   detectedGearSummary?: string | null;
   hasFuelChannel?: boolean;
   vehicleHeaderHint?: string | null;
+  inferredVehicleQuery?: string | null;
   outsideTempF?: number | null;
   autoDetectedChassisId?: string | null;
   autoDetectedTireCompound?: TireCompound | null;
   autoDetectReason?: string | null;
+}
+
+const GENERIC_NON_VEHICLE_HEADER_RE =
+  /^(?:default|unknown|none|n\/?a|null|undefined|car(?:\s*\d+)?|vehicle(?:\s*\d+)?|chassis|test|track|race|session|aim|racestudio|rs3|vbox\d*|racelogic|motec|garmin|catalyst|racebox|trackaddict|racechrono|harrys?|laptimer|obd(?:ii|2|link)?|gps|iracing|telemetry|\d+)$/i;
+
+function sanitizeVehicleHeaderHint(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const cleaned = raw
+    .replace(/^["']|["']$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (cleaned.length < 2 || cleaned.length > 68) return null;
+  if (GENERIC_NON_VEHICLE_HEADER_RE.test(cleaned)) return null;
+  return cleaned;
+}
+
+function extractFilenameVehicleCandidate(outerFilename: string, innerFilename: string): string | null {
+  const rawJoined = `${outerFilename} ${innerFilename}`
+    .replace(/\.(?:csv|xrk|xrz|zrk|vbo|ldx?|ibt|zip|msl|tsv|txt|log)\b/gi, ' ')
+    // Strip logger / hardware prefixes BEFORE scanning car tokens (e.g. "AiM_RS3" != "Audi RS3", "VBOX0036" != "#036 M3")
+    .replace(
+      /\b(?:aim[\s_-]*rs[23]?|motec[\s_-]*i2(?:pro)?|garmin[\s_-]*catalyst|racebox[\s_-]*(?:pro|mini)?|vbox\d*|racelogic|trackaddict|racechrono|ptpa|tamper[\s_-]*gate\d+)\b/gi,
+      ' '
+    )
+    // Strip track names, lap numbers, dates, and generic session words
+    .replace(
+      /\b(?:sonoma|thunderhill|thill|laguna[\s_-]*seca|buttonwillow|willow[\s_-]*springs|chuckwalla|watkins[\s_-]*glen|road[\s_-]*(?:atlanta|america)|sebring|cota|vir|barber|mid[\s_-]*ohio|lime[\s_-]*rock|ridge|portland|east|west|full|bypass|cyclone|lap[\s_-]*\d+|session|race|qualifying|practice|stint|obd|gps|native|midlapstart)\b/gi,
+      ' '
+    )
+    .replace(/\b20\d{2}[-_]?\d{2}[-_]?\d{2}(?:[-_]\d{4,6})?\b/g, ' ')
+    .replace(/\b\d{1,2}[-_]\d{1,2}[-_](?:20)?\d{2}\b/g, ' ')
+    .replace(/[_,]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (!rawJoined) return null;
+
+  const explicitCarPatterns: Array<{ re: RegExp; canonical?: string }> = [
+    { re: /\b(?:19[89]\d|20[0-2]\d)\s+(?:audi|bmw|porsche|lotus|chevy|chevrolet|ford|toyota|subaru|honda|acura|mazda|nissan|vw|volkswagen|mercedes|hyundai|cadillac|dodge|lexus|mitsubishi|tesla)\s+[a-z0-9-]+(?:\s+[a-z0-9-]+)?/i },
+    { re: /\blotus[\s-]+(?:elise|exige|evora|emira)\b/i },
+    { re: /\b(?:992|991|997|996)[\s-]+gt3(?:\s*rs)?\b/i, canonical: 'Porsche 911 GT3' },
+    { re: /\b(?:718|981)[\s-]+(?:cayman[\s-]+)?gt4(?:\s*rs)?\b/i, canonical: 'Porsche Cayman GT4' },
+    { re: /\b(?:981|987|718)[\s-]+cayman(?:\s+s|\s+gts)?\b/i },
+    { re: /\baudi[\s-]+(?:rs\s*3|tt\s*rs|ttrs|rs\s*4|rs\s*5|s3|s4|s5|tts|r8)\b/i },
+    { re: /\b(?:gr86|toyota\s+86|gt86|subaru\s+brz|\bbrz\b)\b/i, canonical: '2023 Toyota GR86 / Subaru BRZ' },
+    { re: /\bhonda[\s-]+s2000|\bs2000\b/i, canonical: 'Honda S2000' },
+    { re: /\bcivic[\s-]+type[\s-]+r|\bfl5\b|\bfk8\b/i, canonical: 'Honda Civic Type R' },
+    { re: /\b(?:c5|c6|c7|c8)[\s-]+(?:corvette|z06|grand\s+sport|gs|zr1)\b/i },
+    { re: /\bcorvette[\s-]+(?:c5|c6|c7|c8|z06)\b/i },
+    { re: /\bmustang[\s-]+(?:gt350r?|gt500|mach\s*1|dark\s*horse|gt)\b/i },
+    { re: /\bcamaro[\s-]+(?:ss\s*1le|zl1(?:\s*1le)?|1le|ss|z28)\b/i },
+    { re: /\b(?:gr\s+)?supra\b|\ba90\s+supra\b/i, canonical: 'Toyota GR Supra 3.0' },
+    { re: /\bbmw[\s-]+(?:m240i|m2|m3|m4|330c?i|128i|135i)\b/i },
+    { re: /\b(?:g80|f80|e92|e90)[\s-]+m3\b/i },
+    { re: /\b(?:g87|f87)[\s-]+m2\b/i },
+    { re: /\b(?:vw|volkswagen)?[\s-]*golf[\s-]+(?:r|gti)\b/i },
+    { re: /\belantra[\s-]+n\b/i, canonical: 'Hyundai Elantra N' },
+    { re: /\bwrx[\s-]+sti\b|\bsubaru[\s-]+sti\b/i, canonical: 'Subaru WRX STI' },
+    { re: /\b(?:na|nb|nc|nd[12]?)\s+miata\b|\bmx-?5\s+miata\b/i },
+  ];
+
+  for (const pat of explicitCarPatterns) {
+    const m = rawJoined.match(pat.re);
+    if (m) {
+      return pat.canonical || m[0].replace(/\s+/g, ' ').trim();
+    }
+  }
+  return null;
 }
 
 function extractCsvVehicleHeaderHint(bytes: Uint8Array): string | null {
@@ -6965,98 +7833,85 @@ function extractCsvVehicleHeaderHint(bytes: Uint8Array): string | null {
 function inferAutoDetectedVehicle(
   outerFilename: string,
   innerFilename: string,
-  vehicleHeaderHint: string | null,
-  rawGearMedians: number[],
-  p99Rpm: number
-): { chassisId: string | null; tireCompound: TireCompound | null; reason: string | null } {
-  const combined = `${vehicleHeaderHint || ''} ${outerFilename} ${innerFilename}`.toLowerCase();
-  const srcLabel = vehicleHeaderHint ? `telemetry header "${vehicleHeaderHint}"` : 'telemetry filename';
+  vehicleHeaderHint: string | null
+): {
+  chassisId: string | null;
+  tireCompound: TireCompound | null;
+  inferredVehicleQuery: string | null;
+  reason: string | null;
+} {
+  const cleanHeader = sanitizeVehicleHeaderHint(vehicleHeaderHint);
+  const strippedFiles = `${outerFilename} ${innerFilename}`
+    .replace(/\b(?:aim[\s_-]*rs[23]?|vbox\d*|motec[\s_-]*i2(?:pro)?|garmin[\s_-]*catalyst|racebox[\s_-]*pro)\b/gi, ' ')
+    .toLowerCase();
+  const combined = `${cleanHeader || ''} ${strippedFiles}`.toLowerCase();
+  const srcLabel = cleanHeader ? `telemetry header "${cleanHeader}"` : 'telemetry filename';
 
-  if (/spec[\s_-]*e46|\bse46\b|\b330ci\b|\b330i\b|\bm54b30\b/.test(combined)) {
+  // Only match track/spec race profiles when explicitly named in header or filename (never from VBOX serials or gear ratios alone)
+  if (/spec[\s_-]*e46|\bse46\b/.test(combined)) {
     return {
       chassisId: 'bmw_spec_e46',
       tireCompound: 'hoosier_rces',
+      inferredVehicleQuery: null,
       reason: `Auto-detected from ${srcLabel}`,
     };
   }
-  if (/\be36\b|\be46[\s_-]*m3\b|\bst[34][\s_-]*m3\b|\bm3\b|\bs54\b|\bs52\b|\bvbox0036\b/.test(combined)) {
+  if (/\be36[\s_-]*m3\b|\be46[\s_-]*m3\b|\bst[34][\s_-]*m3\b|#0?36\b.*\bm3\b/.test(combined)) {
     return {
       chassisId: 'bmw_e36_e46_m3',
       tireCompound: 'r_comp_200tw',
+      inferredVehicleQuery: null,
       reason: `Auto-detected from ${srcLabel}`,
     };
   }
-  if (/\bc5\b|\bz06\b|\bcorvette\b|\bls6\b/.test(combined)) {
-    return {
-      chassisId: 'chevy_c5_z06',
-      tireCompound: 'r_comp_200tw',
-      reason: `Auto-detected from ${srcLabel}`,
-    };
-  }
-  if (/\b981\b|\b987\b|\bcayman\b/.test(combined)) {
-    return {
-      chassisId: 'porsche_981_cayman',
-      tireCompound: 'r_comp_200tw',
-      reason: `Auto-detected from ${srcLabel}`,
-    };
-  }
-  if (/\bs2000\b|\bf22c\b|\bap2\b/.test(combined)) {
-    return {
-      chassisId: 'honda_s2000_cr',
-      tireCompound: 'r_comp_200tw',
-      reason: `Auto-detected from ${srcLabel}`,
-    };
-  }
-  if (/\bmx-?5[\s_-]*cup\b|\bglobal[\s_-]*cup\b|\bnd2\b/.test(combined)) {
+  if (/\bmx-?5[\s_-]*cup\b|\bglobal[\s_-]*cup\b/.test(combined)) {
     return {
       chassisId: 'mazda_nd_mx5_cup',
       tireCompound: 'slick',
+      inferredVehicleQuery: null,
       reason: `Auto-detected from ${srcLabel}`,
     };
   }
-  if (/\bgr86\b|\bbrz\b|\bfa24\b/.test(combined)) {
+  if (/\bc5[\s_-]*z06\b|#0?77\b.*\bz06\b/.test(combined)) {
     return {
-      chassisId: 'toyota_gr86',
+      chassisId: 'chevy_c5_z06',
       tireCompound: 'r_comp_200tw',
+      inferredVehicleQuery: null,
       reason: `Auto-detected from ${srcLabel}`,
     };
   }
-  if (/\bnb2?\b|\bmiata\b/.test(combined)) {
+  if (/\b981[\s_-]*cayman\b.*\bclubsport\b/.test(combined)) {
     return {
-      chassisId: 'mazda_nb_miata',
+      chassisId: 'porsche_981_cayman',
       tireCompound: 'r_comp_200tw',
+      inferredVehicleQuery: null,
+      reason: `Auto-detected from ${srcLabel}`,
+    };
+  }
+  if (/\bs2000[\s_-]*cr\b|\bst4[\s_-]*s2000\b/.test(combined)) {
+    return {
+      chassisId: 'honda_s2000_cr',
+      tireCompound: 'r_comp_200tw',
+      inferredVehicleQuery: null,
       reason: `Auto-detected from ${srcLabel}`,
     };
   }
 
-  // Kinematic transmission gear-ratio (RPM / km/h) + redline fingerprint when filename/header is generic (e.g. VBOX0080.csv)
-  const g3M3 = rawGearMedians.find((r) => r >= 56.0 && r <= 60.5);
-  const g4M3 = rawGearMedians.find((r) => r >= 41.4 && r <= 44.6);
-  if (g3M3 !== undefined && g4M3 !== undefined) {
-    const step = g3M3 / g4M3;
-    if (step >= 1.31 && step <= 1.39 && p99Rpm >= 7100) {
-      return {
-        chassisId: 'bmw_e36_e46_m3',
-        tireCompound: 'r_comp_200tw',
-        reason: `Auto-detected from ${g3M3.toFixed(1)}/${g4M3.toFixed(1)} RPM/(km/h) gears & ${Math.round(p99Rpm).toLocaleString()} RPM`,
-      };
-    }
+  // Otherwise check if log header or filename names a production / HPDE vehicle for AI Spec Lookup
+  const filenameCand = extractFilenameVehicleCandidate(outerFilename, innerFilename);
+  const queryCand = cleanHeader || filenameCand;
+  if (queryCand) {
+    return {
+      chassisId: null,
+      tireCompound: null,
+      inferredVehicleQuery: queryCand,
+      reason: cleanHeader
+        ? `Detected "${cleanHeader}" in telemetry header`
+        : `Detected "${queryCand}" in filename`,
+    };
   }
 
-  const g3Se46 = rawGearMedians.find((r) => r >= 48.8 && r <= 52.2);
-  const g4Se46 = rawGearMedians.find((r) => r >= 36.3 && r <= 39.0);
-  if (g3Se46 !== undefined && g4Se46 !== undefined) {
-    const step = g3Se46 / g4Se46;
-    if (step >= 1.3 && step <= 1.38 && p99Rpm >= 6100 && p99Rpm <= 6980) {
-      return {
-        chassisId: 'bmw_spec_e46',
-        tireCompound: 'hoosier_rces',
-        reason: `Auto-detected from ${g3Se46.toFixed(1)}/${g4Se46.toFixed(1)} RPM/(km/h) gears & ${Math.round(p99Rpm).toLocaleString()} RPM`,
-      };
-    }
-  }
-
-  return { chassisId: null, tireCompound: null, reason: null };
+  return { chassisId: null, tireCompound: null, inferredVehicleQuery: null, reason: null };
 }
 
 export function getPresetInspectionSummary(presetId: string): StagedTelemetryReadiness | null {
@@ -7190,17 +8045,24 @@ export async function checkStagedTelemetryReadiness(
     let outsideTempF: number | null = null;
 
     const inspectMetadataOnSingleBytes = (entryBytes: Uint8Array, entryName: string) => {
-      if (isXrkOrXrzBytes(entryBytes, entryName)) {
+      if (isSupportedBinaryTelemetryBytes(entryBytes, entryName)) {
         try {
-          const xrk = parseXrkBytes(entryBytes, entryName);
-          if (xrk.metadata.vehicle && xrk.metadata.vehicle.trim()) {
-            vehicleHeaderHint = xrk.metadata.vehicle.trim();
+          const binParsed = parseSupportedBinaryTelemetryBytes(
+            entryBytes,
+            entryName,
+            COMPANION_LDX_BYTES_BY_FILE.get(file)
+          );
+          if (binParsed.metadata.vehicle && binParsed.metadata.vehicle.trim()) {
+            vehicleHeaderHint = binParsed.metadata.vehicle.trim();
           }
-          if (xrk.metadata.outsideTempC !== null && Number.isFinite(xrk.metadata.outsideTempC)) {
-            outsideTempF = Number(((xrk.metadata.outsideTempC * 9.0) / 5.0 + 32.0).toFixed(1));
+          if (
+            binParsed.metadata.outsideTempC !== null &&
+            Number.isFinite(binParsed.metadata.outsideTempC)
+          ) {
+            outsideTempF = Number(((binParsed.metadata.outsideTempC * 9.0) / 5.0 + 32.0).toFixed(1));
           }
         } catch {
-          // Ignore XRK metadata fallback errors
+          // Ignore binary metadata fallback errors
         }
       } else {
         vehicleHeaderHint = extractCsvVehicleHeaderHint(entryBytes);
@@ -7209,6 +8071,14 @@ export async function checkStagedTelemetryReadiness(
 
     if (file.name.toLowerCase().endsWith('.zip')) {
       const unzipped = unzipSync(buf);
+      const ldxMap = new Map<string, Uint8Array>();
+      for (const [name, eb] of Object.entries(unzipped)) {
+        const base = (name.split('/').pop() || name).trim();
+        if (base.toLowerCase().endsWith('.ldx') && eb.length > 0) {
+          const dot = base.lastIndexOf('.');
+          ldxMap.set((dot > 0 ? base.slice(0, dot) : base).toLowerCase(), eb);
+        }
+      }
       const rawEntries = Object.entries(unzipped)
         .filter(([name]) => {
           const base = name.split('/').pop() || name;
@@ -7225,9 +8095,17 @@ export async function checkStagedTelemetryReadiness(
 
       if (entries.length === 1) {
         const [entryName, entryBytes] = entries[0];
+        const base = (entryName.split('/').pop() || entryName).trim();
+        const dot = base.lastIndexOf('.');
+        const stem = (dot > 0 ? base.slice(0, dot) : base).toLowerCase();
         innerEntryName = entryName;
         inspectMetadataOnSingleBytes(entryBytes, entryName);
-        const parsed = parseSingleTelemetryBytes(entryBytes, entryName, channelOverrides);
+        const parsed = parseSingleTelemetryBytes(
+          entryBytes,
+          entryName,
+          channelOverrides,
+          ldxMap.get(stem)
+        );
         detectedPlatform = parsed.platform;
         mappings = parsed.mappings;
         const segs = segmentSamplesIntoLaps(parsed.samples, parsed.beacons);
@@ -7238,9 +8116,17 @@ export async function checkStagedTelemetryReadiness(
         let autoLap = 1;
         let validFileCount = 0;
         for (const [entryName, entryBytes] of entries) {
+          const base = (entryName.split('/').pop() || entryName).trim();
+          const dot = base.lastIndexOf('.');
+          const stem = (dot > 0 ? base.slice(0, dot) : base).toLowerCase();
           let parsed: ReturnType<typeof parseSingleTelemetryBytes>;
           try {
-            parsed = parseSingleTelemetryBytes(entryBytes, entryName, channelOverrides);
+            parsed = parseSingleTelemetryBytes(
+              entryBytes,
+              entryName,
+              channelOverrides,
+              ldxMap.get(stem)
+            );
           } catch {
             continue;
           }
@@ -7268,7 +8154,12 @@ export async function checkStagedTelemetryReadiness(
       }
     } else {
       inspectMetadataOnSingleBytes(buf, file.name);
-      const parsed = parseSingleTelemetryBytes(buf, file.name, channelOverrides);
+      const parsed = parseSingleTelemetryBytes(
+        buf,
+        file.name,
+        channelOverrides,
+        COMPANION_LDX_BYTES_BY_FILE.get(file)
+      );
       detectedPlatform = parsed.platform;
       mappings = parsed.mappings;
       const segs = segmentSamplesIntoLaps(parsed.samples, parsed.beacons);
@@ -7403,12 +8294,42 @@ export async function checkStagedTelemetryReadiness(
         rawLapMetrics.forEach((m) => sessionFlyingSet.add(m.lap));
       }
     } else {
+      const maxShortDist = rawLapMetrics.reduce(
+        (mx, m) => Math.max(mx, obdSpeedFused ? m.intVM : m.gpsM),
+        0
+      );
+      const minFullDist =
+        rawLapMetrics.length >= 2 && maxShortDist >= 1000.0 ? 0.75 * maxShortDist : 0.0;
+      const hasNonzeroFull = rawLapMetrics.some((m) => {
+        const dm = obdSpeedFused ? m.intVM : m.gpsM;
+        return m.lap !== 0 && m.dur > 30.0 && dm >= minFullDist;
+      });
       rawLapMetrics
-        .filter((m) => m.satsOk >= 0.8 && m.dur > 30.0)
+        .filter((m) => {
+          const dm = obdSpeedFused ? m.intVM : m.gpsM;
+          return (
+            m.satsOk >= 0.8 &&
+            m.dur > 30.0 &&
+            dm >= minFullDist &&
+            (m.lap !== 0 || !hasNonzeroFull)
+          );
+        })
         .forEach((m) => sessionFlyingSet.add(m.lap));
+      if (sessionFlyingSet.size === 0) {
+        rawLapMetrics
+          .filter((m) => {
+            const dm = obdSpeedFused ? m.intVM : m.gpsM;
+            return m.dur > 30.0 && dm >= minFullDist && (m.lap !== 0 || !hasNonzeroFull);
+          })
+          .forEach((m) => sessionFlyingSet.add(m.lap));
+      }
       if (sessionFlyingSet.size === 0) {
         rawLapMetrics.forEach((m) => sessionFlyingSet.add(m.lap));
       }
+    }
+
+    if (!vehicleHeaderHint) {
+      vehicleHeaderHint = COMPANION_VEHICLE_HINT_BY_FILE.get(file) || null;
     }
 
     const allConcat: RawSample[] = [];
@@ -7431,16 +8352,11 @@ export async function checkStagedTelemetryReadiness(
         ? fallbackRpms[Math.min(fallbackRpms.length - 1, Math.floor(fallbackRpms.length * 0.99))]
         : 0;
 
-    const unsup = gpsOnlyMode
-      ? { clusters: [] as DetectedGearCluster[], gearBands: {} as Record<number, [number, number]> }
-      : detectGearClusters(allConcat);
-    const rawGearMedians = unsup.clusters.map((c) => c.rpm_per_kmh);
+    const outerContextName = OUTER_ARCHIVE_NAME_BY_FILE.get(file) || file.name;
     const autoVeh = inferAutoDetectedVehicle(
-      file.name,
+      outerContextName,
       innerEntryName,
-      vehicleHeaderHint,
-      rawGearMedians,
-      p99Rpm
+      vehicleHeaderHint
     );
 
     const refChassis = autoVeh.chassisId ? resolveChassis(autoVeh.chassisId) : undefined;
@@ -7671,7 +8587,8 @@ export async function checkStagedTelemetryReadiness(
       maxWotRpm: gpsOnlyMode ? (topFlyMph > 0 ? topFlyMph : null) : p99Rpm > 0 ? Math.round(p99Rpm) : null,
       detectedGearSummary: gpsOnlyMode ? 'GPS-Only WHP Mode' : detectedGearSummary || null,
       hasFuelChannel,
-      vehicleHeaderHint,
+      vehicleHeaderHint: sanitizeVehicleHeaderHint(vehicleHeaderHint),
+      inferredVehicleQuery: autoVeh.inferredVehicleQuery,
       outsideTempF,
       autoDetectedChassisId: autoVeh.chassisId,
       autoDetectedTireCompound: autoVeh.tireCompound,

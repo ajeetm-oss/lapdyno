@@ -516,13 +516,13 @@ export async function runTeamTorqueCalibrationAi(
   });
 
   const aiResult = await generateRuntimeJson<AiCalibrationSynthesis>(
-    `Generate a race team ECU torque-maximization plan from this TrackDyno session JSON:\n${promptSummary}\nReturn JSON with keys: headline_strategy (1 crisp paragraph with exact RPM, lb-ft, and lap-time numbers), zone_actions (array of {zone_id, calibration_action}), calibration_checklist (array of 3 concise ECU dyno/track verification bullets), guardrail_note (1 sentence on SAE J1349 atmospheric margin).`,
+    `Generate a race team ECU torque-maximization plan from this LapDyno session JSON:\n${promptSummary}\nReturn JSON with keys: headline_strategy (1 crisp paragraph with exact RPM, lb-ft, and lap-time numbers), zone_actions (array of {zone_id, calibration_action}), calibration_checklist (array of 3 concise ECU dyno/track verification bullets), guardrail_note (1 sentence on SAE J1349 atmospheric margin).`,
     'You are a championship motorsport engine & ECU calibration engineer optimizing midrange tractive wheel torque under a strict peak WHP limit. Never mention sanctioning-body class names; focus strictly on WHP cap, wheel torque (lb-ft), shift-drop RPM, and straightaway lap-time gain.',
     providerConfig,
     3400
   );
 
-  let engineBadge = 'TrackDyno Physics + ECU Calibration Runtime';
+  let engineBadge = 'LapDyno Physics + ECU Calibration Runtime';
   let headlineStrategy = '';
   let checklist: string[] = [];
   let guardrailNote = '';

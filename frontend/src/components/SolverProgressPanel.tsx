@@ -1,20 +1,15 @@
 import React, { useState } from 'react';
 import { CheckCircle2, ChevronDown, ChevronUp, Cpu, Loader2 } from 'lucide-react';
-import { resolveCorrectionFactor } from '../exportDynoCsv';
-import { computeTeamTorqueSummary } from '../torquePhysics';
+import { useAppPreferences } from '../preferencesContext';
+import {
+  buildCompletedStagesFromAnalysis,
+  type SolveStageItem,
+} from '../solverStages';
 import type { AnalysisResponse } from '../types';
-
-export interface SolveStageItem {
-  id: string;
-  label: string;
-  activeDetail: string;
-  durationMs: number;
-  status: 'pending' | 'running' | 'done';
-  completedSummary?: string;
-}
 
 interface SolverProgressPanelProps {
   stages: SolveStageItem[];
+  analysisFallback?: AnalysisResponse | null;
   progressPct: number;
   elapsedMs: number;
   targetLabel: string | null;
@@ -22,53 +17,28 @@ interface SolverProgressPanelProps {
   defaultExpanded?: boolean;
 }
 
-export function buildStageCompletedSummary(
-  stageId: string,
-  res: AnalysisResponse | null
-): string | undefined {
-  if (!res) return undefined;
-  switch (stageId) {
-    case 'ingest':
-      return `${res.total_samples.toLocaleString()} rows @ ${res.sample_rate_hz.toFixed(1)} Hz • ${res.detected_platform}`;
-    case 'spline': {
-      const elevFt = Math.round(res.elevation_delta_m * 3.28084);
-      return `${res.flying_laps_count} full laps • ${res.track_name} • ${elevFt} ft elevation change mapped`;
-    }
-    case 'gears':
-      return res.gps_only_mode
-        ? `GPS-Only Mode (no OBD RPM) • ${res.wot_samples.toLocaleString()} clean straightaway readings`
-        : `${res.gear_clusters.length} gears detected • ${res.wot_samples.toLocaleString()} full-throttle readings`;
-    case 'ols': {
-      if (res.gps_only_mode) {
-        return `Peak ${res.compliance.peak_whp.toFixed(1)} WHP @ ${res.compliance.peak_rpm} mph • Cd·A locked to ${res.fitted_cda_m2.toFixed(3)} m²`;
-      }
-      const tq = computeTeamTorqueSummary(res, 255, 1.0);
-      return `Peak ${res.compliance.peak_whp.toFixed(1)} WHP @ ${res.compliance.peak_rpm.toLocaleString()} RPM • Peak ${tq.peakWtqLbFt.toFixed(1)} lb-ft @ ${tq.peakWtqRpm.toLocaleString()} RPM`;
-    }
-    case 'sae': {
-      const passCnt = res.anticheat_gates.filter((g) => g.status === 'PASS').length;
-      const sae = resolveCorrectionFactor(res.compliance, 'sae_j1349');
-      return `SAE J1349 weather factor ${sae.toFixed(3)}x • ${passCnt}/${res.anticheat_gates.length} data checks clear`;
-    }
-    default:
-      return undefined;
-  }
-}
-
 export const SolverProgressPanel: React.FC<SolverProgressPanelProps> = ({
   stages,
+  analysisFallback = null,
   progressPct,
   elapsedMs,
   targetLabel,
   completed = false,
   defaultExpanded,
 }) => {
+  const { unitSystem } = useAppPreferences();
   const [isExpanded, setIsExpanded] = useState<boolean>(defaultExpanded ?? !completed);
 
-  if (stages.length === 0) return null;
+  const effectiveStages =
+    stages.length > 0
+      ? stages
+      : completed && analysisFallback
+        ? buildCompletedStagesFromAnalysis(analysisFallback, unitSystem)
+        : [];
 
-  // Compute per-stage live/completed fill percentages without mutating outer state
-  const stageFills = stages.reduce<{ cumMs: number; fills: number[] }>(
+  if (effectiveStages.length === 0) return null;
+
+  const stageFills = effectiveStages.reduce<{ cumMs: number; fills: number[] }>(
     (acc, st) => {
       const startMs = acc.cumMs;
       const dur = Math.max(1, st.durationMs);
@@ -83,8 +53,11 @@ export const SolverProgressPanel: React.FC<SolverProgressPanelProps> = ({
     { cumMs: 0, fills: [] }
   ).fills;
 
+  const displayTimeBadge =
+    elapsedMs >= 1000 ? `${(elapsedMs / 1000).toFixed(2)}s` : `${Math.max(1, Math.round(elapsedMs))} ms`;
+
   if (completed) {
-    const doneCount = stages.filter((s) => s.status === 'done').length || stages.length;
+    const doneCount = effectiveStages.filter((s) => s.status === 'done').length || effectiveStages.length;
     return (
       <section
         id="completed-solver-pipeline"
@@ -94,6 +67,7 @@ export const SolverProgressPanel: React.FC<SolverProgressPanelProps> = ({
         <button
           id="toggle-solver-pipeline-btn"
           type="button"
+          aria-expanded={isExpanded}
           onClick={() => setIsExpanded((v) => !v)}
           className="w-full px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-left hover:bg-[#151C28] transition-colors cursor-pointer"
         >
@@ -105,12 +79,12 @@ export const SolverProgressPanel: React.FC<SolverProgressPanelProps> = ({
               <div className="text-sm sm:text-base font-semibold text-[#F8FAFC] flex flex-wrap items-center gap-2">
                 <span>How This Was Calculated &mdash; {doneCount}-Step Breakdown</span>
                 <span className="text-xs font-mono px-2.5 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/35 text-emerald-300">
-                  Completed in {(elapsedMs / 1000).toFixed(2)}s
+                  Solved in {displayTimeBadge}
                 </span>
               </div>
               {targetLabel && (
                 <p className="text-xs sm:text-sm font-mono text-[#94A3B8] truncate">
-                  File: {targetLabel}
+                  Source: {targetLabel}
                 </p>
               )}
             </div>
@@ -131,9 +105,8 @@ export const SolverProgressPanel: React.FC<SolverProgressPanelProps> = ({
 
         {isExpanded && (
           <div className="px-4 pb-4 pt-3 border-t border-[#1F2937] bg-[#0B0F16]">
-            {/* 5-Stage Telemetry Compute Pipeline Breakdown */}
             <div className="rounded-lg bg-[#090D14] border border-[#1E293B] divide-y divide-[#161F2C]">
-              {stages.map((st, idx) => (
+              {effectiveStages.map((st, idx) => (
                 <div
                   key={st.id}
                   className="px-4 py-2.5 bg-emerald-950/10 flex flex-col gap-1.5"
@@ -145,11 +118,14 @@ export const SolverProgressPanel: React.FC<SolverProgressPanelProps> = ({
                       </div>
                       <div className="min-w-0">
                         <div className="text-sm font-semibold text-[#F1F5F9] flex flex-wrap items-center gap-x-2 gap-y-0.5">
-                          <span className="font-mono text-[#64748B]">0{idx + 1}</span>
+                          <span className="font-mono text-[#8E9EB3]">0{idx + 1}</span>
                           <span>{st.label}</span>
                         </div>
                         <div className="text-xs sm:text-sm font-mono mt-0.5 break-words text-emerald-300/95">
-                          {st.completedSummary ?? st.activeDetail}
+                          {buildCompletedStagesFromAnalysis(analysisFallback!, unitSystem)[idx]
+                            ?.completedSummary ??
+                            st.completedSummary ??
+                            st.activeDetail}
                         </div>
                       </div>
                     </div>
@@ -159,7 +135,6 @@ export const SolverProgressPanel: React.FC<SolverProgressPanelProps> = ({
                     </div>
                   </div>
 
-                  {/* Per-Stage Completed Bar */}
                   <div className="pl-6">
                     <div className="w-full h-1.5 rounded-full bg-[#0C1017] overflow-hidden">
                       <div className="h-full bg-emerald-500/85 w-full" />
@@ -177,19 +152,19 @@ export const SolverProgressPanel: React.FC<SolverProgressPanelProps> = ({
   return (
     <section
       aria-label="Physics Solver Execution Progress"
+      aria-live="polite"
       className="impound-panel p-6 sm:p-8 flex flex-col items-center"
     >
       <div className="w-full max-w-2xl space-y-5">
-        {/* Header + Live Elapsed Counter */}
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3">
             <div className="w-10 h-10 rounded-lg bg-amber-500/15 border border-amber-500/40 flex items-center justify-center text-amber-400 shrink-0">
               <Cpu className="w-5 h-5 animate-pulse" />
             </div>
             <div>
-              <h2 className="text-sm sm:text-base font-bold text-[#F8FAFC]">
+              <h1 className="text-sm sm:text-base font-bold text-[#F8FAFC]">
                 Analyzing Track Telemetry &amp; Calculating Wheel Horsepower...
-              </h2>
+              </h1>
               <p className="text-xs font-mono text-[#94A3B8] truncate max-w-md">
                 {targetLabel ? `Source: ${targetLabel}` : 'Processing multi-lap telemetry session'}
               </p>
@@ -197,24 +172,27 @@ export const SolverProgressPanel: React.FC<SolverProgressPanelProps> = ({
           </div>
 
           <div className="text-right font-mono">
-            <div className="text-lg font-bold text-amber-400">
-              {(elapsedMs / 1000).toFixed(2)}s
-            </div>
+            <div className="text-lg font-bold text-amber-400">{displayTimeBadge}</div>
             <div className="text-xs text-[#94A3B8]">{Math.round(progressPct)}% complete</div>
           </div>
         </div>
 
-        {/* Smooth Progress Bar */}
-        <div className="w-full h-2 rounded-full bg-[#0C1017] border border-[#1E293B] overflow-hidden">
+        <div
+          role="progressbar"
+          aria-valuenow={Math.round(progressPct)}
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-label="Telemetry solve progress"
+          className="w-full h-2 rounded-full bg-[#0C1017] border border-[#1E293B] overflow-hidden"
+        >
           <div
             className="h-full bg-amber-500 transition-all duration-75 ease-out"
             style={{ width: `${Math.min(100, Math.max(2, progressPct))}%` }}
           />
         </div>
 
-        {/* 5-Stage Telemetry Compute Pipeline */}
         <div className="rounded-lg bg-[#0B0F16] border border-[#1E293B] divide-y divide-[#161F2C]">
-          {stages.map((st, idx) => {
+          {effectiveStages.map((st, idx) => {
             const isDone = st.status === 'done';
             const isRunning = st.status === 'running';
             const fillPct = stageFills[idx];
@@ -226,7 +204,7 @@ export const SolverProgressPanel: React.FC<SolverProgressPanelProps> = ({
                     ? 'bg-amber-500/8'
                     : isDone
                     ? 'bg-emerald-950/10'
-                    : 'opacity-50'
+                    : 'opacity-70'
                 }`}
               >
                 <div className="flex items-start justify-between gap-3">
@@ -237,12 +215,12 @@ export const SolverProgressPanel: React.FC<SolverProgressPanelProps> = ({
                       ) : isRunning ? (
                         <Loader2 className="w-4 h-4 text-amber-400 animate-spin" />
                       ) : (
-                        <span className="w-4 h-4 rounded-full border border-[#334155] inline-block" />
+                        <span className="w-4 h-4 rounded-full border border-[#526580] inline-block" />
                       )}
                     </div>
                     <div className="min-w-0">
                       <div className="text-xs font-semibold text-[#F1F5F9] flex items-center gap-2">
-                        <span className="font-mono text-[#64748B]">0{idx + 1}</span>
+                        <span className="font-mono text-[#8E9EB3]">0{idx + 1}</span>
                         <span>{st.label}</span>
                       </div>
                       <div className="text-xs font-mono mt-0.5 break-words">
@@ -251,7 +229,7 @@ export const SolverProgressPanel: React.FC<SolverProgressPanelProps> = ({
                         ) : isRunning ? (
                           <span className="text-amber-200/90">{st.activeDetail}</span>
                         ) : (
-                          <span className="text-[#64748B]">{st.activeDetail}</span>
+                          <span className="text-[#8E9EB3]">{st.activeDetail}</span>
                         )}
                       </div>
                     </div>
@@ -263,12 +241,11 @@ export const SolverProgressPanel: React.FC<SolverProgressPanelProps> = ({
                     ) : isRunning ? (
                       <span className="text-amber-400">solving...</span>
                     ) : (
-                      <span className="text-[#475569]">queued</span>
+                      <span className="text-[#8E9EB3]">queued</span>
                     )}
                   </div>
                 </div>
 
-                {/* Per-Stage Progress Bar */}
                 <div className="pl-6">
                   <div className="w-full h-1 rounded-full bg-[#0C1017] overflow-hidden">
                     <div

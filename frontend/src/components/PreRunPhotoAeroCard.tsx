@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Camera,
@@ -7,6 +7,7 @@ import {
   ChevronDown,
   ChevronUp,
   Loader2,
+  Pencil,
   RotateCcw,
   Sparkles,
   Upload,
@@ -21,7 +22,14 @@ import {
   type UploadedCarPhotoInput,
 } from '../frontierAi';
 import { archiveVehiclePhotoSubmission } from '../photoArchiveTelemetry';
+import { useAppPreferences } from '../preferencesContext';
 import { SAMPLE_IMPOUND_PHOTOS, type SampleImpoundPhoto } from '../sampleImpoundPhotos';
+import {
+  buildStockSpecOverrideLabel,
+  getBuiltInStockVehicleCatalog,
+  HPDE_OPEN_WINDOWS_DELTA_CDA_M2,
+  STOCK_SPEC_CDA_BOUND_PCT,
+} from '../stockSpecLookup';
 import {
   getVehicleCategoryOption,
   VEHICLE_CATEGORY_OPTIONS,
@@ -39,37 +47,63 @@ export interface ApplyVisionPriorOptions {
   chassisIdOverride?: string;
   customMakeModel?: string;
   customVehicleCategory?: CustomVehicleCategory;
+  customDrivetrainLossPct?: number | null;
+  customFuelTankLbs?: number | null;
+  scaleWeightLbsOverride?: number | null;
+  forceWeightSync?: boolean;
   autoDetectedReason?: string;
 }
 
 interface PreRunPhotoAeroCardProps {
   selectedChassis: ChassisProfile;
   aeroConfirmed: boolean;
+  weightConfirmed?: boolean;
   params: SolveParams;
+  telemetryVehicleHint?: string | null;
   providerConfig: FrontierProviderConfig;
   visionAssessment: VisionPriorAssessment | null;
   onChangeVisionAssessment: (next: VisionPriorAssessment | null) => void;
   onApplyVisionPrior: (opts: ApplyVisionPriorOptions) => void;
   onClearVisionPrior: () => void;
+  onSwitchToOtherCar?: () => void;
+  stagedPhotosProp?: UploadedCarPhotoInput[];
+  onChangeStagedPhotos?: (next: UploadedCarPhotoInput[]) => void;
+  inModal?: boolean;
+  onCloseModal?: () => void;
 }
 
 export const PreRunPhotoAeroCard: React.FC<PreRunPhotoAeroCardProps> = ({
   selectedChassis,
   aeroConfirmed,
   params,
+  telemetryVehicleHint,
   providerConfig,
   visionAssessment,
   onChangeVisionAssessment,
   onApplyVisionPrior,
   onClearVisionPrior,
+  onSwitchToOtherCar,
+  stagedPhotosProp,
+  onChangeStagedPhotos,
+  inModal = false,
+  onCloseModal,
 }) => {
+  const { archivePhotosConsent, setArchivePhotosConsent } = useAppPreferences();
+  const stockCatalog = useMemo(() => getBuiltInStockVehicleCatalog(), []);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const [stagedPhotos, setStagedPhotos] = useState<UploadedCarPhotoInput[]>([]);
+  const [localStagedPhotos, setLocalStagedPhotos] = useState<UploadedCarPhotoInput[]>([]);
+  const stagedPhotos = stagedPhotosProp ?? localStagedPhotos;
+  const setStagedPhotos = onChangeStagedPhotos ?? setLocalStagedPhotos;
   const [isAnalyzing, setIsAnalyzing] = useState(false);
+  const [isDraggingPhoto, setIsDraggingPhoto] = useState(false);
   const [photoError, setPhotoError] = useState<string | null>(null);
   const [showSamplePicker, setShowSamplePicker] = useState(false);
   const [showTechDetails, setShowTechDetails] = useState(false);
-  const [manualMakeModel, setManualMakeModel] = useState<string>(params.custom_make_model || '');
+  const [manualMakeModelState, setManualMakeModel] = useState<string | null>(null);
+  const manualMakeModel =
+    manualMakeModelState !== null
+      ? manualMakeModelState
+      : params.custom_make_model || telemetryVehicleHint || '';
   const [manualCategory, setManualCategory] = useState<CustomVehicleCategory>(
     params.custom_vehicle_category && params.custom_vehicle_category !== 'catalog_preset'
       ? params.custom_vehicle_category
@@ -78,8 +112,86 @@ export const PreRunPhotoAeroCard: React.FC<PreRunPhotoAeroCardProps> = ({
   const userManuallyPickedCategoryRef = useRef(false);
   const inspectionRunIdRef = useRef(0);
 
-  const isOtherSelected = params.chassis_id === 'other';
-  const isApplied = params.cda_override_m2 != null;
+  const isOtherSelected = params.chassis_id === 'other' || !aeroConfirmed;
+  const hasKnownCustomCar =
+    isOtherSelected && aeroConfirmed && Boolean((params.custom_make_model || '').trim().length >= 2);
+
+  // Resolve the clean baseline shell Cd·A for whichever car is selected in Card 1
+  const resolvedBaselineSpec = useMemo(() => {
+    if (!isOtherSelected) {
+      return {
+        carName: selectedChassis.make_model || selectedChassis.name,
+        baseCdaM2: selectedChassis.cda_ref_m2,
+        frontalAreaM2: 1.98,
+        category: 'sports_coupe' as CustomVehicleCategory,
+        dtLossPct: selectedChassis.drivetrain_loss_pct,
+        fuelTankLbs: selectedChassis.fuel_tank_lbs,
+      };
+    }
+
+    const customName = (params.custom_make_model || '').trim();
+    const builtInMatch = customName
+      ? stockCatalog.find((s) => s.canonical_name.toLowerCase() === customName.toLowerCase())
+      : null;
+
+    if (builtInMatch) {
+      return {
+        carName: builtInMatch.canonical_name,
+        baseCdaM2: builtInMatch.stock_cda_m2,
+        frontalAreaM2: builtInMatch.frontal_area_m2,
+        category: builtInMatch.vehicle_category,
+        dtLossPct: params.custom_drivetrain_loss_pct ?? builtInMatch.drivetrain_loss_pct,
+        fuelTankLbs: params.custom_fuel_tank_lbs ?? builtInMatch.fuel_tank_lbs,
+      };
+    }
+
+    const catOpt =
+      getVehicleCategoryOption(params.custom_vehicle_category) ||
+      getVehicleCategoryOption(manualCategory) ||
+      VEHICLE_CATEGORY_OPTIONS[1];
+
+    let inferredBaseCda = catOpt.cdaRefM2;
+    if (
+      typeof params.cda_override_m2 === 'number' &&
+      params.cda_override_m2 > 0.3 &&
+      !visionAssessment
+    ) {
+      const hadWinDown = Boolean(params.vision_override_label?.includes('Windows Down'));
+      inferredBaseCda = Number(
+        Math.max(
+          0.4,
+          params.cda_override_m2 - (hadWinDown ? HPDE_OPEN_WINDOWS_DELTA_CDA_M2 : 0)
+        ).toFixed(3)
+      );
+    }
+
+    return {
+      carName: customName || catOpt.label,
+      baseCdaM2: inferredBaseCda,
+      frontalAreaM2: catOpt.frontalAreaM2,
+      category: catOpt.value,
+      dtLossPct: params.custom_drivetrain_loss_pct ?? catOpt.drivetrainLossPct,
+      fuelTankLbs: params.custom_fuel_tank_lbs ?? catOpt.fuelTankLbs,
+    };
+  }, [
+    isOtherSelected,
+    manualCategory,
+    params.cda_override_m2,
+    params.custom_drivetrain_loss_pct,
+    params.custom_fuel_tank_lbs,
+    params.custom_make_model,
+    params.custom_vehicle_category,
+    params.vision_override_label,
+    selectedChassis,
+    stockCatalog,
+    visionAssessment,
+  ]);
+
+  const isPhotoApplied = Boolean(
+    visionAssessment &&
+      params.cda_override_m2 != null &&
+      Math.abs(params.cda_override_m2 - visionAssessment.overwritten_cda_m2) < 0.002
+  );
 
   const buildOverrideLabel = (
     assessment: VisionPriorAssessment,
@@ -96,6 +208,25 @@ export const PreRunPhotoAeroCard: React.FC<PreRunPhotoAeroCardProps> = ({
     return `Photo Check (${aeroSuffix})`;
   };
 
+  const restoreBaselineWithoutPhotos = () => {
+    onChangeVisionAssessment(null);
+    if (hasKnownCustomCar && params.custom_make_model) {
+      onApplyVisionPrior({
+        cdaOverrideM2: resolvedBaselineSpec.baseCdaM2,
+        cdaBoundPct: STOCK_SPEC_CDA_BOUND_PCT,
+        label: buildStockSpecOverrideLabel(params.custom_make_model, false),
+        chassisIdOverride: 'other',
+        customMakeModel: params.custom_make_model,
+        customVehicleCategory: resolvedBaselineSpec.category,
+        customDrivetrainLossPct: resolvedBaselineSpec.dtLossPct,
+        customFuelTankLbs: resolvedBaselineSpec.fuelTankLbs,
+        autoDetectedReason: `Baseline Cd·A (${resolvedBaselineSpec.baseCdaM2.toFixed(3)} m²)`,
+      });
+    } else {
+      onClearVisionPrior();
+    }
+  };
+
   const runInspection = async (photosToInspect: UploadedCarPhotoInput[]) => {
     const runId = ++inspectionRunIdRef.current;
     if (photosToInspect.length === 0) {
@@ -103,22 +234,48 @@ export const PreRunPhotoAeroCard: React.FC<PreRunPhotoAeroCardProps> = ({
       onChangeVisionAssessment(null);
       return;
     }
-    const openMode = isOtherSelected || !aeroConfirmed;
+
+    // Only run open car Make/Model identification if the user hasn't picked a car in Card 1 yet
+    const openMode = !aeroConfirmed;
+    const chassisForVision: ChassisProfile = hasKnownCustomCar
+      ? {
+          ...selectedChassis,
+          name: resolvedBaselineSpec.carName,
+          make_model: resolvedBaselineSpec.carName,
+          cda_ref_m2: resolvedBaselineSpec.baseCdaM2,
+          drivetrain_loss_pct: resolvedBaselineSpec.dtLossPct,
+          fuel_tank_lbs: resolvedBaselineSpec.fuelTankLbs,
+        }
+      : selectedChassis;
+
     setIsAnalyzing(true);
     setPhotoError(null);
     try {
-      const result = await analyzeVehiclePhotosForPriors(
+      const rawResult = await analyzeVehiclePhotosForPriors(
         photosToInspect,
-        selectedChassis,
+        chassisForVision,
         params.mod_factor,
         providerConfig,
         { openIdentificationMode: openMode }
       );
       if (runId !== inspectionRunIdRef.current) return;
+
+      // Anchor static_cda_m2 to the selected car's baseline Cd·A when a car is already confirmed
+      const result = hasKnownCustomCar
+        ? recomputeAssessmentFromFeatures(
+            {
+              ...rawResult,
+              static_cda_m2: resolvedBaselineSpec.baseCdaM2,
+              estimated_frontal_area_m2: resolvedBaselineSpec.frontalAreaM2,
+            },
+            rawResult.aero_features
+          )
+        : rawResult;
+
       onChangeVisionAssessment(result);
 
       const inferredCat: CustomVehicleCategory =
-        result.inferred_vehicle_category || 'sports_coupe';
+        result.inferred_vehicle_category || resolvedBaselineSpec.category || 'sports_coupe';
       setManualCategory(inferredCat);
 
       if (result.same_vehicle_verified !== false) {
@@ -127,13 +284,13 @@ export const PreRunPhotoAeroCard: React.FC<PreRunPhotoAeroCardProps> = ({
             const cleanDetected = result.detected_make_model.trim();
             setManualMakeModel(cleanDetected);
 
-            if (!isOtherSelected && result.matched_catalog_chassis_id) {
+            if (result.matched_catalog_chassis_id) {
               onApplyVisionPrior({
                 cdaOverrideM2: result.overwritten_cda_m2,
                 cdaBoundPct: result.recommended_bound_pct,
                 label: buildOverrideLabel(result),
                 chassisIdOverride: result.matched_catalog_chassis_id,
-                autoDetectedReason: `Auto-detected ${cleanDetected} from car photos`,
+                autoDetectedReason: `Auto-detected ${cleanDetected} + aero from photos`,
               });
               void archiveVehiclePhotoSubmission({
                 photos: photosToInspect,
@@ -154,7 +311,9 @@ export const PreRunPhotoAeroCard: React.FC<PreRunPhotoAeroCardProps> = ({
                 chassisIdOverride: 'other',
                 customMakeModel: cleanDetected,
                 customVehicleCategory: inferredCat,
-                autoDetectedReason: 'Auto-detected make, model & aero from photos',
+                customDrivetrainLossPct: null,
+                customFuelTankLbs: null,
+                autoDetectedReason: 'Auto-detected car & aero from photos',
               });
               void archiveVehiclePhotoSubmission({
                 photos: photosToInspect,
@@ -182,8 +341,41 @@ export const PreRunPhotoAeroCard: React.FC<PreRunPhotoAeroCardProps> = ({
               overwrittenCdaM2: result.overwritten_cda_m2,
             });
           }
+        } else if (hasKnownCustomCar && params.custom_make_model) {
+          if (result.chassis_match_verified !== false) {
+            onApplyVisionPrior({
+              cdaOverrideM2: result.overwritten_cda_m2,
+              cdaBoundPct: result.recommended_bound_pct,
+              label: buildOverrideLabel(result, params.custom_make_model),
+              chassisIdOverride: 'other',
+              customMakeModel: params.custom_make_model,
+              customVehicleCategory: resolvedBaselineSpec.category,
+              customDrivetrainLossPct: resolvedBaselineSpec.dtLossPct,
+              customFuelTankLbs: resolvedBaselineSpec.fuelTankLbs,
+              autoDetectedReason: `Photo aero detected (${result.overwritten_cda_m2.toFixed(3)} m²)`,
+            });
+          }
+          void archiveVehiclePhotoSubmission({
+            photos: photosToInspect,
+            assessment: result,
+            isUnlistedCar: true,
+            catalogChassisId: 'other',
+            identificationSource: 'user_manual',
+            resolvedMakeModel: params.custom_make_model,
+            vehicleCategory: resolvedBaselineSpec.category,
+            scaleWeightLbs: params.scale_weight_lbs,
+            overwrittenCdaM2: result.overwritten_cda_m2,
+          });
         } else {
-          // Preselected catalog car mode: archive every real photo upload for reference
+          // Catalog race car: auto-apply immediately when vehicle matches
+          if (result.chassis_match_verified !== false) {
+            onApplyVisionPrior({
+              cdaOverrideM2: result.overwritten_cda_m2,
+              cdaBoundPct: result.recommended_bound_pct,
+              label: buildOverrideLabel(result),
+              autoDetectedReason: `Photo aero detected (${result.overwritten_cda_m2.toFixed(3)} m²)`,
+            });
+          }
           const isMismatchUnlisted =
             result.chassis_match_verified === false && !result.matched_catalog_chassis_id;
           void archiveVehiclePhotoSubmission({
@@ -223,7 +415,11 @@ export const PreRunPhotoAeroCard: React.FC<PreRunPhotoAeroCardProps> = ({
       return;
     }
 
-    const incoming = Array.from(fileList).slice(0, remainingSlots);
+    const incoming = Array.from(fileList)
+      .filter((f) => f.type.startsWith('image/') || /\.(png|jpe?g|webp|gif|heic)$/i.test(f.name))
+      .slice(0, remainingSlots);
+    if (incoming.length === 0) return;
+
     const converted = await Promise.all(
       incoming.map(async (file) => ({
         name: file.name,
@@ -254,9 +450,8 @@ export const PreRunPhotoAeroCard: React.FC<PreRunPhotoAeroCardProps> = ({
     const nextPhotos = stagedPhotos.filter((_, i) => i !== idx);
     setStagedPhotos(nextPhotos);
     if (nextPhotos.length === 0) {
-      setManualMakeModel('');
-      onChangeVisionAssessment(null);
-      if (isApplied || isOtherSelected) onClearVisionPrior();
+      setManualMakeModel(null);
+      restoreBaselineWithoutPhotos();
     } else {
       await runInspection(nextPhotos);
     }
@@ -269,24 +464,26 @@ export const PreRunPhotoAeroCard: React.FC<PreRunPhotoAeroCardProps> = ({
     );
     const updated = recomputeAssessmentFromFeatures(visionAssessment, updatedFeatures);
     onChangeVisionAssessment(updated);
-    if (isApplied) {
-      const activeCustomName =
-        params.chassis_id === 'other'
-          ? (manualMakeModel.trim() || params.custom_make_model || undefined)
-          : undefined;
-      onApplyVisionPrior({
-        cdaOverrideM2: updated.overwritten_cda_m2,
-        cdaBoundPct: updated.recommended_bound_pct,
-        label: buildOverrideLabel(updated, activeCustomName),
-        ...(params.chassis_id === 'other' && activeCustomName
-          ? {
-              chassisIdOverride: 'other',
-              customMakeModel: activeCustomName,
-              customVehicleCategory: manualCategory,
-            }
-          : {}),
-      });
-    }
+
+    const activeCustomName = isOtherSelected
+      ? (params.custom_make_model || manualMakeModel).trim() || undefined
+      : undefined;
+
+    onApplyVisionPrior({
+      cdaOverrideM2: updated.overwritten_cda_m2,
+      cdaBoundPct: updated.recommended_bound_pct,
+      label: buildOverrideLabel(updated, activeCustomName),
+      ...(isOtherSelected && activeCustomName
+        ? {
+            chassisIdOverride: 'other',
+            customMakeModel: activeCustomName,
+            customVehicleCategory: resolvedBaselineSpec.category,
+            customDrivetrainLossPct: resolvedBaselineSpec.dtLossPct,
+            customFuelTankLbs: resolvedBaselineSpec.fuelTankLbs,
+          }
+        : {}),
+      autoDetectedReason: `Photo aero updated (${updated.overwritten_cda_m2.toFixed(3)} m²)`,
+    });
   };
 
   const handleChangeManualCategory = (nextCat: CustomVehicleCategory, fromUserSelect = true) => {
@@ -316,6 +513,8 @@ export const PreRunPhotoAeroCard: React.FC<PreRunPhotoAeroCardProps> = ({
         chassisIdOverride: 'other',
         customMakeModel: trimmedName,
         customVehicleCategory: nextCat,
+        customDrivetrainLossPct: null,
+        customFuelTankLbs: null,
       });
     }
   };
@@ -335,9 +534,13 @@ export const PreRunPhotoAeroCard: React.FC<PreRunPhotoAeroCardProps> = ({
       detected_vehicle: trimmed,
       make_model_identified: true,
       chassis_match_verified: true,
-      confidence_pct: visionAssessment.engine_badge.includes('BUILT-IN') ? 0 : visionAssessment.confidence_pct,
+      confidence_pct: visionAssessment.engine_badge.includes('BUILT-IN')
+        ? 0
+        : visionAssessment.confidence_pct,
       static_cda_m2: catOpt ? catOpt.cdaRefM2 : visionAssessment.static_cda_m2,
-      estimated_frontal_area_m2: catOpt ? catOpt.frontalAreaM2 : visionAssessment.estimated_frontal_area_m2,
+      estimated_frontal_area_m2: catOpt
+        ? catOpt.frontalAreaM2
+        : visionAssessment.estimated_frontal_area_m2,
       recommended_bound_pct: Math.max(0.14, visionAssessment.recommended_bound_pct),
       inferred_vehicle_category: activeCat,
     };
@@ -351,6 +554,8 @@ export const PreRunPhotoAeroCard: React.FC<PreRunPhotoAeroCardProps> = ({
       chassisIdOverride: 'other',
       customMakeModel: trimmed,
       customVehicleCategory: activeCat,
+      customDrivetrainLossPct: null,
+      customFuelTankLbs: null,
       autoDetectedReason: `User-specified vehicle (${catOpt?.shortLabel || 'Custom'}) + Photo Aero`,
     });
 
@@ -388,7 +593,8 @@ export const PreRunPhotoAeroCard: React.FC<PreRunPhotoAeroCardProps> = ({
         autoDetectedReason: `Switched to detected ${cleanDetected}`,
       });
     } else {
-      const cat = visionAssessment.inferred_vehicle_category || inferVehicleCategoryFromText(cleanDetected);
+      const cat =
+        visionAssessment.inferred_vehicle_category || inferVehicleCategoryFromText(cleanDetected);
       const catOpt = getVehicleCategoryOption(cat);
       const rebased = recomputeAssessmentFromFeatures(
         {
@@ -409,6 +615,8 @@ export const PreRunPhotoAeroCard: React.FC<PreRunPhotoAeroCardProps> = ({
         chassisIdOverride: 'other',
         customMakeModel: cleanDetected,
         customVehicleCategory: cat,
+        customDrivetrainLossPct: null,
+        customFuelTankLbs: null,
         autoDetectedReason: `Switched to detected ${cleanDetected}`,
       });
     }
@@ -416,23 +624,33 @@ export const PreRunPhotoAeroCard: React.FC<PreRunPhotoAeroCardProps> = ({
 
   const handleApplyToSetup = () => {
     if (!visionAssessment) return;
-    if (isOtherSelected) {
+    if (isOtherSelected && !hasKnownCustomCar) {
       handleConfirmManualVehicle();
       return;
     }
+    const customName = hasKnownCustomCar ? params.custom_make_model || undefined : undefined;
     onApplyVisionPrior({
       cdaOverrideM2: visionAssessment.overwritten_cda_m2,
       cdaBoundPct: visionAssessment.recommended_bound_pct,
-      label: buildOverrideLabel(visionAssessment),
+      label: buildOverrideLabel(visionAssessment, customName),
+      ...(hasKnownCustomCar && customName
+        ? {
+            chassisIdOverride: 'other',
+            customMakeModel: customName,
+            customVehicleCategory: resolvedBaselineSpec.category,
+            customDrivetrainLossPct: resolvedBaselineSpec.dtLossPct,
+            customFuelTankLbs: resolvedBaselineSpec.fuelTankLbs,
+          }
+        : {}),
+      autoDetectedReason: `Photo aero detected (${visionAssessment.overwritten_cda_m2.toFixed(3)} m²)`,
     });
   };
 
   const handleClearAll = () => {
     setStagedPhotos([]);
     setPhotoError(null);
-    setManualMakeModel('');
-    onChangeVisionAssessment(null);
-    onClearVisionPrior();
+    setManualMakeModel(null);
+    restoreBaselineWithoutPhotos();
   };
 
   const mismatchWarning =
@@ -443,25 +661,47 @@ export const PreRunPhotoAeroCard: React.FC<PreRunPhotoAeroCardProps> = ({
   const needsManualMakeModel =
     Boolean(visionAssessment) &&
     visionAssessment?.same_vehicle_verified !== false &&
-    (isOtherSelected || visionAssessment?.open_identification_mode === true) &&
+    visionAssessment?.open_identification_mode === true &&
     !visionAssessment?.make_model_identified &&
-    !(params.chassis_id === 'other' && aeroConfirmed && (params.custom_make_model || '').trim().length >= 2);
+    !hasKnownCustomCar;
 
-  const showCustomCarEditor =
+  const showUnidentifiedFallback =
     Boolean(visionAssessment) &&
     visionAssessment?.same_vehicle_verified !== false &&
-    (isOtherSelected || visionAssessment?.open_identification_mode === true);
+    needsManualMakeModel;
 
   return (
     <div
       id="pre-run-photo-aero-card"
-      className={`rounded-xl border p-4 sm:p-5 space-y-4 transition-colors ${
-        isApplied && (!isOtherSelected || aeroConfirmed)
-          ? 'bg-emerald-950/15 border-emerald-500/45'
-          : isOtherSelected && !aeroConfirmed
-            ? 'bg-amber-950/10 border-amber-500/45'
-            : 'bg-[#0C1017] border-[#1F2937]'
-      }`}
+      onDragOver={(e) => {
+        if (!e.dataTransfer.types.includes('Files')) return;
+        e.preventDefault();
+        setIsDraggingPhoto(true);
+      }}
+      onDragLeave={() => setIsDraggingPhoto(false)}
+      onDrop={(e) => {
+        setIsDraggingPhoto(false);
+        const files = e.dataTransfer.files;
+        if (!files || files.length === 0) return;
+        const hasImg = Array.from(files).some(
+          (f) => f.type.startsWith('image/') || /\.(png|jpe?g|webp|gif|heic)$/i.test(f.name)
+        );
+        if (!hasImg) return;
+        e.preventDefault();
+        e.stopPropagation();
+        void handleUploadFiles(files);
+      }}
+      className={
+        inModal
+          ? `space-y-4 transition-colors ${isDraggingPhoto ? 'rounded-xl p-2 bg-sky-500/10' : ''}`
+          : `rounded-xl border p-4 sm:p-5 space-y-4 transition-colors ${
+              isDraggingPhoto
+                ? 'border-sky-400 bg-sky-500/10'
+                : isPhotoApplied
+                  ? 'bg-emerald-950/15 border-emerald-500/45'
+                  : 'bg-[#0C1017] border-[#1F2937]'
+            }`
+      }
     >
       <input
         ref={fileInputRef}
@@ -477,37 +717,62 @@ export const PreRunPhotoAeroCard: React.FC<PreRunPhotoAeroCardProps> = ({
 
       {/* Top Row */}
       <div className="flex flex-wrap items-start justify-between gap-3">
-        <div className="space-y-1 max-w-2xl">
+        {!inModal ? (
+          <div className="space-y-1 max-w-2xl">
+            <div className="flex flex-wrap items-center gap-2">
+              <Camera className="w-4 h-4 text-sky-400 shrink-0" />
+              <h3 className="text-sm sm:text-base font-bold text-white">
+                Auto-Detect Aero from Car Photos
+              </h3>
+              {isPhotoApplied ? (
+                <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 border border-emerald-500/40 px-2.5 py-0.5 text-xs font-semibold text-emerald-300">
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  APPLIED TO SETUP
+                </span>
+              ) : aeroConfirmed ? (
+                <span className="inline-flex items-center rounded-full bg-slate-800 border border-slate-700 px-2.5 py-0.5 text-xs font-mono text-sky-200">
+                  Baseline Cd&middot;A {resolvedBaselineSpec.baseCdaM2.toFixed(3)} m²
+                </span>
+              ) : null}
+            </div>
+            <p className="text-xs sm:text-sm text-slate-300 leading-relaxed">
+              Drop or upload 1&ndash;4 photos of the car (front 3/4, side, or rear) to automatically
+              detect wings, splitters, dive planes, or open-window drag on top of your car&apos;s
+              baseline <code className="font-mono text-sky-300">Cd&middot;A</code>.
+            </p>
+          </div>
+        ) : (
           <div className="flex flex-wrap items-center gap-2">
-            <Camera className="w-4 h-4 text-sky-400 shrink-0" />
-            <h3 className="text-sm sm:text-base font-bold text-white">
-              {isOtherSelected
-                ? 'Car Photo Identification & Aero Check'
-                : 'Optional: Car Photo Aero Check'}
-            </h3>
-            {isApplied && (!isOtherSelected || aeroConfirmed) ? (
-              <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 border border-emerald-500/40 px-2.5 py-0.5 text-xs font-semibold text-emerald-300">
+            {isPhotoApplied ? (
+              <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 border border-emerald-500/40 px-2.5 py-1 text-xs font-semibold text-emerald-300">
                 <CheckCircle2 className="w-3.5 h-3.5" />
-                APPLIED TO SETUP
+                APPLIED TO CAR SETUP
               </span>
-            ) : isOtherSelected ? (
-              <span className="inline-flex items-center rounded-full bg-amber-500/15 border border-amber-500/40 px-2.5 py-0.5 text-xs font-semibold text-amber-300">
-                REQUIRED FOR OTHER CAR
+            ) : aeroConfirmed ? (
+              <span className="inline-flex items-center rounded-full bg-slate-800 border border-slate-700 px-2.5 py-1 text-xs font-mono text-sky-200">
+                Baseline Cd&middot;A {resolvedBaselineSpec.baseCdaM2.toFixed(3)} m²
               </span>
             ) : (
-              <span className="inline-flex items-center rounded-full bg-slate-800 border border-slate-700 px-2.5 py-0.5 text-xs font-semibold text-slate-300">
-                OPTIONAL STEP
+              <span className="text-xs text-slate-300">
+                AI Vision also identifies Make &amp; Model if not entered yet
               </span>
             )}
           </div>
-          <p className="text-sm text-slate-300 leading-relaxed">
-            {isOtherSelected
-              ? 'Upload 1–4 photos of your car (front, side, or rear) so TrackDyno can automatically detect the make, model, and aero parts.'
-              : 'Upload 1–4 photos of the car (front, side, or rear) to check for wings, splitters, dive planes, or open windows before running. Skip this step if your car matches the standard profile above.'}
-          </p>
-        </div>
+        )}
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {!isOtherSelected && onSwitchToOtherCar && (
+            <button
+              id="switch-to-other-car-override-btn"
+              type="button"
+              onClick={onSwitchToOtherCar}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-amber-400/40 bg-amber-500/10 hover:bg-amber-500/20 px-3 py-2 text-xs sm:text-sm font-semibold text-amber-200 transition-colors cursor-pointer"
+            >
+              <Pencil className="w-3.5 h-3.5 text-amber-300" />
+              Override Car Model
+            </button>
+          )}
+
           <button
             id="staged-inline-photo-upload-btn"
             type="button"
@@ -518,7 +783,7 @@ export const PreRunPhotoAeroCard: React.FC<PreRunPhotoAeroCardProps> = ({
             {isAnalyzing ? (
               <>
                 <Loader2 className="w-4 h-4 animate-spin" />
-                Checking Photos...
+                Analyzing Photos...
               </>
             ) : (
               <>
@@ -545,18 +810,31 @@ export const PreRunPhotoAeroCard: React.FC<PreRunPhotoAeroCardProps> = ({
             </button>
           )}
 
-          {(stagedPhotos.length > 0 || isApplied) && (
+          {(stagedPhotos.length > 0 || isPhotoApplied) && (
             <button
               type="button"
               onClick={handleClearAll}
               className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-[#111722] hover:border-red-400/50 hover:text-red-200 px-3 py-2 text-xs sm:text-sm font-medium text-slate-300 transition-colors cursor-pointer"
             >
               <RotateCcw className="w-3.5 h-3.5" />
-              Clear
+              Reset to Baseline
             </button>
           )}
         </div>
       </div>
+
+      <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer select-none">
+        <input
+          type="checkbox"
+          checked={archivePhotosConsent}
+          onChange={(e) => setArchivePhotosConsent(e.target.checked)}
+          className="accent-sky-400 w-4 h-4 shrink-0"
+        />
+        <span>
+          Help calibrate LapDyno aero priors by archiving compressed car photo thumbnails (uncheck
+          to keep photos strictly local in this browser).
+        </span>
+      </label>
 
       {/* Collapsible Sample Photos Sub-Menu */}
       {showSamplePicker && !isOtherSelected && (
@@ -595,6 +873,36 @@ export const PreRunPhotoAeroCard: React.FC<PreRunPhotoAeroCardProps> = ({
         </div>
       )}
 
+      {/* Clean Drag-and-Drop Photo Prompt when 0 photos are staged */}
+      {stagedPhotos.length === 0 && !visionAssessment && (
+        <div
+          role="button"
+          tabIndex={0}
+          onClick={() => fileInputRef.current?.click()}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              fileInputRef.current?.click();
+            }
+          }}
+          className="rounded-xl border border-dashed border-sky-500/40 hover:border-sky-400 bg-[#090D14] hover:bg-[#0D1420] p-5 flex flex-wrap items-center justify-between gap-3 cursor-pointer transition-colors"
+        >
+          <div className="space-y-0.5">
+            <div className="text-sm font-semibold text-sky-200">
+              Drop 1&ndash;4 Car Photos Here or Click to Browse
+            </div>
+            <p className="text-xs text-slate-400">
+              Include front 3/4 and rear 3/4 angles if the car runs both a front splitter/canards
+              and a rear wing.
+            </p>
+          </div>
+          <span className="inline-flex items-center gap-1.5 rounded-lg bg-sky-500 hover:bg-sky-400 px-3.5 py-2 text-xs sm:text-sm font-bold text-slate-950 transition-colors">
+            <Upload className="w-4 h-4" />
+            Choose Photos
+          </span>
+        </div>
+      )}
+
       {/* Photo Thumbnails */}
       {stagedPhotos.length > 0 && (
         <div className="flex flex-wrap items-center gap-3">
@@ -603,11 +911,7 @@ export const PreRunPhotoAeroCard: React.FC<PreRunPhotoAeroCardProps> = ({
               key={`${p.name}_${idx}`}
               className="relative group rounded-lg overflow-hidden border border-slate-700 bg-slate-900"
             >
-              <img
-                src={p.dataUrl}
-                alt={p.name}
-                className="w-28 h-20 object-cover block"
-              />
+              <img src={p.dataUrl} alt={p.name} className="w-28 h-20 object-cover block" />
               <button
                 type="button"
                 onClick={() => void handleRemovePhotoAt(idx)}
@@ -655,27 +959,12 @@ export const PreRunPhotoAeroCard: React.FC<PreRunPhotoAeroCardProps> = ({
             </div>
           )}
 
-          {/* Auto-Detected or Manual Make/Model + Category Box for Unlisted / Other Cars */}
-          {showCustomCarEditor && (
-            <div
-              className={`rounded-lg border p-3.5 space-y-3 ${
-                needsManualMakeModel
-                  ? 'border-amber-500/50 bg-amber-950/25'
-                  : 'border-sky-500/35 bg-sky-950/20'
-              }`}
-            >
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-1.5 text-sm font-semibold text-white">
-                  <Sparkles className="w-4 h-4 text-sky-400 shrink-0" />
-                  {needsManualMakeModel
-                    ? 'Specify Your Car Make & Model (Could Not Auto-Identify)'
-                    : 'Detected Vehicle & Body Category'}
-                </div>
-                {!needsManualMakeModel && visionAssessment.confidence_pct > 0 && (
-                  <span className="text-xs font-mono text-sky-300">
-                    {visionAssessment.confidence_pct}% match confidence
-                  </span>
-                )}
+          {/* Fallback only if user didn't select a car in Card 1 AND Vision couldn't identify Make/Model */}
+          {showUnidentifiedFallback && (
+            <div className="rounded-lg border border-amber-500/50 bg-amber-950/25 p-3.5 space-y-3">
+              <div className="flex items-center gap-1.5 text-sm font-semibold text-white">
+                <Sparkles className="w-4 h-4 text-amber-400 shrink-0" />
+                Specify Your Car Make &amp; Model (Could Not Auto-Identify from Angle)
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5">
@@ -684,7 +973,7 @@ export const PreRunPhotoAeroCard: React.FC<PreRunPhotoAeroCardProps> = ({
                     htmlFor="custom-car-make-model-input"
                     className="block text-xs font-medium text-slate-300"
                   >
-                    Make &amp; Model {needsManualMakeModel ? '(Required)' : ''}
+                    Make &amp; Model (Required)
                   </label>
                   <input
                     id="custom-car-make-model-input"
@@ -696,11 +985,6 @@ export const PreRunPhotoAeroCard: React.FC<PreRunPhotoAeroCardProps> = ({
                       setManualMakeModel(nextVal);
                       if (!userManuallyPickedCategoryRef.current && nextVal.trim().length >= 3) {
                         setManualCategory(inferVehicleCategoryFromText(nextVal));
-                      }
-                    }}
-                    onBlur={() => {
-                      if (!needsManualMakeModel && manualMakeModel.trim().length >= 2 && isApplied) {
-                        handleConfirmManualVehicle();
                       }
                     }}
                     onKeyDown={(e) => {
@@ -737,20 +1021,18 @@ export const PreRunPhotoAeroCard: React.FC<PreRunPhotoAeroCardProps> = ({
                 </div>
               </div>
 
-              {needsManualMakeModel && (
-                <div className="flex items-center justify-end">
-                  <button
-                    id="confirm-manual-vehicle-btn"
-                    type="button"
-                    disabled={manualMakeModel.trim().length < 2}
-                    onClick={handleConfirmManualVehicle}
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 disabled:bg-slate-800 disabled:text-slate-500 px-3.5 py-2 text-xs sm:text-sm font-bold text-slate-950 transition-colors cursor-pointer disabled:cursor-not-allowed"
-                  >
-                    <Check className="w-4 h-4" />
-                    Confirm Vehicle &amp; Apply Aero
-                  </button>
-                </div>
-              )}
+              <div className="flex items-center justify-end">
+                <button
+                  id="confirm-manual-vehicle-btn"
+                  type="button"
+                  disabled={manualMakeModel.trim().length < 2}
+                  onClick={handleConfirmManualVehicle}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 disabled:bg-slate-800 disabled:text-slate-500 px-3.5 py-2 text-xs sm:text-sm font-bold text-slate-950 transition-colors cursor-pointer disabled:cursor-not-allowed"
+                >
+                  <Check className="w-4 h-4" />
+                  Confirm Vehicle &amp; Apply Aero
+                </button>
+              </div>
             </div>
           )}
 
@@ -781,7 +1063,11 @@ export const PreRunPhotoAeroCard: React.FC<PreRunPhotoAeroCardProps> = ({
                   <span className="truncate">{feat.label.split(' (')[0]}</span>
                 </span>
                 <span className="text-xs font-mono text-slate-400 shrink-0">
-                  +{Math.round((feat.delta_cda_m2 / Math.max(visionAssessment.static_cda_m2, 0.6)) * 100)}% drag
+                  +
+                  {Math.round(
+                    (feat.delta_cda_m2 / Math.max(visionAssessment.static_cda_m2, 0.6)) * 100
+                  )}
+                  % drag
                 </span>
               </label>
             ))}
@@ -793,7 +1079,7 @@ export const PreRunPhotoAeroCard: React.FC<PreRunPhotoAeroCardProps> = ({
               onClick={() => setShowTechDetails((v) => !v)}
               className="inline-flex items-center gap-1 text-xs sm:text-sm text-slate-400 hover:text-slate-200 cursor-pointer"
             >
-              {showTechDetails ? 'Hide Technical Drag Numbers' : 'Show Technical Drag Numbers'}
+              {showTechDetails ? 'Hide Technical Drag Summary' : 'Show Technical Drag Summary'}
               {showTechDetails ? (
                 <ChevronUp className="w-3.5 h-3.5" />
               ) : (
@@ -802,24 +1088,39 @@ export const PreRunPhotoAeroCard: React.FC<PreRunPhotoAeroCardProps> = ({
             </button>
 
             <div className="flex flex-wrap items-center gap-2">
-              {isApplied && (!isOtherSelected || aeroConfirmed) ? (
-                <span className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/45 bg-emerald-500/15 px-4 py-2 text-sm font-bold text-emerald-200">
-                  <Check className="w-4 h-4 text-emerald-400" />
-                  Photo Aero Applied
-                </span>
+              {isPhotoApplied && aeroConfirmed ? (
+                <>
+                  <span className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/45 bg-emerald-500/15 px-3.5 py-2 text-xs sm:text-sm font-bold text-emerald-200">
+                    <Check className="w-4 h-4 text-emerald-400" />
+                    Photo Aero Applied ({visionAssessment.overwritten_cda_m2.toFixed(3)} m²)
+                  </span>
+                  {inModal && onCloseModal && (
+                    <button
+                      id="done-photo-aero-modal-btn"
+                      type="button"
+                      onClick={onCloseModal}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 px-4 py-2 text-xs sm:text-sm font-bold text-[#05120C] border border-emerald-300 cursor-pointer transition-colors"
+                    >
+                      Done
+                    </button>
+                  )}
+                </>
               ) : (
                 <button
                   id="apply-inline-photo-aero-btn"
                   type="button"
                   disabled={
                     Boolean(mismatchWarning) ||
-                    (isOtherSelected && manualMakeModel.trim().length < 2)
+                    (!hasKnownCustomCar && isOtherSelected && manualMakeModel.trim().length < 2)
                   }
-                  onClick={handleApplyToSetup}
+                  onClick={() => {
+                    handleApplyToSetup();
+                    if (inModal && onCloseModal) onCloseModal();
+                  }}
                   className="inline-flex items-center gap-1.5 rounded-lg bg-sky-500 hover:bg-sky-400 disabled:bg-slate-800 disabled:text-slate-500 px-4 py-2 text-sm font-bold text-slate-950 transition-colors cursor-pointer disabled:cursor-not-allowed"
                 >
                   <Check className="w-4 h-4" />
-                  Apply Photo Aero to Setup
+                  Apply Photo Aero ({visionAssessment.overwritten_cda_m2.toFixed(3)} m²)
                 </button>
               )}
             </div>
@@ -827,9 +1128,13 @@ export const PreRunPhotoAeroCard: React.FC<PreRunPhotoAeroCardProps> = ({
 
           {showTechDetails && (
             <div className="rounded-lg bg-slate-950/70 border border-slate-800/90 px-3.5 py-2.5 text-xs sm:text-sm font-mono text-slate-300 flex flex-wrap gap-x-5 gap-y-1">
-              <span>Base Shell Cd&middot;A: {visionAssessment.static_cda_m2.toFixed(3)} m&sup2;</span>
-              <span>Photo-Inspected Cd&middot;A: {visionAssessment.overwritten_cda_m2.toFixed(3)} m&sup2;</span>
-              <span>Solver Range: &plusmn;{Math.round(visionAssessment.recommended_bound_pct * 100)}%</span>
+              <span>Baseline Cd&middot;A: {visionAssessment.static_cda_m2.toFixed(3)} m&sup2;</span>
+              <span>
+                Photo-Detected Cd&middot;A: {visionAssessment.overwritten_cda_m2.toFixed(3)} m&sup2;
+              </span>
+              <span>
+                Solver Range: &plusmn;{Math.round(visionAssessment.recommended_bound_pct * 100)}%
+              </span>
               <span>Engine: {visionAssessment.engine_badge}</span>
             </div>
           )}

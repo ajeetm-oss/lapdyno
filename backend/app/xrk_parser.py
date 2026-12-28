@@ -14,8 +14,11 @@ Implements 1:1 wire-format parity with frontend/src/xrkParser.ts:
 
 from __future__ import annotations
 
+import io
 import math
+import os
 import struct
+import zipfile
 import zlib
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -120,7 +123,7 @@ def _nullterm_str(raw: bytes) -> str:
 
 
 def _has_xrk_magic(buf: bytes) -> bool:
-    limit = min(len(buf), 64)
+    limit = min(len(buf), 512)
     idx = buf.find(b"<h", 0, limit)
     while idx >= 0 and idx + 12 <= len(buf):
         if buf[idx + 11] == 0x3E:
@@ -140,13 +143,52 @@ def _looks_like_zlib(buf: bytes) -> bool:
     return ((b0 << 8) | b1) % 31 == 0
 
 
-def decompress_xrz_if_needed(raw_bytes: bytes, filename: str = "") -> Tuple[bytes, bool]:
-    """Return (uncompressed_xrk_bytes, was_compressed). Raises ValueError on corrupt .xrz."""
+def _looks_like_gzip(buf: bytes) -> bool:
+    return len(buf) >= 18 and buf[0] == 0x1F and buf[1] == 0x8B and buf[2] == 0x08
+
+
+def _looks_like_pkzip(buf: bytes) -> bool:
+    return len(buf) >= 4 and buf[0] == 0x50 and buf[1] == 0x4B and buf[2] in (0x03, 0x05, 0x07)
+
+
+def decompress_xrz_if_needed(
+    raw_bytes: bytes, filename: str = "", depth: int = 0
+) -> Tuple[bytes, bool]:
+    """Return (uncompressed_xrk_bytes, was_compressed). Raises ValueError on corrupt .xrz/.zrk."""
     if _has_xrk_magic(raw_bytes):
         return raw_bytes, False
 
     lower_name = filename.lower()
-    if _looks_like_zlib(raw_bytes) or lower_name.endswith(".xrz"):
+    is_aim_compressed = lower_name.endswith((".xrz", ".zrk"))
+
+    if depth < 2 and _looks_like_pkzip(raw_bytes):
+        try:
+            with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
+                for member in zf.namelist():
+                    base = os.path.basename(member).strip()
+                    if member.endswith("/") or "__MACOSX" in member or not base or base.startswith((".", "__")):
+                        continue
+                    eb = zf.read(member)
+                    if not eb:
+                        continue
+                    try:
+                        inner_data, _ = decompress_xrz_if_needed(eb, base, depth + 1)
+                        if _has_xrk_magic(inner_data):
+                            return inner_data, True
+                    except ValueError:
+                        continue
+        except zipfile.BadZipFile:
+            pass
+
+    if _looks_like_gzip(raw_bytes):
+        try:
+            decomp_gz = zlib.decompress(raw_bytes, zlib.MAX_WBITS | 32)
+            if _has_xrk_magic(decomp_gz):
+                return decomp_gz, True
+        except zlib.error:
+            pass
+
+    if _looks_like_zlib(raw_bytes) or is_aim_compressed or lower_name.endswith(".xrk"):
         for wbits in (zlib.MAX_WBITS, -zlib.MAX_WBITS, zlib.MAX_WBITS | 32):
             try:
                 decomp = zlib.decompress(raw_bytes, wbits)
@@ -154,9 +196,16 @@ def decompress_xrz_if_needed(raw_bytes: bytes, filename: str = "") -> Tuple[byte
                     return decomp, True
             except zlib.error:
                 continue
-        if lower_name.endswith(".xrz"):
+        if len(raw_bytes) > 2:
+            try:
+                decomp_raw = zlib.decompress(raw_bytes[2:], -zlib.MAX_WBITS)
+                if _has_xrk_magic(decomp_raw):
+                    return decomp_raw, True
+            except zlib.error:
+                pass
+        if is_aim_compressed:
             raise ValueError(
-                f"File '{filename}' could not be decompressed as a valid AiM .XRZ telemetry archive."
+                f"File '{filename}' could not be decompressed as a valid AiM .XRZ/.ZRK telemetry archive."
             )
 
     return raw_bytes, False
@@ -164,14 +213,21 @@ def decompress_xrz_if_needed(raw_bytes: bytes, filename: str = "") -> Tuple[byte
 
 def is_xrk_or_xrz_bytes(raw_bytes: bytes, filename: str = "") -> bool:
     lower_name = filename.lower()
-    if lower_name.endswith((".xrk", ".xrz")):
+    if lower_name.endswith((".xrk", ".xrz", ".zrk")):
         return True
     if _has_xrk_magic(raw_bytes):
         return True
+    if _looks_like_gzip(raw_bytes):
+        try:
+            d = zlib.decompressobj(zlib.MAX_WBITS | 32)
+            head = d.decompress(raw_bytes[:4096], 512)
+            return _has_xrk_magic(head)
+        except zlib.error:
+            return False
     if _looks_like_zlib(raw_bytes):
         try:
             d = zlib.decompressobj()
-            head = d.decompress(raw_bytes[:4096], 256)
+            head = d.decompress(raw_bytes[:4096], 512)
             return _has_xrk_magic(head)
         except zlib.error:
             return False
@@ -391,18 +447,20 @@ def _normalize_lap_messages(raw_laps: List[Tuple[int, int, int, int]]) -> List[T
 
 
 def parse_xrk_bytes(raw_bytes: bytes, filename: str = "") -> XrkParseOutput:
-    """Decode an AiM .XRK or zlib-compressed .XRZ byte buffer into a normalized session table."""
+    """Decode an AiM .XRK, .XRZ, or .ZRK byte buffer into a normalized session table."""
     data, was_compressed = decompress_xrz_if_needed(raw_bytes, filename)
     if not _has_xrk_magic(data):
         raise ValueError(
-            f"File '{filename or 'telemetry.xrk'}' is not a valid AiM .XRK/.XRZ binary telemetry log."
+            f"File '{filename or 'telemetry.xrk'}' is not a valid AiM .XRK/.XRZ/.ZRK binary telemetry log."
         )
 
-    platform = (
-        "AiM RaceStudio 3 (.XRZ)"
-        if (was_compressed or filename.lower().endswith(".xrz"))
-        else "AiM RaceStudio 3 (.XRK)"
-    )
+    lower_fname = filename.lower()
+    if lower_fname.endswith(".zrk"):
+        platform = "AiM RaceStudio 3 (.ZRK)"
+    elif was_compressed or lower_fname.endswith(".xrz"):
+        platform = "AiM RaceStudio 3 (.XRZ)"
+    else:
+        platform = "AiM RaceStudio 3 (.XRK)"
 
     channels: Dict[int, Dict[str, Any]] = {}
     groups: Dict[int, Dict[str, Any]] = {}

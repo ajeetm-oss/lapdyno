@@ -14,15 +14,37 @@ export const UsabilityHeatmapOverlay: React.FC<UsabilityHeatmapOverlayProps> = (
   activeScreen,
 }) => {
   const [enabled, setEnabled] = useState(false);
-  const [events, setEvents] = useState<UsabilityTelemetryEvent[]>([]);
+  const [events, setEvents] = useState<UsabilityTelemetryEvent[]>(() =>
+    usabilityLogger.getLocalStoredEvents()
+  );
+  const [docHeight, setDocHeight] = useState<number>(() =>
+    typeof document !== 'undefined'
+      ? Math.max(window.innerHeight, document.documentElement?.scrollHeight || 0)
+      : 900
+  );
 
+  // Only poll localStorage when the heatmap overlay is actively toggled ON (eliminating background polling leak)
   useEffect(() => {
     const refresh = () => {
       setEvents(usabilityLogger.getLocalStoredEvents());
+      if (typeof document !== 'undefined') {
+        setDocHeight(
+          Math.max(
+            window.innerHeight,
+            document.documentElement?.scrollHeight || 0,
+            document.body?.scrollHeight || 0
+          )
+        );
+      }
     };
     refresh();
+    if (!enabled) return;
     const timer = window.setInterval(refresh, 1200);
-    return () => window.clearInterval(timer);
+    window.addEventListener('resize', refresh);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('resize', refresh);
+    };
   }, [enabled, activeScreen]);
 
   const screenClicks = useMemo(
@@ -50,7 +72,8 @@ export const UsabilityHeatmapOverlay: React.FC<UsabilityHeatmapOverlayProps> = (
         <div
           id="usability-heatmap-canvas"
           aria-hidden="true"
-          className="fixed inset-0 z-40 pointer-events-none overflow-hidden"
+          style={{ height: `${docHeight}px` }}
+          className="absolute inset-x-0 top-0 z-40 pointer-events-none overflow-hidden"
         >
           {screenClicks.map((pt, idx) => {
             const isRage = pt.t === 'rage_click';
@@ -60,13 +83,15 @@ export const UsabilityHeatmapOverlay: React.FC<UsabilityHeatmapOverlayProps> = (
               : isDead
                 ? 'radial-gradient(circle, rgba(168,85,247,0.52) 0%, rgba(56,189,248,0.22) 48%, rgba(168,85,247,0) 72%)'
                 : 'radial-gradient(circle, rgba(245,158,11,0.55) 0%, rgba(16,185,129,0.26) 48%, rgba(16,185,129,0) 72%)';
+            // Anchor vertically to document scroll % (`sy`) so scrolled clicks stay pinned to their real DOM vertical offset!
+            const docTopPct = pt.sy > 0 ? pt.sy : pt.y;
             return (
               <div
                 key={`${pt.ms}_${idx}`}
                 style={{
                   position: 'absolute',
                   left: `${pt.x}%`,
-                  top: `${pt.y}%`,
+                  top: `${docTopPct}%`,
                   width: isRage ? '76px' : '62px',
                   height: isRage ? '76px' : '62px',
                   transform: 'translate(-50%, -50%)',
@@ -90,6 +115,7 @@ export const UsabilityHeatmapOverlay: React.FC<UsabilityHeatmapOverlayProps> = (
         <button
           id="toggle-heatmap-overlay-btn"
           type="button"
+          aria-pressed={enabled}
           onClick={() => setEnabled((v) => !v)}
           className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-semibold transition-colors cursor-pointer ${
             enabled

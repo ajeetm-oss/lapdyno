@@ -1,32 +1,88 @@
 @import "tailwindcss";
 
+/* Self-hosted Variable Fonts (Inter + JetBrains Mono) */
+@font-face {
+  font-family: 'Inter';
+  font-style: normal;
+  font-display: swap;
+  font-weight: 100 900;
+  src: url('./assets/fonts/inter-latin-ext-wght-normal.woff2') format('woff2-variations');
+  unicode-range: U+0100-02BA,U+02BD-02C5,U+02C7-02CC,U+02CE-02D7,U+02DD-02FF,U+0304,U+0308,U+0329,U+1D00-1DBF,U+1E00-1E9F,U+1EF2-1EFF,U+2020,U+20A0-20AB,U+20AD-20C0,U+2113,U+2C60-2C7F,U+A720-A7FF;
+}
+
+@font-face {
+  font-family: 'Inter';
+  font-style: normal;
+  font-display: swap;
+  font-weight: 100 900;
+  src: url('./assets/fonts/inter-latin-wght-normal.woff2') format('woff2-variations');
+  unicode-range: U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD;
+}
+
+@font-face {
+  font-family: 'JetBrains Mono';
+  font-style: normal;
+  font-display: swap;
+  font-weight: 100 800;
+  src: url('./assets/fonts/jetbrains-mono-latin-ext-wght-normal.woff2') format('woff2-variations');
+  unicode-range: U+0100-02BA,U+02BD-02C5,U+02C7-02CC,U+02CE-02D7,U+02DD-02FF,U+0304,U+0308,U+0329,U+1D00-1DBF,U+1E00-1E9F,U+1EF2-1EFF,U+2020,U+20A0-20AB,U+20AD-20C0,U+2113,U+2C60-2C7F,U+A720-A7FF;
+}
+
+@font-face {
+  font-family: 'JetBrains Mono';
+  font-style: normal;
+  font-display: swap;
+  font-weight: 100 800;
+  src: url('./assets/fonts/jetbrains-mono-latin-wght-normal.woff2') format('woff2-variations');
+  unicode-range: U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD;
+}
+
 @layer base {
-  @media screen {
-    html {
-      font-size: 17px;
-    }
+  html {
+    font-size: 16px;
   }
 
-  @media screen and (min-width: 640px) {
-    html {
-      font-size: 17.5px;
-    }
-  }
-
-  body {
+  /* Default WCAG AA Upgraded Dark Instrument Theme */
+  :root,
+  html[data-theme="dark"] {
     --bg-canvas: #0A0D12;
     --bg-panel: #11161F;
     --bg-recessed: #0C1017;
     --bg-elevated: #171E2B;
-    --border-subtle: #1F2937;
-    --border-strong: #2C3A4E;
-    --text-primary: #EDF2F7;
-    --text-secondary: #94A3B8;
-    --text-muted: #64748B;
+    --border-subtle: #283548;
+    --border-strong: #526580;
+    --text-primary: #F1F5F9;
+    --text-secondary: #CBD5E1;
+    --text-muted: #8E9EB3;
     --signal-amber: #F59E0B;
     --signal-cyan: #38BDF8;
     --signal-emerald: #10B981;
     --signal-red: #EF4444;
+    --scrollbar-track: #0B0F16;
+    --scrollbar-thumb: #36475E;
+    --scrollbar-thumb-hover: #4B617E;
+    color-scheme: dark;
+  }
+
+  /* High-Contrast Daylight / Paddock Sun Theme (50k-100k lux outdoor legibility) */
+  html[data-theme="daylight"] {
+    --bg-canvas: #EEF2F6;
+    --bg-panel: #FFFFFF;
+    --bg-recessed: #F8FAFC;
+    --bg-elevated: #E2E8F0;
+    --border-subtle: #CBD5E1;
+    --border-strong: #64748B;
+    --text-primary: #0F172A;
+    --text-secondary: #1E293B;
+    --text-muted: #475569;
+    --signal-amber: #B45309;
+    --signal-cyan: #0369A1;
+    --signal-emerald: #047857;
+    --signal-red: #DC2626;
+    --scrollbar-track: #E2E8F0;
+    --scrollbar-thumb: #94A3B8;
+    --scrollbar-thumb-hover: #64748B;
+    color-scheme: light;
   }
 
   body {
@@ -44,31 +100,55 @@
   }
 }
 
+/*Accessible Skip Link */
+.skip-to-main-link {
+  position: absolute;
+  left: -9999px;
+  top: 0.5rem;
+  z-index: 9999;
+  padding: 0.625rem 1rem;
+  border-radius: 0.5rem;
+  font-weight: 700;
+  font-size: 0.875rem;
+  background-color: #F59E0B;
+  color: #0F172A;
+}
+
+.skip-to-main-link:focus {
+  left: 0.75rem;
+  outline: 2px solid #FFFFFF;
+  outline-offset: 2px;
+}
+
 /* Custom sleek motorsport instrument scrollbars */
 ::-webkit-scrollbar {
-  width: 7px;
-  height: 7px;
+  width: 8px;
+  height: 8px;
 }
 
 ::-webkit-scrollbar-track {
-  background: #0B0F16;
+  background: var(--scrollbar-track);
 }
 
 ::-webkit-scrollbar-thumb {
-  background: #253142;
+  background: var(--scrollbar-thumb);
   border-radius: 4px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: #36475E;
+  background: var(--scrollbar-thumb-hover);
 }
 
-/* Crisp panel elevation without cliché glowing borders */
+/* Crisp panel elevation */
 .impound-panel {
   background-color: var(--bg-panel);
   border: 1px solid var(--border-subtle);
   border-radius: 0.625rem;
-  box-shadow: 0 4px 18px rgba(0, 0, 0, 0.32), inset 0 1px 0 rgba(255, 255, 255, 0.025);
+  box-shadow: 0 4px 18px rgba(0, 0, 0, 0.24), inset 0 1px 0 rgba(255, 255, 255, 0.025);
+}
+
+html[data-theme="daylight"] .impound-panel {
+  box-shadow: 0 2px 10px rgba(15, 23, 42, 0.07);
 }
 
 .impound-input {
@@ -79,10 +159,193 @@
   transition: border-color 140ms ease, background-color 140ms ease;
 }
 
-.impound-input:focus {
-  outline: none;
+.impound-input:focus,
+.impound-input:focus-visible {
+  outline: 2px solid var(--signal-amber);
+  outline-offset: 1px;
   border-color: var(--signal-amber);
-  background-color: #0F1520;
+}
+
+/* Guarantee visible keyboard focus rings across interactive controls (WCAG 2.4.7) */
+button:focus-visible,
+a:focus-visible,
+select:focus-visible,
+input:focus-visible,
+textarea:focus-visible,
+[role="tab"]:focus-visible {
+  outline: 2px solid var(--signal-amber);
+  outline-offset: 2px;
+}
+
+/* Daylight / Paddock Sun Theme Adaptive Surface & Ink Remapping (excludes printable white sheet) */
+html[data-theme="daylight"] #trackdyno-app-shell {
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+}
+
+html[data-theme="daylight"] #trackdyno-app-shell :not(#trackdyno-printable-sheet):not(#trackdyno-printable-sheet *) {
+  /* Dark hex backgrounds -> crisp light surfaces */
+  &[class^="bg-[#0"],
+  &[class*=" bg-[#0"] {
+    background-color: #F8FAFC !important;
+  }
+
+  &[class^="bg-[#10"], &[class*=" bg-[#10"],
+  &[class^="bg-[#11"], &[class*=" bg-[#11"],
+  &[class^="bg-[#12"], &[class*=" bg-[#12"],
+  &[class^="bg-[#13"], &[class*=" bg-[#13"],
+  &[class^="bg-[#14"], &[class*=" bg-[#14"],
+  &[class^="bg-[#15"], &[class*=" bg-[#15"],
+  &[class^="bg-[#16"], &[class*=" bg-[#16"] {
+    background-color: #FFFFFF !important;
+  }
+
+  &[class^="bg-[#17"], &[class*=" bg-[#17"],
+  &[class^="bg-[#18"], &[class*=" bg-[#18"],
+  &[class^="bg-[#19"], &[class*=" bg-[#19"],
+  &[class^="bg-[#1A"], &[class*=" bg-[#1A"],
+  &[class^="bg-[#1B"], &[class*=" bg-[#1B"],
+  &[class^="bg-[#1C"], &[class*=" bg-[#1C"],
+  &[class^="bg-[#1D"], &[class*=" bg-[#1D"],
+  &[class^="bg-[#1E"], &[class*=" bg-[#1E"],
+  &[class^="bg-[#1F"], &[class*=" bg-[#1F"],
+  &[class^="bg-[#2"], &[class*=" bg-[#2"] {
+    background-color: #F1F5F9 !important;
+  }
+
+  &:is(button, a):is([class^="bg-[#1"], [class*=" bg-[#1"]):hover {
+    background-color: #E2E8F0 !important;
+  }
+
+  /* Dark-tinted semantic alert fills -> clean light tint fills */
+  &[class^="bg-amber-950"], &[class*=" bg-amber-950"] {
+    background-color: #FFFBEB !important;
+  }
+  &[class^="bg-emerald-950"], &[class*=" bg-emerald-950"] {
+    background-color: #ECFDF5 !important;
+  }
+  &[class^="bg-red-950"], &[class*=" bg-red-950"],
+  &[class^="bg-rose-950"], &[class*=" bg-rose-950"] {
+    background-color: #FEF2F2 !important;
+  }
+  &[class^="bg-sky-950"], &[class*=" bg-sky-950"] {
+    background-color: #F0F9FF !important;
+  }
+
+  /* Dark-mode light inks -> high-contrast slate inks */
+  &.text-\[\#F8FAFC\],
+  &.text-\[\#F1F5F9\],
+  &.text-\[\#EDF2F7\],
+  &.text-\[\#E6EDF5\],
+  &.text-\[\#E2E8F0\],
+  &.text-slate-100,
+  &.text-slate-200 {
+    color: #0F172A !important;
+  }
+
+  &.text-\[\#CBD5E1\],
+  &.text-\[\#94A3B8\],
+  &.text-slate-300,
+  &.text-slate-400 {
+    color: #334155 !important;
+  }
+
+  &.text-\[\#64748B\],
+  &.text-\[\#8E9EB3\],
+  &.text-slate-500 {
+    color: #475569 !important;
+  }
+
+  /* Boost pastel accent text contrast on white daylight cards */
+  &.text-amber-100,
+  &.text-amber-200,
+  &.text-amber-300,
+  &.text-amber-400 {
+    color: #92400E !important;
+  }
+
+  &.text-sky-100,
+  &.text-sky-200,
+  &.text-sky-300,
+  &.text-sky-400 {
+    color: #075985 !important;
+  }
+
+  &.text-emerald-100,
+  &.text-emerald-200,
+  &.text-emerald-300,
+  &.text-emerald-400 {
+    color: #065F46 !important;
+  }
+
+  &.text-red-100,
+  &.text-red-200,
+  &.text-red-300,
+  &.text-red-400 {
+    color: #991B1B !important;
+  }
+
+  &.text-violet-200,
+  &.text-violet-300,
+  &.text-indigo-200,
+  &.text-indigo-300 {
+    color: #5B21B6 !important;
+  }
+
+  /* Dark borders -> visible slate borders in sunlight */
+  &[class^="border-[#1"], &[class*=" border-[#1"],
+  &[class^="border-[#2"], &[class*=" border-[#2"],
+  &[class^="border-[#3"], &[class*=" border-[#3"] {
+    border-color: #CBD5E1 !important;
+  }
+}
+
+/* Dark-mode WCAG AA muted text floor (#64748B -> #8E9EB3 >= 5.1:1) */
+html[data-theme="dark"] #trackdyno-app-shell :not(#trackdyno-printable-sheet):not(#trackdyno-printable-sheet *) {
+  &.text-\[\#64748B\],
+  &.text-slate-500 {
+    color: #8E9EB3;
+  }
+}
+
+/* Minimum typography legibility floor (prevents 9px-11px micro-text outside print sheet) */
+@media screen {
+  #trackdyno-app-shell :not(#trackdyno-printable-sheet):not(#trackdyno-printable-sheet *) {
+    &.text-\[9px\],
+    &.text-\[10px\],
+    &.text-\[10\.5px\],
+    &.text-\[11px\] {
+      font-size: 0.75rem !important; /* 12px minimum floor */
+      line-height: 1.35 !important;
+    }
+  }
+}
+
+/* Field / Gloved Coarse-Pointer Touch Ergonomics (WCAG 2.5.8 + 44px field target) */
+@media (pointer: coarse) {
+  #trackdyno-app-shell button:not(.touch-inline),
+  #trackdyno-app-shell select,
+  #trackdyno-app-shell input[type="date"],
+  #trackdyno-app-shell [role="tab"] {
+    min-height: 2.75rem; /* 44px */
+  }
+
+  #trackdyno-app-shell button.icon-action-btn {
+    min-width: 2.75rem;
+    min-height: 2.75rem;
+  }
+}
+
+/* Respect prefers-reduced-motion across spinners, pulses & transitions */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }
 
 /* Official White-Paper Printable Dyno Sheet (@media print) */
