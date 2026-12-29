@@ -10,7 +10,14 @@ import {
   MIN_WOT_DURATION_S,
   parseAndSolveUploadedFile,
 } from '../offlineEngine';
-import type { AnalysisResponse, ChassisProfile, CircuitWeatherRecognition, CorrectionDisplayMode, SolveParams } from '../types';
+import type {
+  AnalysisResponse,
+  ChassisProfile,
+  CircuitWeatherRecognition,
+  CorrectionDisplayMode,
+  FrontierProviderConfig,
+  SolveParams,
+} from '../types';
 import { getVehicleCategoryOption } from '../types';
 import { recognizeWeatherAndCircuitFromFile } from '../weatherCircuitEngine';
 import { paddockApi } from './paddockApi';
@@ -21,7 +28,54 @@ import type {
   PaddockResult,
   PaddockWeather,
 } from './paddockTypes';
-import { bestDynoPull } from './paddockTypes';
+import { AERO_TRIM_OPTIONS, bestDynoPull } from './paddockTypes';
+
+/** Forces client-side helpers to stay strictly local (prevents stale-key Gemini 401 console spam). */
+export const PADDOCK_OFFLINE_PROVIDER: FrontierProviderConfig = {
+  mode: 'offline_edge',
+  apiKey: '',
+  modelName: '',
+};
+
+/** Clean stock-body CdA (before aftermarket wing/splitter) for race catalog profiles that include aero. */
+const CATALOG_STOCK_BASE_CDA: Record<string, number> = {
+  bmw_e36_e46_m3: 0.76,
+  bmw_spec_e46: 0.72,
+  chevy_c5_z06: 0.66,
+  porsche_981_cayman: 0.68,
+  honda_s2000_cr: 0.68,
+  mazda_nd_mx5_cup: 0.67,
+  toyota_gr86: 0.66,
+  mazda_nb_miata: 0.68,
+};
+
+export function stockBaseCdaForCar(car: PaddockCar): number {
+  const v = car.vehicle;
+  if (v?.mode === 'stock' && v.stock?.cdaM2) return v.stock.cdaM2;
+  if (v?.mode === 'catalog' && v.chassis_id) {
+    if (CATALOG_STOCK_BASE_CDA[v.chassis_id]) return CATALOG_STOCK_BASE_CDA[v.chassis_id];
+    const c = catalogChassis().find((x) => x.id === v.chassis_id);
+    if (c) return Math.min(c.cda_ref_m2, 0.78);
+  }
+  return 0.74;
+}
+
+export function effectiveAeroForCar(car: PaddockCar): { cdaM2: number | null; boundPct: number | null; label: string | null } {
+  const a = car.aero;
+  const trim = a?.trim || 'default';
+  if (trim === 'default') return { cdaM2: null, boundPct: null, label: null };
+  if (trim === 'manual' && a?.cda_m2 && a.cda_m2 >= 0.4 && a.cda_m2 <= 1.8) {
+    return { cdaM2: Number(a.cda_m2.toFixed(3)), boundPct: 0.05, label: `Manual Aero (${a.cda_m2.toFixed(2)} m²)` };
+  }
+  if (trim === 'photo' && a?.cda_m2 && a.cda_m2 >= 0.4 && a.cda_m2 <= 1.8) {
+    return { cdaM2: Number(a.cda_m2.toFixed(3)), boundPct: 0.07, label: a.label || `Photo Aero (${a.cda_m2.toFixed(2)} m²)` };
+  }
+  const opt = AERO_TRIM_OPTIONS.find((o) => o.value === trim);
+  if (!opt) return { cdaM2: null, boundPct: null, label: null };
+  const cda = Number(Math.max(0.45, Math.min(1.65, stockBaseCdaForCar(car) + opt.deltaM2)).toFixed(3));
+  const bound = trim === 'big_aero' ? 0.08 : 0.07;
+  return { cdaM2: cda, boundPct: bound, label: `Aero Trim: ${opt.label}` };
+}
 
 export function catalogChassis(): ChassisProfile[] {
   return getOfflineCatalog().chassis_list.filter((c) => c.id !== 'other');
@@ -101,6 +155,13 @@ export function buildSolveParams(car: PaddockCar, weather: PaddockWeather): Omit
     base.custom_drivetrain_loss_pct = v.stock.drivetrainLossPct;
     base.custom_fuel_tank_lbs = v.stock.fuelTankLbs;
   }
+  const effAero = effectiveAeroForCar(car);
+  if (effAero.cdaM2 != null) {
+    base.cda_override_m2 = effAero.cdaM2;
+    base.cda_bound_pct = effAero.boundPct ?? 0.07;
+    base.bound_cda_prior = true;
+    base.vision_override_label = effAero.label;
+  }
   return base;
 }
 
@@ -145,7 +206,7 @@ const NO_REAL_WEATHER_MSG =
 
 export async function autoWeatherForCar(car: PaddockCar): Promise<{ weather: PaddockWeather; sessionTime: string; sessionDate: string | null }> {
   const file = await loadTelemetryFile(car);
-  const rec = await recognizeWeatherAndCircuitFromFile(file);
+  const rec = await recognizeWeatherAndCircuitFromFile(file, undefined, PADDOCK_OFFLINE_PROVIDER);
   if (!rec) throw new Error('Could not read GPS position / time from this file. Enter track weather by hand.');
   if (!recognitionIsReal(rec)) throw new Error(NO_REAL_WEATHER_MSG);
   return {
@@ -195,7 +256,7 @@ export async function solveCar(car: PaddockCar, ev: PaddockEvent | null): Promis
   let circuitName = '';
   let realWeatherFailed = false;
   try {
-    const rec = await recognizeWeatherAndCircuitFromFile(file);
+    const rec = await recognizeWeatherAndCircuitFromFile(file, undefined, PADDOCK_OFFLINE_PROVIDER);
     if (rec) {
       sessionTime = rec.session_time_label || '';
       sessionDate = rec.session_local_ymd ?? (rec.session_timestamp_utc ? rec.session_timestamp_utc.slice(0, 10) : null);

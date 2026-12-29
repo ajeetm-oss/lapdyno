@@ -17,7 +17,15 @@ One laptop beside the real dyno. LapDyno pulls each car's logger data while they
 5. **Settings (top right):**
    - Event date defaults to **today's date** automatically (and dyno correction defaults to **SAE**). Adjust event name/dyno in Settings if needed.
    - **Watch folders:** confirm the RaceStudio 3 data folder shows ✓ in the "Watching" box. The default guess is `C:\AIM_SPORT\RaceStudio3\user\data`. If it shows ✗, open RS3, find where it saves downloads, and paste that path.
-6. **Antigravity on Windows:** open this repo in Antigravity and sign in to the Gmail plugin. It is used for pulling emailed files and making result drafts.
+6. **Optional — Car Photo → Auto Aero (standalone, no Antigravity needed):**
+   - Get a free API key from [Google AI Studio](https://aistudio.google.com/apikey).
+   - Create a file named `.env` in the repo root (`nasa-trackdyno\.env` — gitignored, never committed) with one line:
+     ```
+     GEMINI_API_KEY=your_key_here
+     ```
+   - In Section 3 (**Car setup**), click **Add car photo…** then **Detect aero** to identify visible aero (wing, splitter, canards, diffuser, open windows) as editable checkboxes before applying.
+   - If you are offline or have no `.env` key, the app degrades cleanly with zero errors — just pick **Aero trim** (`Stock / No Aero`, `Mild`, `Club Race`, `Big Aero`) or type an optional `Drag override` (`m²`). Confirming aero tightens the solver's drag bound automatically.
+7. **Antigravity on Windows (optional, for Gmail pull/drafts):** open this repo in Antigravity and sign in to the Gmail plugin. It is only needed for pulling emailed files and making result drafts.
 
 ### Rehearsal (Jan 2–3, ideally with Tony's car)
 - [ ] Download Tony's AiM in RS3 → the file appears in the Inbox within ~5 s → **Attach** works

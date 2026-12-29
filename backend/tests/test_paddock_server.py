@@ -135,3 +135,54 @@ def test_undo_watch_folder_attach_unassigns(client):
 def test_backup_blank_destination(client):
     r = client.post("/api/paddock/backup", json={})
     assert r.status_code == 200 and Path(r.json()["path"]).exists()
+
+
+def test_car_photos_and_aero_photo_fallback_and_occlusion(client, monkeypatch):
+    import paddock.server as srv
+
+    car = client.post("/api/paddock/cars", json={"car_number": "88", "driver_name": "G"}).json()
+    # Upload car photo
+    r = client.post(
+        f"/api/paddock/cars/{car['id']}/car-photos",
+        files={"files": ("rear_view.jpg", b"\xff\xd8\xff\xe0" + b"0" * 100, "image/jpeg")},
+    )
+    assert r.status_code == 200 and len(r.json()["car_photos"]) == 1
+    assert client.get(f"/api/paddock/cars/{car['id']}/car-photos/rear_view.jpg").status_code == 200
+
+    # Without GEMINI_API_KEY -> graceful 200 no_key (no 401/500)
+    monkeypatch.setattr(srv, "_get_gemini_api_key", lambda: "")
+    r = client.post(f"/api/paddock/cars/{car['id']}/aero-photo")
+    assert r.status_code == 200 and r.json()["status"] == "no_key"
+
+    # With mocked Gemini key + rear-only photo -> occlusion guard strips front_splitter & sums wing only
+    monkeypatch.setattr(srv, "_get_gemini_api_key", lambda: "test-key")
+    monkeypatch.setattr(
+        srv,
+        "_call_gemini_aero_vision",
+        lambda paths, hint, key: {
+            "detected_vehicle": "2006 Honda S2000",
+            "vehicle_category": "open_top_roadster",
+            "base_shell_cda_m2": 0.68,
+            "camera_views_visible": ["rear_3_4"],
+            "detected_feature_ids": ["gt_wing", "front_splitter"],
+            "occluded_feature_ids": [],
+            "reasoning": "Large rear GT wing visible.",
+            "_model_used": "gemini-2.5-flash",
+        },
+    )
+    r = client.post(f"/api/paddock/cars/{car['id']}/aero-photo")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["status"] == "ok"
+    assert body["detected_feature_ids"] == ["gt_wing"]
+    assert "front_splitter" in body["occluded_feature_ids"]
+    assert body["suggested_cda_m2"] == 0.865  # 0.68 + 0.185
+
+    # Export CSV includes aero trim + CdA
+    client.put(f"/api/paddock/cars/{car['id']}", json={"aero": {"trim": "photo", "cda_m2": 0.865}})
+    csv_text = client.get("/api/paddock/export.csv").text
+    assert "Aero trim,Aero CdA" in csv_text and "photo,0.865" in csv_text
+
+    # Delete car photo moves to removed/
+    r = client.delete(f"/api/paddock/cars/{car['id']}/car-photos/rear_view.jpg")
+    assert r.status_code == 200 and r.json()["car_photos"] == []

@@ -8,6 +8,13 @@ import { defineConfig } from 'vite'
 export default defineConfig(({ mode }) => ({
   base: './',
   plugins: [react(), tailwindcss()],
+  define:
+    mode === 'paddock'
+      ? {
+          'import.meta.env.VITE_GEMINI_API_KEY': JSON.stringify(''),
+          'import.meta.env.VITE_GOOGLE_API_KEY': JSON.stringify(''),
+        }
+      : undefined,
   build:
     mode === 'paddock'
       ? {

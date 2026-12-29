@@ -10,9 +10,11 @@ Run:  python -m uvicorn paddock.server:app --host 0.0.0.0 --port 8765   (from ba
 
 from __future__ import annotations
 
+import base64
 import csv
 import io
 import json
+import mimetypes
 import os
 import platform
 import re
@@ -21,6 +23,8 @@ import socket
 import string
 import threading
 import time
+import urllib.error
+import urllib.request
 import uuid
 import zipfile
 from datetime import datetime, timedelta
@@ -40,8 +44,163 @@ TELEMETRY_EXT = {
     ".csv", ".tsv", ".msl", ".txt", ".log", ".zip",
 }
 PHOTO_EXT = {".jpg", ".jpeg", ".png", ".heic", ".heif", ".webp", ".pdf"}
+CAR_PHOTO_EXT = {".jpg", ".jpeg", ".png", ".webp", ".heic", ".heif"}
 MAX_UPLOAD_BYTES = 300 * 1024 * 1024
 STABLE_SECONDS = 3.0  # a file must stop changing this long before it is offered (half-written guard)
+
+# Motorsport aero feature drag increments (mirrored 1-to-1 from frontend/src/frontierAi.ts)
+AERO_FEATURE_CATALOG: List[Dict[str, Any]] = [
+    {"id": "front_splitter", "label": "Extended Front Splitter (>2\" blade / tie-rods)", "delta_cda_m2": 0.065},
+    {"id": "dive_planes", "label": "Front Bumper Dive Planes / Canards", "delta_cda_m2": 0.032},
+    {"id": "gt_wing", "label": "High-Mount Rear GT Wing (swan-neck / endplates)", "delta_cda_m2": 0.185},
+    {"id": "rear_diffuser", "label": "Aftermarket Underbody Rear Diffuser", "delta_cda_m2": 0.030},
+    {"id": "open_top", "label": "Open Cockpit / Hardtop Removed", "delta_cda_m2": 0.075},
+    {"id": "open_race_windows", "label": "Open Front Side Windows / Window Nets", "delta_cda_m2": 0.055},
+    {"id": "r_compound_wide", "label": "Wide Racing Slicks / R-Compounds (>=275mm)", "delta_cda_m2": 0.055},
+]
+AERO_DELTA_BY_ID: Dict[str, float] = {f["id"]: f["delta_cda_m2"] for f in AERO_FEATURE_CATALOG}
+GEMINI_AERO_MODELS = ["gemini-2.5-flash", "gemini-3-flash-preview", "gemini-2.0-flash"]
+
+
+def _read_dotenv_key(path: Path, names: tuple[str, ...]) -> str:
+    if not path.is_file():
+        return ""
+    try:
+        for raw_line in path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k = k.strip()
+            if k in names:
+                val = v.strip().strip('"').strip("'").strip()
+                if val:
+                    return val
+    except OSError:
+        return ""
+    return ""
+
+
+def _get_gemini_api_key() -> str:
+    names = ("GEMINI_API_KEY", "GOOGLE_API_KEY")
+    for k in names:
+        v = os.environ.get(k, "").strip()
+        if v:
+            return v
+    for candidate in (REPO_ROOT / ".env", REPO_ROOT / "backend" / ".env"):
+        v = _read_dotenv_key(candidate, names)
+        if v:
+            return v
+    return ""
+
+
+def _call_gemini_aero_vision(photo_paths: List[Path], vehicle_hint: str, api_key: str) -> Dict[str, Any]:
+    parts: List[Dict[str, Any]] = []
+    for p in photo_paths[:4]:
+        raw = p.read_bytes()
+        if len(raw) > 12 * 1024 * 1024:
+            continue
+        mime = mimetypes.guess_type(p.name)[0] or "image/jpeg"
+        if not mime.startswith("image/"):
+            mime = "image/jpeg"
+        parts.append({"inline_data": {"mime_type": mime, "data": base64.b64encode(raw).decode("ascii")}})
+    if not parts:
+        raise ValueError("No readable car photo images found")
+
+    hint_line = f'Vehicle profile hint: "{vehicle_hint}".' if vehicle_hint else "Vehicle profile is unlisted — identify the car from the photo(s)."
+    prompt = (
+        f"You are a NASA / WTCC motorsport aerodynamic scrutineer inspecting {len(parts)} photo(s) of a track car.\n"
+        f"{hint_line}\n"
+        "STRICT RULES:\n"
+        "1. First list camera_views_visible from [\"front\",\"front_3_4\",\"side\",\"rear_3_4\",\"rear\",\"top\"].\n"
+        "2. Estimate base_shell_cda_m2 (clean stock-body shell Cd*A in m^2 BEFORE aftermarket wings/splitters, e.g. ~0.64 Lotus Elise, ~0.72-0.74 sports coupe/E46, ~0.76 sedan/hatch, ~0.82 open-wheel/prototype).\n"
+        "3. Only put a feature in detected_feature_ids if DIRECTLY VISIBLE in the photo(s).\n"
+        "4. If NO photo shows the front bumper (\"front\" or \"front_3_4\"), you MUST NOT include \"front_splitter\" or \"dive_planes\" in detected_feature_ids — put them in occluded_feature_ids instead.\n"
+        "5. Valid feature IDs: [\"front_splitter\",\"dive_planes\",\"gt_wing\",\"rear_diffuser\",\"open_top\",\"open_race_windows\",\"r_compound_wide\"].\n"
+        "Return ONLY valid JSON with keys:\n"
+        "{\n"
+        "  \"detected_vehicle\": \"Year Make Model (short)\",\n"
+        "  \"vehicle_category\": \"mid_engine_compact | sports_coupe | sedan_hatch | open_top_roadster | prototype_open_wheel\",\n"
+        "  \"base_shell_cda_m2\": 0.73,\n"
+        "  \"camera_views_visible\": [\"front_3_4\"],\n"
+        "  \"detected_feature_ids\": [\"gt_wing\"],\n"
+        "  \"occluded_feature_ids\": [],\n"
+        "  \"reasoning\": \"1-2 concise plain-English sentences describing visible aero.\"\n"
+        "}"
+    )
+    parts.append({"text": prompt})
+    payload = json.dumps({
+        "contents": [{"role": "user", "parts": parts}],
+        "generationConfig": {"temperature": 0.1, "responseMimeType": "application/json", "maxOutputTokens": 600},
+    }).encode("utf-8")
+
+    last_err = "No Gemini model responded"
+    for model in GEMINI_AERO_MODELS:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        req = urllib.request.Request(
+            url,
+            data=payload,
+            method="POST",
+            headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=22) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+            text = (
+                body.get("candidates", [{}])[0]
+                .get("content", {})
+                .get("parts", [{}])[0]
+                .get("text", "")
+                .strip()
+            )
+            if not text:
+                last_err = f"{model}: empty response"
+                continue
+            cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.I | re.S).strip()
+            parsed = json.loads(cleaned)
+            parsed["_model_used"] = model
+            return parsed
+        except urllib.error.HTTPError as exc:
+            last_err = f"{model}: HTTP {exc.code}"
+            if exc.code in (401, 403):
+                raise RuntimeError("GEMINI_API_KEY was rejected (401/403). Check your key in .env.") from exc
+        except Exception as exc:
+            last_err = f"{model}: {exc}"
+    raise RuntimeError(last_err)
+
+
+def _normalize_aero_vision_result(raw: Dict[str, Any], fallback_base_cda: float = 0.74) -> Dict[str, Any]:
+    views = [str(v).lower().strip() for v in (raw.get("camera_views_visible") or [])]
+    front_visible = any(v in ("front", "front_3_4") for v in views) if views else True
+    det = [fid for fid in (raw.get("detected_feature_ids") or []) if fid in AERO_DELTA_BY_ID]
+    occ = [fid for fid in (raw.get("occluded_feature_ids") or []) if fid in AERO_DELTA_BY_ID]
+    det_set = set(det)
+    occ_set = set(occ)
+    if not front_visible:
+        for fid in ("front_splitter", "dive_planes"):
+            if fid in det_set:
+                det_set.remove(fid)
+                occ_set.add(fid)
+    try:
+        base_cda = float(raw.get("base_shell_cda_m2", fallback_base_cda))
+    except (TypeError, ValueError):
+        base_cda = fallback_base_cda
+    base_cda = round(max(0.48, min(1.05, base_cda)), 3)
+    delta_sum = sum(AERO_DELTA_BY_ID[fid] for fid in det_set)
+    suggested_cda = round(max(0.48, min(1.65, base_cda + delta_sum)), 3)
+    return {
+        "status": "ok",
+        "detected_vehicle": str(raw.get("detected_vehicle") or "").strip(),
+        "vehicle_category": str(raw.get("vehicle_category") or "sports_coupe").strip(),
+        "base_shell_cda_m2": base_cda,
+        "camera_views_visible": views,
+        "detected_feature_ids": sorted(det_set),
+        "occluded_feature_ids": sorted(occ_set),
+        "suggested_cda_m2": suggested_cda,
+        "reasoning": str(raw.get("reasoning") or "").strip(),
+        "model_used": str(raw.get("_model_used") or ""),
+        "features": AERO_FEATURE_CATALOG,
+    }
 
 _lock = threading.RLock()
 
@@ -353,6 +512,7 @@ def get_event():
     ev = load_event()
     ev["_event_dir"] = str(event_dir())
     ev["_platform"] = platform.system()
+    ev["_gemini_configured"] = bool(_get_gemini_api_key())
     return ev
 
 
@@ -401,8 +561,10 @@ async def create_car(req: Request):
         "files": [],
         "selected_files": [],
         "photos": [],
+        "car_photos": [],
         "dyno": default_dyno,
         "vehicle": {},
+        "aero": {},
         "weight_source": body.get("weight_source", "estimated"),
         "track_weather": {},
         "review": {"status": "pending", "notes": ""},
@@ -426,7 +588,7 @@ async def update_car(car_id: str, req: Request):
     with _lock:
         car = load_car(car_id)
         for k, v in patch.items():
-            if k in ("id", "files", "photos", "created_at"):
+            if k in ("id", "files", "photos", "car_photos", "created_at"):
                 continue
             car[k] = v
         return save_car(car)
@@ -521,6 +683,97 @@ def get_photo(car_id: str, name: str):
     if not p.exists() or not _inside(car_dir(car_id), p):
         raise HTTPException(404, "Photo not found")
     return FileResponse(p)
+
+
+@router.post("/cars/{car_id}/car-photos")
+async def upload_car_photos(car_id: str, files: List[UploadFile] = File(...)):
+    with _lock:
+        car = load_car(car_id)
+        for uf in files:
+            data = await uf.read()
+            if len(data) > MAX_UPLOAD_BYTES:
+                raise HTTPException(413, "Car photo too large")
+            ext = os.path.splitext(uf.filename or "")[1].lower()
+            if ext not in CAR_PHOTO_EXT:
+                raise HTTPException(400, f"{uf.filename} is not a supported image (.jpg, .png, .webp, .heic)")
+            dest = _unique_path(car_dir(car_id) / "car_photos", safe_name(uf.filename or "car.jpg"))
+            dest.write_bytes(data)
+            car.setdefault("car_photos", []).append({"name": dest.name, "added_at": _now_iso()})
+        save_car(car)
+    return car
+
+
+@router.get("/cars/{car_id}/car-photos/{name}")
+def get_car_photo(car_id: str, name: str):
+    p = car_dir(car_id) / "car_photos" / safe_name(name)
+    if not p.exists() or not _inside(car_dir(car_id), p):
+        raise HTTPException(404, "Car photo not found")
+    return FileResponse(p)
+
+
+@router.delete("/cars/{car_id}/car-photos/{name}")
+def delete_car_photo(car_id: str, name: str):
+    with _lock:
+        car = load_car(car_id)
+        p = car_dir(car_id) / "car_photos" / safe_name(name)
+        if p.exists() and _inside(car_dir(car_id), p):
+            trash = _unique_path(car_dir(car_id) / "removed", p.name)
+            shutil.move(str(p), trash)
+        car["car_photos"] = [x for x in car.get("car_photos", []) if x["name"] != name]
+        save_car(car)
+    return car
+
+
+@router.post("/cars/{car_id}/aero-photo")
+async def analyze_car_aero_photo(car_id: str, files: Optional[List[UploadFile]] = File(None)):
+    """Analyze uploaded (or previously saved) car photos with Gemini Flash using local GEMINI_API_KEY."""
+    with _lock:
+        car = load_car(car_id)
+        if files:
+            for uf in files:
+                data = await uf.read()
+                if not data:
+                    continue
+                if len(data) > MAX_UPLOAD_BYTES:
+                    raise HTTPException(413, "Car photo too large")
+                ext = os.path.splitext(uf.filename or "")[1].lower()
+                if ext not in CAR_PHOTO_EXT:
+                    raise HTTPException(400, f"{uf.filename} is not a supported image")
+                dest = _unique_path(car_dir(car_id) / "car_photos", safe_name(uf.filename or "car.jpg"))
+                dest.write_bytes(data)
+                car.setdefault("car_photos", []).append({"name": dest.name, "added_at": _now_iso()})
+            save_car(car)
+        photo_paths = [
+            car_dir(car_id) / "car_photos" / safe_name(p["name"])
+            for p in (car.get("car_photos") or [])[-4:]
+        ]
+        photo_paths = [p for p in photo_paths if p.exists() and _inside(car_dir(car_id), p)]
+        vehicle_hint = (car.get("vehicle") or {}).get("label", "")
+
+    if not photo_paths:
+        return {"status": "no_photos", "message": "Add at least one car photo first.", "car": car, "features": AERO_FEATURE_CATALOG}
+
+    api_key = _get_gemini_api_key()
+    if not api_key:
+        return {
+            "status": "no_key",
+            "message": "No GEMINI_API_KEY set in .env — photo saved. Use the Aero trim dropdown below.",
+            "car": car,
+            "features": AERO_FEATURE_CATALOG,
+        }
+
+    try:
+        raw = _call_gemini_aero_vision(photo_paths, vehicle_hint, api_key)
+        result = _normalize_aero_vision_result(raw)
+        result["car"] = car
+        return result
+    except Exception as exc:
+        return {
+            "status": "offline_or_error",
+            "message": f"Auto aero unavailable ({exc}) — photo saved. Use the Aero trim dropdown below.",
+            "car": car,
+            "features": AERO_FEATURE_CATALOG,
+        }
 
 
 @router.post("/cars/{car_id}/sheet")
@@ -690,7 +943,7 @@ def export_csv():
     buf = io.StringIO()
     w = csv.writer(buf)
     w.writerow([
-        "Car #", "Driver", "Email", "Consent", "Logger", "Vehicle", "Tires",
+        "Car #", "Driver", "Email", "Consent", "Logger", "Vehicle", "Aero trim", "Aero CdA", "Tires",
         "Weight w/ driver (lbs)", "Weight source",
         "Telemetry file(s)", "Session time", "Track temp F", "Track baro inHg", "Track humidity %",
         "Dyno", "Dyno sheet date", "Dyno correction", "Dyno CF", "Dyno gear", "Dyno pulls",
@@ -705,9 +958,11 @@ def export_csv():
         r = c.get("result", {}) or {}
         tw = c.get("track_weather", {}) or {}
         cmpd = c.get("comparison", {}) or {}
+        aero = c.get("aero", {}) or {}
         w.writerow([
             c.get("car_number"), c.get("driver_name"), c.get("email"), "Y" if c.get("consent") else "N",
-            c.get("logger"), r.get("vehicle_label") or (c.get("vehicle") or {}).get("label", ""), c.get("tires", ""),
+            c.get("logger"), r.get("vehicle_label") or (c.get("vehicle") or {}).get("label", ""),
+            aero.get("trim", ""), aero.get("cda_m2", ""), c.get("tires", ""),
             c.get("weight_lbs", ""), c.get("weight_source", ""),
             "; ".join(c.get("selected_files", [])), r.get("session_time", ""),
             tw.get("ambient_temp_f", ""), tw.get("baro_inhg", ""), tw.get("humidity_pct", ""),

@@ -12,15 +12,33 @@ import {
   computeComparison,
   correctionFor,
   defaultEmail,
+  effectiveAeroForCar,
   friendlySolveError,
+  PADDOCK_OFFLINE_PROVIDER,
   reviewChecks,
   sheetFilename,
   solveBlockers,
   solveCar,
+  stockBaseCdaForCar,
   vehicleLabel,
 } from './paddockSolve';
-import type { DynoPull, PaddockCar, PaddockEvent, PaddockWeather, ReviewStatus } from './paddockTypes';
-import { bestDynoPull, carStage, DYNO_CORRECTION_OPTIONS, LOGGER_OPTIONS } from './paddockTypes';
+import type {
+  AeroPhotoAnalysisResponse,
+  AeroTrimLevel,
+  DynoPull,
+  PaddockCar,
+  PaddockEvent,
+  PaddockWeather,
+  ReviewStatus,
+} from './paddockTypes';
+import {
+  AERO_FEATURE_OPTIONS,
+  AERO_TRIM_OPTIONS,
+  bestDynoPull,
+  carStage,
+  DYNO_CORRECTION_OPTIONS,
+  LOGGER_OPTIONS,
+} from './paddockTypes';
 import { Badge, Btn, fmtBytes, fmtTime, inputCls, selectCls, labelCls, mutedCls, numOrNull, Section, StageBadge } from './ui';
 
 /** Number input that keeps the typed text while editing and commits on blur / Enter. */
@@ -116,9 +134,18 @@ export const CarDetail: React.FC<CarDetailProps> = ({
   const [error, setError] = useState<{ at: string; msg: string } | null>(null);
   const [stockQuery, setStockQuery] = useState('');
   const [stockMsg, setStockMsg] = useState<string | null>(null);
+  const [aeroNotice, setAeroNotice] = useState<string | null>(null);
+  const [aeroDraft, setAeroDraft] = useState<{
+    baseCda: number;
+    featureIds: string[];
+    detectedVehicle: string;
+    reasoning: string;
+    modelUsed: string;
+  } | null>(null);
   const [emailDraft, setEmailDraft] = useState<{ subject: string; body_md: string } | null>(null);
   const fileRef = useRef<HTMLInputElement | null>(null);
   const photoRef = useRef<HTMLInputElement | null>(null);
+  const carPhotoRef = useRef<HTMLInputElement | null>(null);
 
   const stage = carStage(car);
   const chassisList = useMemo(() => catalogChassis(), []);
@@ -215,7 +242,7 @@ export const CarDetail: React.FC<CarDetailProps> = ({
   const handleLookupStock = () =>
     run('lookup', async () => {
       setStockMsg(null);
-      const spec = await lookupStockVehicleSpecs(stockQuery);
+      const spec = await lookupStockVehicleSpecs(stockQuery, PADDOCK_OFFLINE_PROVIDER);
       const cda = computeEffectiveStockCdaM2(spec.stock_cda_m2, false);
       await onPatch({
         vehicle: {
@@ -474,6 +501,239 @@ export const CarDetail: React.FC<CarDetailProps> = ({
               Car changed since dyno
             </label>
           </div>
+        </div>
+
+        {/* Aero Trim (offline fallback) + Car Photo -> Auto Aero */}
+        <div className="mt-4 pt-4 border-t border-[var(--border-subtle)] space-y-3">
+          {errFor('aero')}
+          <input
+            ref={carPhotoRef}
+            type="file"
+            accept="image/*,.heic"
+            multiple
+            className="hidden"
+            onChange={(e) => {
+              const list = e.target.files ? Array.from(e.target.files) : [];
+              e.target.value = '';
+              if (!list.length) return;
+              void run('aero', async () => {
+                setAeroNotice(null);
+                const updated = await paddockApi.uploadCarPhotos(car.id, list);
+                onReplace(updated);
+              });
+            }}
+          />
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-[1fr_11rem_auto] gap-3 items-end">
+            <div>
+              <label className={labelCls} htmlFor="v-aero-trim">Aero trim</label>
+              <select
+                id="v-aero-trim"
+                value={car.aero?.trim || 'default'}
+                onChange={(e) => {
+                  const trim = e.target.value as AeroTrimLevel;
+                  const cur = getLatest();
+                  if (trim === 'default') {
+                    void onPatch({ aero: { trim: 'default', cda_m2: null } });
+                    return;
+                  }
+                  if (trim === 'manual') {
+                    const fallback = effectiveAeroForCar(cur).cdaM2 ?? stockBaseCdaForCar(cur);
+                    void onPatch({ aero: { ...cur.aero, trim: 'manual', cda_m2: cur.aero?.cda_m2 ?? fallback } });
+                    return;
+                  }
+                  if (trim === 'photo') {
+                    void onPatch({ aero: { ...cur.aero, trim: 'photo' } });
+                    return;
+                  }
+                  const opt = AERO_TRIM_OPTIONS.find((o) => o.value === trim);
+                  const cda = Number(Math.max(0.45, Math.min(1.65, stockBaseCdaForCar(cur) + (opt?.deltaM2 ?? 0))).toFixed(3));
+                  void onPatch({ aero: { trim, cda_m2: cda, label: opt?.label } });
+                }}
+                className={selectCls}
+              >
+                {AERO_TRIM_OPTIONS.filter((o) => o.value !== 'photo' || car.aero?.trim === 'photo').map((o) => (
+                  <option key={o.value} value={o.value}>{o.label}</option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className={labelCls} htmlFor="v-aero-cda">Drag override</label>
+              <NumField
+                id="v-aero-cda"
+                value={car.aero?.trim === 'manual' || car.aero?.trim === 'photo' ? car.aero?.cda_m2 : effectiveAeroForCar(car).cdaM2}
+                onCommit={(v) => {
+                  const cur = getLatest();
+                  if (v == null) {
+                    void onPatch({ aero: { trim: 'default', cda_m2: null } });
+                  } else {
+                    const clamped = Number(Math.max(0.4, Math.min(1.8, v)).toFixed(3));
+                    void onPatch({ aero: { ...cur.aero, trim: 'manual', cda_m2: clamped, label: `Manual (${clamped.toFixed(2)} m²)` } });
+                  }
+                }}
+                placeholder={stockBaseCdaForCar(car).toFixed(2)}
+                suffix="m²"
+              />
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <Btn small disabled={busy === 'aero'} onClick={() => carPhotoRef.current?.click()}>
+                Add car photo…
+              </Btn>
+              {(car.car_photos?.length || 0) > 0 && (
+                <Btn
+                  small
+                  kind="primary"
+                  disabled={busy === 'aero'}
+                  onClick={() =>
+                    void run('aero', async () => {
+                      setAeroNotice(null);
+                      const res: AeroPhotoAnalysisResponse = await paddockApi.analyzeCarAeroPhoto(car.id);
+                      if (res.car) onReplace(res.car);
+                      if (res.status !== 'ok') {
+                        setAeroDraft(null);
+                        setAeroNotice(res.message || 'Auto aero unavailable — use Aero trim above.');
+                        return;
+                      }
+                      setAeroDraft({
+                        baseCda: res.base_shell_cda_m2 ?? stockBaseCdaForCar(car),
+                        featureIds: res.detected_feature_ids || [],
+                        detectedVehicle: res.detected_vehicle || '',
+                        reasoning: res.reasoning || '',
+                        modelUsed: res.model_used || '',
+                      });
+                    })
+                  }
+                >
+                  {busy === 'aero' ? 'Checking photo…' : 'Detect aero'}
+                </Btn>
+              )}
+            </div>
+          </div>
+
+          {effectiveAeroForCar(car).cdaM2 != null && (
+            <p className={mutedCls}>
+              Using <strong>{effectiveAeroForCar(car).label}</strong> ({effectiveAeroForCar(car).cdaM2?.toFixed(2)} m², tightened ±
+              {Math.round((effectiveAeroForCar(car).boundPct ?? 0.07) * 100)}% bound).
+            </p>
+          )}
+
+          {(car.car_photos?.length || 0) > 0 && (
+            <div className="flex flex-wrap gap-2">
+              {(car.car_photos || []).map((p) => (
+                <div key={p.name} className="relative rounded-md border border-[var(--border-subtle)] overflow-hidden">
+                  <a href={paddockApi.carPhotoUrl(car.id, p.name)} target="_blank" rel="noreferrer" title={p.name}>
+                    {/\.(jpe?g|png|webp)$/i.test(p.name) ? (
+                      <img src={paddockApi.carPhotoUrl(car.id, p.name)} alt={p.name} className="h-20 w-auto object-cover" />
+                    ) : (
+                      <span className="block px-3 py-6 text-sm font-mono">{p.name}</span>
+                    )}
+                  </a>
+                  <button
+                    type="button"
+                    aria-label={`Remove ${p.name}`}
+                    onClick={() =>
+                      void run('aero', async () => onReplace(await paddockApi.removeCarPhoto(car.id, p.name)))
+                    }
+                    className="absolute top-1 right-1 rounded bg-slate-900/80 px-1.5 text-xs font-bold text-white cursor-pointer"
+                  >
+                    ×
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {aeroNotice && (
+            <div className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-900">
+              {aeroNotice}
+            </div>
+          )}
+
+          {aeroDraft && (
+            <div className="rounded-lg border border-sky-300 bg-sky-50/70 p-3 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="font-bold text-base">
+                  Photo aero review{aeroDraft.detectedVehicle ? ` — ${aeroDraft.detectedVehicle}` : ''}
+                </div>
+                <span className="font-mono text-sm font-semibold">
+                  Est.{' '}
+                  {(
+                    aeroDraft.baseCda +
+                    AERO_FEATURE_OPTIONS.filter((f) => aeroDraft.featureIds.includes(f.id)).reduce(
+                      (acc, f) => acc + f.delta_cda_m2,
+                      0
+                    )
+                  ).toFixed(3)}{' '}
+                  m²
+                </span>
+              </div>
+              {aeroDraft.reasoning && <p className="text-sm text-[var(--text-secondary)]">{aeroDraft.reasoning}</p>}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                {AERO_FEATURE_OPTIONS.map((f) => {
+                  const checked = aeroDraft.featureIds.includes(f.id);
+                  return (
+                    <label key={f.id} className="inline-flex items-center gap-2 text-sm cursor-pointer">
+                      <input
+                        type="checkbox"
+                        className="h-4 w-4 accent-sky-600"
+                        checked={checked}
+                        onChange={() =>
+                          setAeroDraft((prev) =>
+                            prev
+                              ? {
+                                  ...prev,
+                                  featureIds: checked
+                                    ? prev.featureIds.filter((id) => id !== f.id)
+                                    : [...prev.featureIds, f.id],
+                                }
+                              : null
+                          )
+                        }
+                      />
+                      <span>
+                        {f.label} <span className={mutedCls}>(+{f.delta_cda_m2.toFixed(3)})</span>
+                      </span>
+                    </label>
+                  );
+                })}
+              </div>
+              <div className="flex flex-wrap items-center gap-2 pt-1">
+                <Btn
+                  small
+                  kind="primary"
+                  onClick={() => {
+                    const total = Number(
+                      Math.max(
+                        0.48,
+                        Math.min(
+                          1.65,
+                          aeroDraft.baseCda +
+                            AERO_FEATURE_OPTIONS.filter((f) => aeroDraft.featureIds.includes(f.id)).reduce(
+                              (acc, f) => acc + f.delta_cda_m2,
+                              0
+                            )
+                        )
+                      ).toFixed(3)
+                    );
+                    const count = aeroDraft.featureIds.length;
+                    void onPatch({
+                      aero: {
+                        trim: 'photo',
+                        cda_m2: total,
+                        base_shell_cda_m2: aeroDraft.baseCda,
+                        feature_ids: aeroDraft.featureIds,
+                        detected_vehicle: aeroDraft.detectedVehicle,
+                        label: `Photo Aero (${count} ${count === 1 ? 'feature' : 'features'})`,
+                      },
+                    });
+                    setAeroDraft(null);
+                  }}
+                >
+                  Apply aero
+                </Btn>
+                <Btn small kind="ghost" onClick={() => setAeroDraft(null)}>Cancel</Btn>
+              </div>
+            </div>
+          )}
         </div>
       </Section>
 

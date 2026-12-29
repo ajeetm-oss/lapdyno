@@ -46,12 +46,12 @@ export function hasBackgroundGeminiKey(): boolean {
 }
 
 export function hasActiveGeminiKey(providerConfig?: FrontierProviderConfig): boolean {
-  if (providerConfig?.mode === 'openai') return false;
+  if (providerConfig?.mode === 'openai' || providerConfig?.mode === 'offline_edge') return false;
   return Boolean(providerConfig?.apiKey?.trim() || BACKGROUND_GEMINI_API_KEY);
 }
 
 function getEffectiveGeminiKey(providerConfig?: FrontierProviderConfig): string {
-  if (providerConfig?.mode === 'openai') return '';
+  if (providerConfig?.mode === 'openai' || providerConfig?.mode === 'offline_edge') return '';
   return providerConfig?.apiKey?.trim() || BACKGROUND_GEMINI_API_KEY;
 }
 
@@ -329,6 +329,7 @@ export async function generateRuntimeJson<T>(
   providerConfig?: FrontierProviderConfig,
   timeoutMs = 7500
 ): Promise<{ data: T; engineBadge: string } | null> {
+  if (providerConfig?.mode === 'offline_edge') return null;
   const isOffline =
     typeof navigator !== 'undefined' && navigator.onLine === false;
   if (isOffline) return null;
@@ -440,6 +441,7 @@ export async function generateFastRuntimeJson<T>(
   providerConfig?: FrontierProviderConfig,
   timeoutMs = 10000
 ): Promise<{ data: T; engineBadge: string } | null> {
+  if (providerConfig?.mode === 'offline_edge') return null;
   const isOffline =
     typeof navigator !== 'undefined' && navigator.onLine === false;
   if (isOffline) return null;

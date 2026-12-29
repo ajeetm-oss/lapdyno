@@ -84,6 +84,59 @@ export interface PaddockComparison {
 export type ReviewStatus = 'pending' | 'ok' | 'ok_with_note' | 'needs_tony' | 'hold';
 export type EmailStatus = 'none' | 'ready' | 'drafted' | 'sent';
 
+export type AeroTrimLevel = 'default' | 'stock' | 'mild' | 'club_race' | 'big_aero' | 'photo' | 'manual';
+
+export interface PaddockAero {
+  trim?: AeroTrimLevel;
+  cda_m2?: number | null;
+  base_shell_cda_m2?: number | null;
+  feature_ids?: string[];
+  detected_vehicle?: string;
+  label?: string;
+}
+
+export interface AeroFeatureDef {
+  id: string;
+  label: string;
+  delta_cda_m2: number;
+}
+
+export interface AeroPhotoAnalysisResponse {
+  status: 'ok' | 'no_key' | 'no_photos' | 'offline_or_error';
+  message?: string;
+  detected_vehicle?: string;
+  vehicle_category?: CustomVehicleCategory;
+  base_shell_cda_m2?: number;
+  camera_views_visible?: string[];
+  detected_feature_ids?: string[];
+  occluded_feature_ids?: string[];
+  suggested_cda_m2?: number;
+  reasoning?: string;
+  model_used?: string;
+  features?: AeroFeatureDef[];
+  car?: PaddockCar;
+}
+
+export const AERO_TRIM_OPTIONS: { value: AeroTrimLevel; label: string; deltaM2: number }[] = [
+  { value: 'default', label: 'Profile default', deltaM2: 0 },
+  { value: 'stock', label: 'Stock / No Aero', deltaM2: 0 },
+  { value: 'mild', label: 'Mild (lip / spoiler)', deltaM2: 0.06 },
+  { value: 'club_race', label: 'Club Race (splitter + wing)', deltaM2: 0.25 },
+  { value: 'big_aero', label: 'Big Aero / Time Attack', deltaM2: 0.37 },
+  { value: 'photo', label: 'From car photo', deltaM2: 0 },
+  { value: 'manual', label: 'Manual Cd·A', deltaM2: 0 },
+];
+
+export const AERO_FEATURE_OPTIONS: AeroFeatureDef[] = [
+  { id: 'front_splitter', label: 'Extended front splitter', delta_cda_m2: 0.065 },
+  { id: 'dive_planes', label: 'Front dive planes / canards', delta_cda_m2: 0.032 },
+  { id: 'gt_wing', label: 'High-mount rear GT wing', delta_cda_m2: 0.185 },
+  { id: 'rear_diffuser', label: 'Underbody rear diffuser', delta_cda_m2: 0.03 },
+  { id: 'open_top', label: 'Open top / hardtop removed', delta_cda_m2: 0.075 },
+  { id: 'open_race_windows', label: 'Open side windows / nets', delta_cda_m2: 0.055 },
+  { id: 'r_compound_wide', label: 'Wide slicks / R-comps (≥275mm)', delta_cda_m2: 0.055 },
+];
+
 export interface PaddockCar {
   id: string;
   car_number: string;
@@ -96,7 +149,9 @@ export interface PaddockCar {
   files: PaddockFileEntry[];
   selected_files: string[];
   photos: { name: string; added_at: string }[];
+  car_photos?: { name: string; added_at: string }[];
   vehicle: PaddockVehicle;
+  aero?: PaddockAero;
   tires?: TireCompound | '';
   weight_lbs?: number | null;
   weight_source?: 'scaled' | 'estimated';
@@ -125,6 +180,7 @@ export interface PaddockEvent {
   watch_folders: string[];
   _event_dir?: string;
   _platform?: string;
+  _gemini_configured?: boolean;
 }
 
 export interface InboxItem {

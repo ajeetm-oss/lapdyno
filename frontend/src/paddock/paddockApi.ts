@@ -1,4 +1,4 @@
-import type { InboxResponse, PaddockCar, PaddockEvent, PaddockFileEntry } from './paddockTypes';
+import type { AeroPhotoAnalysisResponse, InboxResponse, PaddockCar, PaddockEvent, PaddockFileEntry } from './paddockTypes';
 
 const BASE = './api/paddock';
 
@@ -59,6 +59,26 @@ export const paddockApi = {
   },
   photoUrl: (id: string, name: string) =>
     `${BASE}/cars/${encodeURIComponent(id)}/photos/${encodeURIComponent(name)}`,
+  uploadCarPhotos: (id: string, files: File[]) => {
+    const fd = new FormData();
+    files.forEach((f) => fd.append('files', f, f.name));
+    return fetch(`${BASE}/cars/${encodeURIComponent(id)}/car-photos`, { method: 'POST', body: fd }).then((r) =>
+      jsonOrThrow<PaddockCar>(r)
+    );
+  },
+  carPhotoUrl: (id: string, name: string) =>
+    `${BASE}/cars/${encodeURIComponent(id)}/car-photos/${encodeURIComponent(name)}`,
+  removeCarPhoto: (id: string, name: string) =>
+    fetch(`${BASE}/cars/${encodeURIComponent(id)}/car-photos/${encodeURIComponent(name)}`, { method: 'DELETE' }).then((r) =>
+      jsonOrThrow<PaddockCar>(r)
+    ),
+  analyzeCarAeroPhoto: (id: string, files?: File[]) => {
+    const fd = new FormData();
+    (files || []).forEach((f) => fd.append('files', f, f.name));
+    return fetch(`${BASE}/cars/${encodeURIComponent(id)}/aero-photo`, { method: 'POST', body: fd }).then((r) =>
+      jsonOrThrow<AeroPhotoAnalysisResponse>(r)
+    );
+  },
   uploadSheet: (id: string, pdfBytes: Uint8Array, filename: string) => {
     const fd = new FormData();
     fd.append('file', new Blob([pdfBytes as BlobPart], { type: 'application/pdf' }), filename);
