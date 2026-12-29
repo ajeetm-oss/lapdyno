@@ -18,7 +18,7 @@ One laptop beside the real dyno. LapDyno pulls each car's logger data while they
    - Event date defaults to **today's date** automatically (and dyno correction defaults to **SAE**). Adjust event name/dyno in Settings if needed.
    - **Watch folders:** confirm the RaceStudio 3 data folder shows ✓ in the "Watching" box. The default guess is `C:\AIM_SPORT\RaceStudio3\user\data`. If it shows ✗, open RS3, find where it saves downloads, and paste that path.
 6. **Optional — Car Photo → Auto Aero (standalone, no Antigravity needed):**
-   - Get a free API key from [Google AI Studio](https://aistudio.google.com/apikey).
+   - Get an API key from [Google AI Studio](https://aistudio.google.com/apikey) (pay-as-you-go avoids free-tier rate limits; the server enforces a hard cap of **100 photo calls per event** tracked in `event.json`, so spend stays within a few cents).
    - Create a file named `.env` in the repo root (`nasa-trackdyno\.env` — gitignored, never committed) with one line:
      ```
      GEMINI_API_KEY=your_key_here

@@ -60,6 +60,7 @@ AERO_FEATURE_CATALOG: List[Dict[str, Any]] = [
 ]
 AERO_DELTA_BY_ID: Dict[str, float] = {f["id"]: f["delta_cda_m2"] for f in AERO_FEATURE_CATALOG}
 GEMINI_AERO_MODELS = ["gemini-2.5-flash", "gemini-3-flash-preview", "gemini-2.0-flash"]
+DEFAULT_AERO_PHOTO_CAP = 100
 
 
 def _read_dotenv_key(path: Path, names: tuple[str, ...]) -> str:
@@ -303,6 +304,8 @@ DEFAULT_EVENT: Dict[str, Any] = {
     "default_correction": "sae_j1349",
     "dyno_make": "",
     "lookback_hours": 36,
+    "aero_photo_calls": 0,
+    "aero_photo_cap": DEFAULT_AERO_PHOTO_CAP,
     "watch_folders": [],
     "assigned_sources": {},
     "dismissed_sources": [],
@@ -521,7 +524,7 @@ async def put_event(req: Request):
     patch = await req.json()
     ev = load_event()
     for k in ("name", "date", "track", "drop_pin", "flag_threshold_pct", "default_correction",
-              "dyno_make", "lookback_hours", "watch_folders"):
+              "dyno_make", "lookback_hours", "aero_photo_cap", "watch_folders"):
         if k in patch:
             ev[k] = patch[k]
     save_event(ev)
@@ -762,15 +765,37 @@ async def analyze_car_aero_photo(car_id: str, files: Optional[List[UploadFile]] 
             "features": AERO_FEATURE_CATALOG,
         }
 
+    # Hard per-event call cap (tracked in event.json, incremented BEFORE calling Gemini so retries can't exceed cap)
+    with _lock:
+        ev = load_event()
+        calls_used = int(ev.get("aero_photo_calls", 0))
+        calls_cap = int(ev.get("aero_photo_cap", DEFAULT_AERO_PHOTO_CAP))
+        if calls_used >= calls_cap:
+            return {
+                "status": "cap_reached",
+                "message": f"Photo aero cap reached ({calls_used}/{calls_cap} calls this event) — photo saved. Use the Aero trim dropdown below.",
+                "calls_used": calls_used,
+                "calls_cap": calls_cap,
+                "car": car,
+                "features": AERO_FEATURE_CATALOG,
+            }
+        calls_used += 1
+        ev["aero_photo_calls"] = calls_used
+        save_event(ev)
+
     try:
         raw = _call_gemini_aero_vision(photo_paths, vehicle_hint, api_key)
         result = _normalize_aero_vision_result(raw)
+        result["calls_used"] = calls_used
+        result["calls_cap"] = calls_cap
         result["car"] = car
         return result
     except Exception as exc:
         return {
             "status": "offline_or_error",
             "message": f"Auto aero unavailable ({exc}) — photo saved. Use the Aero trim dropdown below.",
+            "calls_used": calls_used,
+            "calls_cap": calls_cap,
             "car": car,
             "features": AERO_FEATURE_CATALOG,
         }

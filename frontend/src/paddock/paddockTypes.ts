@@ -102,8 +102,10 @@ export interface AeroFeatureDef {
 }
 
 export interface AeroPhotoAnalysisResponse {
-  status: 'ok' | 'no_key' | 'no_photos' | 'offline_or_error';
+  status: 'ok' | 'no_key' | 'no_photos' | 'cap_reached' | 'offline_or_error';
   message?: string;
+  calls_used?: number;
+  calls_cap?: number;
   detected_vehicle?: string;
   vehicle_category?: CustomVehicleCategory;
   base_shell_cda_m2?: number;
@@ -177,6 +179,8 @@ export interface PaddockEvent {
   default_correction: CorrectionDisplayMode;
   dyno_make: string;
   lookback_hours: number;
+  aero_photo_calls?: number;
+  aero_photo_cap?: number;
   watch_folders: string[];
   _event_dir?: string;
   _platform?: string;

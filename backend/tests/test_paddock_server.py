@@ -174,9 +174,25 @@ def test_car_photos_and_aero_photo_fallback_and_occlusion(client, monkeypatch):
     assert r.status_code == 200
     body = r.json()
     assert body["status"] == "ok"
+    assert body["calls_used"] == 1 and body["calls_cap"] == 100
+    assert client.get("/api/paddock/event").json()["aero_photo_calls"] == 1
     assert body["detected_feature_ids"] == ["gt_wing"]
     assert "front_splitter" in body["occluded_feature_ids"]
     assert body["suggested_cda_m2"] == 0.865  # 0.68 + 0.185
+
+    # Hard cap enforcement: once aero_photo_calls reaches cap, Gemini is never called again
+    client.put("/api/paddock/event", json={"aero_photo_cap": 1})
+    called_after_cap = False
+
+    def _should_not_run(*args, **kwargs):
+        nonlocal called_after_cap
+        called_after_cap = True
+        raise AssertionError("Gemini should not be called once cap is reached")
+
+    monkeypatch.setattr(srv, "_call_gemini_aero_vision", _should_not_run)
+    r = client.post(f"/api/paddock/cars/{car['id']}/aero-photo")
+    assert r.status_code == 200 and r.json()["status"] == "cap_reached"
+    assert not called_after_cap
 
     # Export CSV includes aero trim + CdA
     client.put(f"/api/paddock/cars/{car['id']}", json={"aero": {"trim": "photo", "cda_m2": 0.865}})
