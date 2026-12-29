@@ -383,6 +383,107 @@ export function friendlySolveError(raw: string): string {
   return m;
 }
 
+const MAKE_FAMILIES: { key: string; re: RegExp }[] = [
+  { key: 'bmw_m3', re: /\bm3\b/i },
+  { key: 'bmw_spec_e46', re: /\b(?:spec\s*e46|330c?i)\b/i },
+  { key: 'bmw', re: /\b(?:bmw|e36|e46|e92|f80|f82|g80)\b/i },
+  { key: 'lotus', re: /\b(?:lotus|elise|exige|evora)\b/i },
+  { key: 'porsche', re: /\b(?:porsche|cayman|boxster|911|gt3|gt4|981|987)\b/i },
+  { key: 'honda', re: /\b(?:honda|s2000|civic|acura|integra|nsx)\b/i },
+  { key: 'corvette', re: /\b(?:corvette|chevy|chevrolet|z06|c5|c6|c7|c8|camaro)\b/i },
+  { key: 'mazda', re: /\b(?:mazda|miata|mx-?5|rx-?7|rx-?8)\b/i },
+  { key: 'toyota_subaru', re: /\b(?:toyota|gr86|gt86|frs|brz|subaru|wrx|sti|supra)\b/i },
+  { key: 'audi', re: /\b(?:audi|rs3|s3|s4|tt\s*rs|r8)\b/i },
+  { key: 'ford', re: /\b(?:ford|mustang|gt350|gt500|shelby)\b/i },
+  { key: 'nissan', re: /\b(?:nissan|350z|370z|gt-?r|240sx)\b/i },
+];
+
+function extractFamily(text: string): { brand: string | null; sub: string | null } {
+  if (!text) return { brand: null, sub: null };
+  const sub = /\bm3\b/i.test(text) ? 'bmw_m3' : /\b(?:spec\s*e46|330c?i)\b/i.test(text) ? 'bmw_spec_e46' : null;
+  for (const f of MAKE_FAMILIES) {
+    if (f.key === 'bmw_m3' || f.key === 'bmw_spec_e46') continue;
+    if (f.re.test(text)) return { brand: f.key, sub };
+  }
+  return { brand: sub ? 'bmw' : null, sub };
+}
+
+export interface AlignmentIssue {
+  level: 'error' | 'warn';
+  text: string;
+}
+
+/** Cross-checks car photo, selected model, telemetry files, dyno sheet, and solve result for mismatches. */
+export function alignmentIssues(car: PaddockCar, ev: PaddockEvent | null): AlignmentIssue[] {
+  const issues: AlignmentIssue[] = [];
+  const photoVeh = car.aero?.detected_vehicle || '';
+  const modelVeh = vehicleLabel(car);
+  const fileNames = (car.selected_files || []).join(' ');
+
+  const pFam = extractFamily(photoVeh);
+  const mFam = extractFamily(modelVeh);
+  const fFam = extractFamily(fileNames);
+
+  if (pFam.brand && mFam.brand && pFam.brand !== mFam.brand) {
+    issues.push({
+      level: 'error',
+      text: `Car photo looks like "${photoVeh}", but Car model is set to "${modelVeh}". Check you attached the right photo or model.`,
+    });
+  } else if (pFam.sub && mFam.sub && pFam.sub !== mFam.sub) {
+    issues.push({
+      level: 'warn',
+      text: `Car photo looks like "${photoVeh}", while Car model is "${modelVeh}" (different BMW trim/aero).`,
+    });
+  }
+
+  if (pFam.brand && fFam.brand && pFam.brand !== fFam.brand) {
+    issues.push({
+      level: 'error',
+      text: `Car photo looks like "${photoVeh}", but telemetry filename mentions a different car (${car.selected_files.join(', ')}).`,
+    });
+  } else if (mFam.brand && fFam.brand && mFam.brand !== fFam.brand) {
+    issues.push({
+      level: 'error',
+      text: `Car model is "${modelVeh}", but telemetry filename mentions a different car (${car.selected_files.join(', ')}).`,
+    });
+  }
+
+  const best = bestDynoPull(car.dyno);
+  if (car.result && best) {
+    if (car.dyno?.correction && car.result.correction !== car.dyno.correction) {
+      issues.push({
+        level: 'error',
+        text: `Dyno sheet is ${getCorrectionModeMeta(car.dyno.correction).shortLabel} but LapDyno solved in ${getCorrectionModeMeta(car.result.correction).shortLabel} — click Re-test to align.`,
+      });
+    }
+    const cmp = car.comparison || computeComparison(car, car.result, ev);
+    if (cmp) {
+      const absPct = Math.abs(cmp.delta_pct);
+      if (absPct > 15) {
+        issues.push({
+          level: 'error',
+          text: `Big power mismatch: Dyno sheet is ${cmp.dyno_best_whp.toFixed(1)} WHP vs LapDyno ${car.result.peak_whp.toFixed(1)} WHP (${cmp.delta_pct >= 0 ? '+' : ''}${cmp.delta_pct.toFixed(1)}%). Verify the dyno sheet, telemetry file, and car weight belong together.`,
+        });
+      } else if (cmp.flagged) {
+        issues.push({
+          level: 'warn',
+          text: `Dyno (${cmp.dyno_best_whp.toFixed(1)} WHP) vs LapDyno (${car.result.peak_whp.toFixed(1)} WHP) is ${cmp.delta_pct >= 0 ? '+' : ''}${cmp.delta_pct.toFixed(1)}% (over ±${cmp.threshold_pct}% threshold).`,
+        });
+      }
+    }
+  }
+
+  if (car.result?.warnings?.length) {
+    for (const w of car.result.warnings) {
+      if (w.startsWith('Session looks like') || w.startsWith('Session date')) {
+        issues.push({ level: 'warn', text: w });
+      }
+    }
+  }
+
+  return issues;
+}
+
 export function defaultEmail(car: PaddockCar, ev: PaddockEvent | null): { subject: string; body_md: string } {
   const r = car.result;
   const cmp = car.comparison;

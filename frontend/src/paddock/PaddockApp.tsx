@@ -33,6 +33,7 @@ export const PaddockApp: React.FC = () => {
   const [dropUrls, setDropUrls] = useState<string[]>([]);
   const [checkin, setCheckin] = useState({ car_number: '', driver_name: '', email: '', logger: 'aim', consent: true });
   const analysisCache = useRef(new Map<string, AnalysisResponse>());
+  const smartDropRef = useRef<((files: File[]) => void) | null>(null);
   const queues = useRef(new Map<string, { chain: Promise<unknown>; pending: number }>());
   const usbUntil = useRef(0);
   /** Always-current copy of each car, so rapid edits never merge into a stale object. */
@@ -196,17 +197,15 @@ export const PaddockApp: React.FC = () => {
 
   const handleDropFiles = async (files: File[]) => {
     if (!files.length) return;
-    const isPhoto = files.every((f) => /\.(jpe?g|png|heic|heif|webp)$/i.test(f.name));
     try {
+      if (selected && smartDropRef.current) {
+        smartDropRef.current(files);
+        return;
+      }
       if (selected) {
-        if (isPhoto) {
-          replaceCar(await paddockApi.uploadPhotos(selected.id, files));
-          flash(`Added dyno sheet photo to #${selected.car_number}`);
-        } else {
-          const r = await paddockApi.uploadCarFiles(selected.id, files, 'drag-drop');
-          replaceCar(r.car);
-          flash(`Attached ${files.length} file(s) to #${selected.car_number}`);
-        }
+        const r = await paddockApi.uploadCarFiles(selected.id, files, 'drag-drop');
+        replaceCar(r.car);
+        flash(`Attached ${files.length} file(s) to #${selected.car_number}`);
       } else {
         const fd = new FormData();
         files.forEach((f) => fd.append('files', f, f.name));
@@ -485,6 +484,7 @@ export const PaddockApp: React.FC = () => {
               }}
               analysisCache={analysisCache}
               inboxSuggestions={unassigned.length}
+              smartDropRef={smartDropRef}
             />
           ) : (
             <div className="impound-panel p-8 text-center">

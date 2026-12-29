@@ -246,3 +246,29 @@ def test_dyno_sheet_scan_and_shared_cap(client, monkeypatch):
     client.put("/api/paddock/event", json={"aero_photo_cap": 1})
     r = client.post(f"/api/paddock/cars/{car['id']}/dyno-sheet-scan")
     assert r.status_code == 200 and r.json()["status"] == "cap_reached"
+
+
+def test_smart_ingest_sorts_mixed_files_and_selects_largest_session(client, monkeypatch):
+    import paddock.server as srv
+
+    car = client.post("/api/paddock/cars", json={"car_number": "14", "driver_name": "Mixed"}).json()
+    monkeypatch.setattr(srv, "_get_gemini_api_key", lambda: "")  # offline heuristic fallback
+
+    files = [
+        ("files", ("session_short.xrk", b"\x00" * 3000, "application/octet-stream")),
+        ("files", ("session_full.xrk", b"\x00" * 9000, "application/octet-stream")),
+        ("files", ("car_front.jpg", b"\xff\xd8\xff\xe0" + b"0" * 100, "image/jpeg")),
+        ("files", ("Dyno_sheet.jpg", b"\xff\xd8\xff\xe0" + b"1" * 100, "image/jpeg")),
+    ]
+    r = client.post(f"/api/paddock/cars/{car['id']}/smart-ingest", files=files)
+    assert r.status_code == 200
+    body = r.json()
+    kinds = {c["name"]: c["kind"] for c in body["classified"]}
+    assert kinds["session_short.xrk"] == "telemetry"
+    assert kinds["session_full.xrk"] == "telemetry"
+    assert kinds["car_front.jpg"] == "car_photo"
+    assert kinds["Dyno_sheet.jpg"] == "dyno_sheet"
+    # Auto-selected the largest telemetry session
+    assert body["car"]["selected_files"] == ["session_full.xrk"]
+    assert len(body["car"]["car_photos"]) == 1
+    assert len(body["car"]["photos"]) == 1

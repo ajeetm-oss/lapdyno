@@ -397,6 +397,81 @@ def _normalize_dyno_sheet_vision_result(raw: Dict[str, Any]) -> Dict[str, Any]:
         "model_used": str(raw.get("_model_used") or ""),
     }
 
+
+def _consume_vision_call() -> tuple[bool, int, int]:
+    """Atomically check and increment the per-event Gemini call cap."""
+    with _lock:
+        ev = load_event()
+        used = int(ev.get("aero_photo_calls", 0))
+        cap = int(ev.get("aero_photo_cap", DEFAULT_AERO_PHOTO_CAP))
+        if used >= cap:
+            return False, used, cap
+        used += 1
+        ev["aero_photo_calls"] = used
+        save_event(ev)
+        return True, used, cap
+
+
+def _heuristic_image_kind(filename: str) -> str:
+    low = filename.lower()
+    if any(tok in low for tok in ("dyno", "sheet", "winpep", "pull", "chart", "graph", "runfile", "mce")):
+        return "dyno_sheet"
+    return "car_photo"
+
+
+def _classify_images_vision(image_items: List[tuple[str, bytes]], api_key: str) -> Dict[str, str]:
+    """Classify uploaded images as 'car_photo' or 'dyno_sheet' in one Gemini Vision call."""
+    parts: List[Dict[str, Any]] = []
+    names: List[str] = []
+    for name, raw in image_items[:6]:
+        if len(raw) > 12 * 1024 * 1024:
+            continue
+        mime = mimetypes.guess_type(name)[0] or "image/jpeg"
+        if not mime.startswith("image/"):
+            mime = "image/jpeg"
+        names.append(name)
+        parts.append({"text": f"Image {len(names)}: {name}"})
+        parts.append({"inline_data": {"mime_type": mime, "data": base64.b64encode(raw).decode("ascii")}})
+    if not names:
+        return {}
+    prompt = (
+        "Classify each image above as either \"dyno_sheet\" (a chassis dyno chart/printout/screen showing HP/torque curves or run numbers) "
+        "or \"car_photo\" (a photo of a vehicle/car exterior, aero, wheels, or paddock car).\n"
+        "Return ONLY valid JSON mapping each exact filename to \"dyno_sheet\" or \"car_photo\", e.g.:\n"
+        "{\"classifications\": {\"IMG_1.jpg\": \"car_photo\", \"sheet.jpg\": \"dyno_sheet\"}}"
+    )
+    parts.append({"text": prompt})
+    for model in GEMINI_AERO_MODELS:
+        gen_cfg: Dict[str, Any] = {"temperature": 0.0, "responseMimeType": "application/json", "maxOutputTokens": 400}
+        if model == "gemini-3-flash-preview":
+            gen_cfg["thinkingConfig"] = {"thinkingLevel": "MINIMAL"}
+        elif model.startswith("gemini-3.5"):
+            gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
+        payload = json.dumps({"contents": [{"role": "user", "parts": parts}], "generationConfig": gen_cfg}).encode("utf-8")
+        req = urllib.request.Request(
+            f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+            data=payload,
+            method="POST",
+            headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+            text = body.get("candidates", [{}])[0].get("content", {}).get("parts", [{}])[0].get("text", "").strip()
+            if not text:
+                continue
+            cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.I | re.S).strip()
+            parsed = json.loads(cleaned)
+            cls = parsed.get("classifications") if isinstance(parsed, dict) else {}
+            if isinstance(cls, dict):
+                return {
+                    n: ("dyno_sheet" if str(cls.get(n, "")).strip().lower() == "dyno_sheet" else "car_photo")
+                    for n in names
+                }
+        except Exception:
+            continue
+    return {n: _heuristic_image_kind(n) for n in names}
+
 _lock = threading.RLock()
 
 
@@ -937,6 +1012,142 @@ async def scan_dyno_sheet(car_id: str):
             "calls_cap": calls_cap,
             "car": car,
         }
+
+
+@router.post("/cars/{car_id}/smart-ingest")
+async def smart_ingest(car_id: str, files: List[UploadFile] = File(...)):
+    """Unified single-upload endpoint: accepts any mix of telemetry files, car photos, and dyno sheet photos/PDFs.
+    Automatically classifies each file, saves to the right folder, runs Vision on new car photos & dyno sheets,
+    and returns everything ready for instant solve & alignment verification.
+    """
+    raw_items: List[tuple[str, bytes, str]] = []
+    for uf in files:
+        data = await uf.read()
+        if not data:
+            continue
+        if len(data) > MAX_UPLOAD_BYTES:
+            raise HTTPException(413, f"{uf.filename} is larger than 300 MB")
+        name = safe_name(uf.filename or "upload.bin")
+        ext = os.path.splitext(name)[1].lower()
+        raw_items.append((name, data, ext))
+
+    if not raw_items:
+        raise HTTPException(400, "No readable files uploaded")
+
+    api_key = _get_gemini_api_key()
+    image_items = [(n, d) for (n, d, ext) in raw_items if ext in CAR_PHOTO_EXT]
+    img_kinds: Dict[str, str] = {}
+    if image_items:
+        if api_key:
+            ok_cap, _, _ = _consume_vision_call()
+            if ok_cap:
+                img_kinds = _classify_images_vision(image_items, api_key)
+            else:
+                img_kinds = {n: _heuristic_image_kind(n) for (n, _) in image_items}
+        else:
+            img_kinds = {n: _heuristic_image_kind(n) for (n, _) in image_items}
+
+    classified: List[Dict[str, str]] = []
+    notices: List[str] = []
+    added_telemetry: List[Dict[str, Any]] = []
+    new_car_photo_paths: List[Path] = []
+    new_dyno_sheet_paths: List[Path] = []
+
+    with _lock:
+        car = load_car(car_id)
+        for name, data, ext in raw_items:
+            if ext in TELEMETRY_EXT:
+                dest = _unique_path(car_dir(car_id) / "files", name)
+                dest.write_bytes(data)
+                entry = _file_entry(dest, "smart-upload", origin=name)
+                car.setdefault("files", []).append(entry)
+                added_telemetry.append(entry)
+                classified.append({"name": dest.name, "kind": "telemetry"})
+            elif ext == ".pdf":
+                dest = _unique_path(car_dir(car_id) / "dyno_sheets", name)
+                dest.write_bytes(data)
+                car.setdefault("photos", []).append({"name": dest.name, "added_at": _now_iso()})
+                new_dyno_sheet_paths.append(dest)
+                classified.append({"name": dest.name, "kind": "dyno_sheet"})
+            elif ext in CAR_PHOTO_EXT:
+                kind = img_kinds.get(name, _heuristic_image_kind(name))
+                if kind == "dyno_sheet":
+                    dest = _unique_path(car_dir(car_id) / "dyno_sheets", name)
+                    dest.write_bytes(data)
+                    car.setdefault("photos", []).append({"name": dest.name, "added_at": _now_iso()})
+                    new_dyno_sheet_paths.append(dest)
+                    classified.append({"name": dest.name, "kind": "dyno_sheet"})
+                else:
+                    dest = _unique_path(car_dir(car_id) / "car_photos", name)
+                    dest.write_bytes(data)
+                    car.setdefault("car_photos", []).append({"name": dest.name, "added_at": _now_iso()})
+                    new_car_photo_paths.append(dest)
+                    classified.append({"name": dest.name, "kind": "car_photo"})
+            else:
+                classified.append({"name": name, "kind": "ignored"})
+                notices.append(f"Skipped unsupported file: {name}")
+
+        # Smart telemetry selection when 1+ telemetry files arrive
+        if added_telemetry:
+            exts = {os.path.splitext(e["name"])[1].lower() for e in added_telemetry}
+            is_lap_group = len(added_telemetry) > 1 and (
+                exts == {".csv"} and all("lap" in e["name"].lower() for e in added_telemetry)
+                or exts == {".ld", ".ldx"}
+            )
+            if is_lap_group or len(added_telemetry) == 1:
+                car["selected_files"] = [e["name"] for e in added_telemetry]
+            else:
+                # Multiple separate sessions uploaded together -> keep all, auto-select the largest session
+                best_t = max(added_telemetry, key=lambda e: int(e.get("size") or 0))
+                car["selected_files"] = [best_t["name"]]
+                notices.append(
+                    f"Saved {len(added_telemetry)} telemetry files — auto-selected {best_t['name']} for testing (tick another below to switch)."
+                )
+        vehicle_hint = (car.get("vehicle") or {}).get("label", "")
+        save_car(car)
+
+    aero_result: Optional[Dict[str, Any]] = None
+    dyno_result: Optional[Dict[str, Any]] = None
+
+    if new_car_photo_paths:
+        if not api_key:
+            aero_result = {"status": "no_key", "message": "Car photo saved (no GEMINI_API_KEY in .env — pick car & aero manually)."}
+        else:
+            ok_cap, used, cap = _consume_vision_call()
+            if not ok_cap:
+                aero_result = {"status": "cap_reached", "message": f"Photo cap reached ({used}/{cap}) — pick car & aero manually."}
+            else:
+                try:
+                    raw = _call_gemini_aero_vision(new_car_photo_paths, vehicle_hint, api_key)
+                    aero_result = _normalize_aero_vision_result(raw)
+                    aero_result["calls_used"] = used
+                    aero_result["calls_cap"] = cap
+                except Exception as exc:
+                    aero_result = {"status": "offline_or_error", "message": f"Car photo scan unavailable ({exc})."}
+
+    if new_dyno_sheet_paths:
+        if not api_key:
+            dyno_result = {"status": "no_key", "message": "Dyno sheet saved (no GEMINI_API_KEY in .env — enter numbers manually)."}
+        else:
+            ok_cap, used, cap = _consume_vision_call()
+            if not ok_cap:
+                dyno_result = {"status": "cap_reached", "message": f"Vision cap reached ({used}/{cap}) — enter dyno numbers manually."}
+            else:
+                try:
+                    raw = _call_gemini_dyno_sheet_vision(new_dyno_sheet_paths, api_key)
+                    dyno_result = _normalize_dyno_sheet_vision_result(raw)
+                    dyno_result["calls_used"] = used
+                    dyno_result["calls_cap"] = cap
+                except Exception as exc:
+                    dyno_result = {"status": "offline_or_error", "message": f"Dyno sheet scan unavailable ({exc})."}
+
+    return {
+        "car": load_car(car_id),
+        "classified": classified,
+        "aero_result": aero_result,
+        "dyno_result": dyno_result,
+        "notices": notices,
+    }
 
 
 @router.post("/cars/{car_id}/car-photos")

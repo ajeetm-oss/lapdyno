@@ -5,6 +5,7 @@ import type {
   PaddockCar,
   PaddockEvent,
   PaddockFileEntry,
+  SmartIngestResponse,
 } from './paddockTypes';
 
 const BASE = './api/paddock';
@@ -70,6 +71,13 @@ export const paddockApi = {
     fetch(`${BASE}/cars/${encodeURIComponent(id)}/dyno-sheet-scan`, { method: 'POST' }).then((r) =>
       jsonOrThrow<DynoSheetScanResponse>(r)
     ),
+  smartIngest: (id: string, files: File[]) => {
+    const fd = new FormData();
+    files.forEach((f) => fd.append('files', f, f.name));
+    return fetch(`${BASE}/cars/${encodeURIComponent(id)}/smart-ingest`, { method: 'POST', body: fd }).then((r) =>
+      jsonOrThrow<SmartIngestResponse>(r)
+    );
+  },
   uploadCarPhotos: (id: string, files: File[]) => {
     const fd = new FormData();
     files.forEach((f) => fd.append('files', f, f.name));

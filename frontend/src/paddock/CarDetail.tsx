@@ -5,6 +5,7 @@ import type { AnalysisResponse, TireCompound } from '../types';
 import { TIRE_COMPOUND_OPTIONS } from '../types';
 import { paddockApi } from './paddockApi';
 import {
+  alignmentIssues,
   autoWeatherForCar,
   buildSheetPdf,
   catalogChassis,
@@ -122,6 +123,7 @@ interface CarDetailProps {
   onDelete: () => void;
   analysisCache: React.MutableRefObject<Map<string, AnalysisResponse>>;
   inboxSuggestions: number;
+  smartDropRef?: React.MutableRefObject<((files: File[]) => void) | null>;
 }
 
 export const CarDetail: React.FC<CarDetailProps> = ({
@@ -135,6 +137,7 @@ export const CarDetail: React.FC<CarDetailProps> = ({
   onDelete,
   analysisCache,
   inboxSuggestions,
+  smartDropRef,
 }) => {
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<{ at: string; msg: string } | null>(null);
@@ -143,6 +146,7 @@ export const CarDetail: React.FC<CarDetailProps> = ({
   const [stockMsg, setStockMsg] = useState<string | null>(null);
   const [aeroNotice, setAeroNotice] = useState<string | null>(null);
   const [dynoScanMsg, setDynoScanMsg] = useState<{ tone: 'ok' | 'warn'; text: string } | null>(null);
+  const [smartSummary, setSmartSummary] = useState<{ classified: string[]; notices: string[] } | null>(null);
   const [aeroDraft, setAeroDraft] = useState<{
     baseCda: number;
     featureIds: string[];
@@ -154,6 +158,7 @@ export const CarDetail: React.FC<CarDetailProps> = ({
   const fileRef = useRef<HTMLInputElement | null>(null);
   const photoRef = useRef<HTMLInputElement | null>(null);
   const carPhotoRef = useRef<HTMLInputElement | null>(null);
+  const smartRef = useRef<HTMLInputElement | null>(null);
 
   const stage = carStage(car);
   const chassisList = useMemo(() => catalogChassis(), []);
@@ -216,14 +221,11 @@ export const CarDetail: React.FC<CarDetailProps> = ({
     setDyno({ pulls });
   };
 
-  const handleAnalyzeCarPhoto = async (carId: string) => {
-    setAeroNotice('Identifying car & aero from photo…');
-    const res: AeroPhotoAnalysisResponse = await paddockApi.analyzeCarAeroPhoto(carId);
-    if (res.car) onReplace(res.car);
+  const applyAeroVision = async (res: AeroPhotoAnalysisResponse): Promise<PaddockCar> => {
     if (res.status !== 'ok') {
       setAeroDraft(null);
       setAeroNotice(res.message || 'Auto-detect unavailable — pick car model & aero trim manually.');
-      return;
+      return getLatest();
     }
     const cur = getLatest();
     const baseCda = res.base_shell_cda_m2 ?? stockBaseCdaForCar(cur);
@@ -239,7 +241,6 @@ export const CarDetail: React.FC<CarDetailProps> = ({
         label: `Photo Aero (${featureIds.length} ${featureIds.length === 1 ? 'feature' : 'features'})`,
       },
     };
-    // Auto-populate car model if not set yet (or if previously photo-filled)
     if (!cur.vehicle?.mode) {
       const catMatch = res.matched_chassis_id
         ? chassisList.find((c) => c.id === res.matched_chassis_id)
@@ -260,17 +261,14 @@ export const CarDetail: React.FC<CarDetailProps> = ({
         };
       }
     }
-    // Auto-fill tires (200TW default) & rough weight estimate if still blank so you can Test Solve right away
-    if (!cur.tires) {
-      patch.tires = 'r_comp_200tw';
-    }
+    if (!cur.tires) patch.tires = 'r_comp_200tw';
     let filledWeight: number | null = null;
     if (!cur.weight_lbs && res.curb_weight_lbs) {
       filledWeight = Math.round(res.curb_weight_lbs + DEFAULT_DRIVER_GEAR_WEIGHT_LBS);
       patch.weight_lbs = filledWeight;
       patch.weight_source = 'estimated';
     }
-    await onPatch(patch);
+    const saved = await onPatch(patch);
     const notes: string[] = [];
     if (res.detected_vehicle) notes.push(`Car: ${res.detected_vehicle}`);
     notes.push(`Aero: ${totalCda.toFixed(2)} m²`);
@@ -283,14 +281,20 @@ export const CarDetail: React.FC<CarDetailProps> = ({
       reasoning: res.reasoning || '',
       modelUsed: res.model_used || '',
     });
+    return saved || getLatest();
   };
 
-  const handleScanDynoSheet = async (carId: string) => {
-    setDynoScanMsg({ tone: 'warn', text: 'Scanning dyno sheet with Gemini Vision…' });
-    const res = await paddockApi.scanDynoSheet(carId);
+  const handleAnalyzeCarPhoto = async (carId: string) => {
+    setAeroNotice('Identifying car & aero from photo…');
+    const res = await paddockApi.analyzeCarAeroPhoto(carId);
+    if (res.car) onReplace(res.car);
+    await applyAeroVision(res);
+  };
+
+  const applyDynoVision = async (res: import('./paddockTypes').DynoSheetScanResponse): Promise<PaddockCar> => {
     if (res.status !== 'ok') {
       setDynoScanMsg({ tone: 'warn', text: res.message || 'Auto-scan unavailable — enter dyno numbers manually.' });
-      return;
+      return getLatest();
     }
     const cur = getLatest();
     const nextDyno: PaddockCar['dyno'] = {
@@ -308,20 +312,70 @@ export const CarDetail: React.FC<CarDetailProps> = ({
       nextPatch.comparison = computeComparison({ ...cur, dyno: nextDyno }, cur.result, event);
       Object.assign(nextPatch, invalidateReview(cur));
     }
-    await onPatch(nextPatch);
+    const saved = await onPatch(nextPatch);
     const bestScanned = bestDynoPull(nextDyno);
     const corrTag = nextDyno.correction ? getCorrectionModeMeta(nextDyno.correction).shortLabel : '';
     const bits = [
       nextDyno.make,
       corrTag,
-      bestScanned ? `${nextDyno.pulls.length} pull${nextDyno.pulls.length === 1 ? '' : 's'} (best ${Number(bestScanned.whp).toFixed(1)} WHP${bestScanned.wtq ? ` / ${Number(bestScanned.wtq).toFixed(1)} lb-ft` : ''})` : '',
+      bestScanned
+        ? `${nextDyno.pulls.length} pull${nextDyno.pulls.length === 1 ? '' : 's'} (best ${Number(bestScanned.whp).toFixed(1)} WHP${
+            bestScanned.wtq ? ` / ${Number(bestScanned.wtq).toFixed(1)} lb-ft` : ''
+          })`
+        : '',
       nextDyno.sheet_date,
     ].filter(Boolean);
     setDynoScanMsg({
       tone: 'ok',
       text: `✓ Scanned dyno sheet: ${bits.join(' · ') || res.summary || 'values populated'} — verify numbers below.`,
     });
+    return saved || getLatest();
   };
+
+  const handleScanDynoSheet = async (carId: string) => {
+    setDynoScanMsg({ tone: 'warn', text: 'Scanning dyno sheet with Gemini Vision…' });
+    const res = await paddockApi.scanDynoSheet(carId);
+    await applyDynoVision(res);
+  };
+
+  const handleSmartUpload = (files: File[]) =>
+    run('smart', async () => {
+      setSmartSummary({ classified: ['Uploading & sorting files…'], notices: [] });
+      const res = await paddockApi.smartIngest(car.id, files);
+      onReplace(res.car);
+      const kindLabel: Record<string, string> = {
+        telemetry: 'Telemetry',
+        car_photo: 'Car photo',
+        dyno_sheet: 'Dyno sheet',
+        ignored: 'Skipped',
+      };
+      setSmartSummary({
+        classified: res.classified.map((c) => `${kindLabel[c.kind] || c.kind}: ${c.name}`),
+        notices: res.notices || [],
+      });
+      if (res.aero_result) await applyAeroVision(res.aero_result);
+      if (res.dyno_result) await applyDynoVision(res.dyno_result);
+      const readyCar = getLatest();
+      if (solveBlockers(readyCar, false).length === 0) {
+        const out = await solveCar(readyCar, event, false);
+        analysisCache.current.set(readyCar.id, out.analysis);
+        const updated = await onPatch({
+          result: out.result,
+          comparison: out.comparison,
+          track_weather: out.weather,
+          last_solve_error: null,
+        });
+        const pdf = buildSheetPdf(out.analysis, out.result.correction);
+        const withSheet = await paddockApi.uploadSheet(readyCar.id, pdf, sheetFilename(readyCar));
+        onReplace({ ...(updated || readyCar), ...withSheet });
+      }
+    });
+
+  if (smartDropRef) {
+    smartDropRef.current = (files: File[]) => {
+      void handleSmartUpload(files);
+    };
+  }
 
   const setWeather = (patch: Partial<PaddockWeather>) =>
     void onPatch({ track_weather: { ...getLatest().track_weather, ...patch, source: 'manual', source_label: 'Entered by hand' } });
@@ -486,6 +540,86 @@ export const CarDetail: React.FC<CarDetailProps> = ({
           Driver said OK to use their data and email results
         </label>
       </Section>
+      )}
+
+      {/* Unified 1-click upload for Trackside (telemetry + car photos + dyno sheet all at once) */}
+      {mode === 'trackside' && (
+        <div
+          className="impound-panel p-4 border-2 border-dashed border-amber-400/80 bg-amber-50/40 space-y-2.5"
+          onDragOver={(e) => {
+            if (e.dataTransfer.types.includes('Files')) {
+              e.preventDefault();
+              e.stopPropagation();
+            }
+          }}
+          onDrop={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            const list = Array.from(e.dataTransfer.files);
+            if (list.length) void handleSmartUpload(list);
+          }}
+        >
+          <input
+            ref={smartRef}
+            type="file"
+            multiple
+            className="hidden"
+            onChange={(e) => {
+              const list = e.target.files ? Array.from(e.target.files) : [];
+              e.target.value = '';
+              if (list.length) void handleSmartUpload(list);
+            }}
+          />
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <div className="text-base font-bold">Drop or upload everything at once</div>
+              <div className={mutedCls}>
+                Car photos + telemetry file(s) + dyno sheet (optional) — sorted, scanned, solved &amp; cross-checked automatically.
+              </div>
+            </div>
+            <Btn kind="primary" disabled={busy === 'smart'} onClick={() => smartRef.current?.click()}>
+              {busy === 'smart' ? 'Sorting, scanning & solving…' : 'Upload all files…'}
+            </Btn>
+          </div>
+          {errFor('smart')}
+          {smartSummary && (
+            <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-panel)] px-3 py-2 text-sm space-y-1">
+              <div className="flex flex-wrap gap-2">
+                {smartSummary.classified.map((line, i) => (
+                  <Badge key={i} tone="sky">{line}</Badge>
+                ))}
+              </div>
+              {smartSummary.notices.map((n, i) => (
+                <div key={i} className={mutedCls}>{n}</div>
+              ))}
+            </div>
+          )}
+          {(() => {
+            const issues = alignmentIssues(car, event);
+            if (issues.length > 0) {
+              return (
+                <div className="rounded-lg border border-red-400 bg-red-50 px-3 py-2 text-sm text-red-900 space-y-1">
+                  <div className="font-bold">⚠ Alignment check — please verify:</div>
+                  <ul className="list-disc pl-5 space-y-0.5">
+                    {issues.map((it, idx) => (
+                      <li key={idx} className={it.level === 'error' ? 'font-semibold text-red-900' : 'text-amber-900'}>
+                        {it.text}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              );
+            }
+            if (car.result && (car.car_photos?.length || car.photos?.length)) {
+              return (
+                <div className="rounded-lg border border-emerald-400 bg-emerald-50 px-3 py-2 text-sm font-semibold text-emerald-900">
+                  ✓ Alignment check passed — car, telemetry{best ? `, and dyno sheet (${best.whp} WHP)` : ''} match cleanly.
+                </div>
+              );
+            }
+            return null;
+          })()}
+        </div>
       )}
 
       {/* Trackside: Logger data + instant test solve */}

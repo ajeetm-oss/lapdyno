@@ -101,6 +101,14 @@ export interface AeroFeatureDef {
   delta_cda_m2: number;
 }
 
+export interface SmartIngestResponse {
+  car: PaddockCar;
+  classified: { name: string; kind: 'telemetry' | 'car_photo' | 'dyno_sheet' | 'ignored' }[];
+  aero_result: AeroPhotoAnalysisResponse | null;
+  dyno_result: DynoSheetScanResponse | null;
+  notices: string[];
+}
+
 export interface DynoSheetScanResponse {
   status: 'ok' | 'no_key' | 'no_photos' | 'cap_reached' | 'offline_or_error';
   message?: string;
