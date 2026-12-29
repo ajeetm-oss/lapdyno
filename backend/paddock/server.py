@@ -113,20 +113,28 @@ def _call_gemini_aero_vision(photo_paths: List[Path], vehicle_hint: str, api_key
         f"You are a NASA / WTCC motorsport aerodynamic scrutineer inspecting {len(parts)} photo(s) of a track car.\n"
         f"{hint_line}\n"
         "STRICT RULES:\n"
-        "1. First list camera_views_visible from [\"front\",\"front_3_4\",\"side\",\"rear_3_4\",\"rear\",\"top\"].\n"
-        "2. Estimate base_shell_cda_m2 (clean stock-body shell Cd*A in m^2 BEFORE aftermarket wings/splitters, e.g. ~0.64 Lotus Elise, ~0.72-0.74 sports coupe/E46, ~0.76 sedan/hatch, ~0.82 open-wheel/prototype).\n"
-        "3. Only put a feature in detected_feature_ids if DIRECTLY VISIBLE in the photo(s).\n"
-        "4. If NO photo shows the front bumper (\"front\" or \"front_3_4\"), you MUST NOT include \"front_splitter\" or \"dive_planes\" in detected_feature_ids — put them in occluded_feature_ids instead.\n"
-        "5. Valid feature IDs: [\"front_splitter\",\"dive_planes\",\"gt_wing\",\"rear_diffuser\",\"open_top\",\"open_race_windows\",\"r_compound_wide\"].\n"
+        "1. Identify the exact Year/Generation, Make, and Model from the photo(s) (e.g. \"2003 BMW E46 M3\", \"2005 Lotus Elise\", \"2006 BMW 330Ci Spec E46\").\n"
+        "2. If it clearly matches one of these built-in race profiles, set matched_chassis_id to that ID, else \"\": "
+        "[\"bmw_e36_e46_m3\",\"bmw_spec_e46\",\"chevy_c5_z06\",\"porsche_981_cayman\",\"honda_s2000_cr\",\"mazda_nd_mx5_cup\",\"toyota_gr86\",\"mazda_nb_miata\"].\n"
+        "3. Estimate curb_weight_lbs (US-spec factory curb weight in lbs WITHOUT driver, e.g. 3415 for E46 M3, 3285 for E46 330Ci, 1975 for Lotus Elise), drivetrain (\"RWD\"|\"FWD\"|\"AWD\"), and fuel_tank_lbs (gallons * 6.1).\n"
+        "4. List camera_views_visible from [\"front\",\"front_3_4\",\"side\",\"rear_3_4\",\"rear\",\"top\"].\n"
+        "5. Estimate base_shell_cda_m2 (clean stock-body shell Cd*A in m^2 BEFORE aftermarket wings/splitters, e.g. ~0.64 Lotus Elise, ~0.72-0.74 sports coupe/E46, ~0.76 sedan/hatch, ~0.82 open-wheel/prototype).\n"
+        "6. Only put a feature in detected_feature_ids if DIRECTLY VISIBLE in the photo(s).\n"
+        "7. If NO photo shows the front bumper (\"front\" or \"front_3_4\"), you MUST NOT include \"front_splitter\" or \"dive_planes\" in detected_feature_ids — put them in occluded_feature_ids instead.\n"
+        "8. Valid feature IDs: [\"front_splitter\",\"dive_planes\",\"gt_wing\",\"rear_diffuser\",\"open_top\",\"open_race_windows\",\"r_compound_wide\"].\n"
         "Return ONLY valid JSON with keys:\n"
         "{\n"
-        "  \"detected_vehicle\": \"Year Make Model (short)\",\n"
+        "  \"detected_vehicle\": \"2003 BMW E46 M3\",\n"
+        "  \"matched_chassis_id\": \"bmw_e36_e46_m3\",\n"
         "  \"vehicle_category\": \"mid_engine_compact | sports_coupe | sedan_hatch | open_top_roadster | prototype_open_wheel\",\n"
-        "  \"base_shell_cda_m2\": 0.73,\n"
+        "  \"curb_weight_lbs\": 3415,\n"
+        "  \"drivetrain\": \"RWD\",\n"
+        "  \"fuel_tank_lbs\": 95,\n"
+        "  \"base_shell_cda_m2\": 0.74,\n"
         "  \"camera_views_visible\": [\"front_3_4\"],\n"
         "  \"detected_feature_ids\": [\"gt_wing\"],\n"
         "  \"occluded_feature_ids\": [],\n"
-        "  \"reasoning\": \"1-2 concise plain-English sentences describing visible aero.\"\n"
+        "  \"reasoning\": \"1-2 concise plain-English sentences describing the car and visible aero.\"\n"
         "}"
     )
     parts.append({"text": prompt})
@@ -198,10 +206,44 @@ def _normalize_aero_vision_result(raw: Dict[str, Any], fallback_base_cda: float 
     base_cda = round(max(0.48, min(1.05, base_cda)), 3)
     delta_sum = sum(AERO_DELTA_BY_ID[fid] for fid in det_set)
     suggested_cda = round(max(0.48, min(1.65, base_cda + delta_sum)), 3)
+    valid_chassis = {
+        "bmw_e36_e46_m3", "bmw_spec_e46", "chevy_c5_z06", "porsche_981_cayman",
+        "honda_s2000_cr", "mazda_nd_mx5_cup", "toyota_gr86", "mazda_nb_miata",
+    }
+    matched_id = str(raw.get("matched_chassis_id") or "").strip()
+    if matched_id not in valid_chassis:
+        matched_id = ""
+    valid_cats = {"mid_engine_compact", "sports_coupe", "sedan_hatch", "open_top_roadster", "prototype_open_wheel"}
+    cat = str(raw.get("vehicle_category") or "sports_coupe").strip()
+    if cat not in valid_cats:
+        cat = "sports_coupe"
+    dt = str(raw.get("drivetrain") or "RWD").strip().upper()
+    if dt not in ("RWD", "FWD", "AWD"):
+        dt = "RWD"
+    dt_loss = 17.5 if dt == "AWD" else (12.5 if dt == "FWD" else 14.0)
+    curb_lbs: Optional[int] = None
+    try:
+        cw = float(raw.get("curb_weight_lbs"))
+        if 1100 <= cw <= 5200:
+            curb_lbs = int(round(cw))
+    except (TypeError, ValueError):
+        pass
+    fuel_lbs = 90
+    try:
+        fl = float(raw.get("fuel_tank_lbs"))
+        if 35 <= fl <= 170:
+            fuel_lbs = int(round(fl))
+    except (TypeError, ValueError):
+        pass
     return {
         "status": "ok",
         "detected_vehicle": str(raw.get("detected_vehicle") or "").strip(),
-        "vehicle_category": str(raw.get("vehicle_category") or "sports_coupe").strip(),
+        "matched_chassis_id": matched_id,
+        "vehicle_category": cat,
+        "curb_weight_lbs": curb_lbs,
+        "drivetrain": dt,
+        "drivetrain_loss_pct": dt_loss,
+        "fuel_tank_lbs": fuel_lbs,
         "base_shell_cda_m2": base_cda,
         "camera_views_visible": views,
         "detected_feature_ids": sorted(det_set),

@@ -124,7 +124,12 @@ export interface AeroPhotoAnalysisResponse {
   calls_used?: number;
   calls_cap?: number;
   detected_vehicle?: string;
+  matched_chassis_id?: string;
   vehicle_category?: CustomVehicleCategory;
+  curb_weight_lbs?: number | null;
+  drivetrain?: 'RWD' | 'FWD' | 'AWD';
+  drivetrain_loss_pct?: number;
+  fuel_tank_lbs?: number;
   base_shell_cda_m2?: number;
   camera_views_visible?: string[];
   detected_feature_ids?: string[];

@@ -216,6 +216,75 @@ export const CarDetail: React.FC<CarDetailProps> = ({
     setDyno({ pulls });
   };
 
+  const handleAnalyzeCarPhoto = async (carId: string) => {
+    setAeroNotice('Identifying car & aero from photo…');
+    const res: AeroPhotoAnalysisResponse = await paddockApi.analyzeCarAeroPhoto(carId);
+    if (res.car) onReplace(res.car);
+    if (res.status !== 'ok') {
+      setAeroDraft(null);
+      setAeroNotice(res.message || 'Auto-detect unavailable — pick car model & aero trim manually.');
+      return;
+    }
+    const cur = getLatest();
+    const baseCda = res.base_shell_cda_m2 ?? stockBaseCdaForCar(cur);
+    const featureIds = res.detected_feature_ids || [];
+    const totalCda = res.suggested_cda_m2 ?? baseCda;
+    const patch: Partial<PaddockCar> = {
+      aero: {
+        trim: 'photo',
+        cda_m2: totalCda,
+        base_shell_cda_m2: baseCda,
+        feature_ids: featureIds,
+        detected_vehicle: res.detected_vehicle || '',
+        label: `Photo Aero (${featureIds.length} ${featureIds.length === 1 ? 'feature' : 'features'})`,
+      },
+    };
+    // Auto-populate car model if not set yet (or if previously photo-filled)
+    if (!cur.vehicle?.mode) {
+      const catMatch = res.matched_chassis_id
+        ? chassisList.find((c) => c.id === res.matched_chassis_id)
+        : undefined;
+      if (catMatch) {
+        patch.vehicle = { mode: 'catalog', chassis_id: catMatch.id, label: chassisDisplayName(catMatch) };
+      } else if (res.detected_vehicle) {
+        patch.vehicle = {
+          mode: 'stock',
+          label: res.detected_vehicle,
+          stock: {
+            makeModel: res.detected_vehicle,
+            category: res.vehicle_category || 'sports_coupe',
+            cdaM2: baseCda,
+            drivetrainLossPct: res.drivetrain_loss_pct ?? 14.0,
+            fuelTankLbs: res.fuel_tank_lbs ?? 90,
+          },
+        };
+      }
+    }
+    // Auto-fill tires (200TW default) & rough weight estimate if still blank so you can Test Solve right away
+    if (!cur.tires) {
+      patch.tires = 'r_comp_200tw';
+    }
+    let filledWeight: number | null = null;
+    if (!cur.weight_lbs && res.curb_weight_lbs) {
+      filledWeight = Math.round(res.curb_weight_lbs + DEFAULT_DRIVER_GEAR_WEIGHT_LBS);
+      patch.weight_lbs = filledWeight;
+      patch.weight_source = 'estimated';
+    }
+    await onPatch(patch);
+    const notes: string[] = [];
+    if (res.detected_vehicle) notes.push(`Car: ${res.detected_vehicle}`);
+    notes.push(`Aero: ${totalCda.toFixed(2)} m²`);
+    if (filledWeight) notes.push(`Est. weight: ${filledWeight} lbs (update w/ scale/comp weight)`);
+    setAeroNotice(`✓ Auto-detected — ${notes.join(' · ')}`);
+    setAeroDraft({
+      baseCda,
+      featureIds,
+      detectedVehicle: res.detected_vehicle || '',
+      reasoning: res.reasoning || '',
+      modelUsed: res.model_used || '',
+    });
+  };
+
   const handleScanDynoSheet = async (carId: string) => {
     setDynoScanMsg({ tone: 'warn', text: 'Scanning dyno sheet with Gemini Vision…' });
     const res = await paddockApi.scanDynoSheet(carId);
@@ -644,6 +713,7 @@ export const CarDetail: React.FC<CarDetailProps> = ({
                 setAeroNotice(null);
                 const updated = await paddockApi.uploadCarPhotos(car.id, list);
                 onReplace(updated);
+                await handleAnalyzeCarPhoto(car.id);
               });
             }}
           />
@@ -700,34 +770,16 @@ export const CarDetail: React.FC<CarDetailProps> = ({
             </div>
             <div className="flex flex-wrap gap-2">
               <Btn small disabled={busy === 'aero'} onClick={() => carPhotoRef.current?.click()}>
-                Add car photo…
+                {busy === 'aero' ? 'Scanning photo…' : 'Add car photo…'}
               </Btn>
               {(car.car_photos?.length || 0) > 0 && (
                 <Btn
                   small
                   kind="primary"
                   disabled={busy === 'aero'}
-                  onClick={() =>
-                    void run('aero', async () => {
-                      setAeroNotice(null);
-                      const res: AeroPhotoAnalysisResponse = await paddockApi.analyzeCarAeroPhoto(car.id);
-                      if (res.car) onReplace(res.car);
-                      if (res.status !== 'ok') {
-                        setAeroDraft(null);
-                        setAeroNotice(res.message || 'Auto aero unavailable — use Aero trim above.');
-                        return;
-                      }
-                      setAeroDraft({
-                        baseCda: res.base_shell_cda_m2 ?? stockBaseCdaForCar(car),
-                        featureIds: res.detected_feature_ids || [],
-                        detectedVehicle: res.detected_vehicle || '',
-                        reasoning: res.reasoning || '',
-                        modelUsed: res.model_used || '',
-                      });
-                    })
-                  }
+                  onClick={() => void run('aero', () => handleAnalyzeCarPhoto(car.id))}
                 >
-                  {busy === 'aero' ? 'Checking photo…' : 'Detect aero'}
+                  {busy === 'aero' ? 'Checking photo…' : 'Re-scan photo'}
                 </Btn>
               )}
             </div>
