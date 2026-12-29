@@ -14,6 +14,8 @@ frontend/dist/
 exported_vehicle_photos/
 .firebase/
 data/nick/
+data/trod/
+data/Full Session Data/
 data/RS3/
 .DS_Store
 *.log
