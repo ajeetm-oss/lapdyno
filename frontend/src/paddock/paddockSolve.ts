@@ -95,9 +95,13 @@ export function vehicleLabel(car: PaddockCar): string {
 export function solveBlockers(car: PaddockCar, requireDynoCorrection = true): string[] {
   const out: string[] = [];
   if (!car.selected_files?.length) out.push('Attach a logger file');
-  if (!car.vehicle?.mode) out.push('Pick the car model');
+  if (!car.vehicle?.mode) out.push('Pick the car model (or upload a car photo)');
   if (!car.tires) out.push('Pick tires');
-  if (!car.weight_lbs || car.weight_lbs < 1200 || car.weight_lbs > 5500) out.push('Enter weight with driver');
+  if (!car.weight_lbs || car.weight_lbs < 1200 || car.weight_lbs > 5500) {
+    out.push('Enter weight with driver');
+  } else if (car.weight_confirmed === false) {
+    out.push('Confirm weight with driver above');
+  }
   if (requireDynoCorrection && !car.dyno?.correction) out.push('Pick SAE or STD (as printed on the dyno sheet)');
   return out;
 }

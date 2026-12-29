@@ -195,6 +195,7 @@ export interface PaddockCar {
   tires?: TireCompound | '';
   weight_lbs?: number | null;
   weight_source?: WeightSource;
+  weight_confirmed?: boolean;
   track_weather: PaddockWeather;
   dyno: PaddockDyno;
   result?: PaddockResult | null;

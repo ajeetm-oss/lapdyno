@@ -267,12 +267,13 @@ export const CarDetail: React.FC<CarDetailProps> = ({
       filledWeight = Math.round(res.curb_weight_lbs + DEFAULT_DRIVER_GEAR_WEIGHT_LBS);
       patch.weight_lbs = filledWeight;
       patch.weight_source = 'estimated';
+      patch.weight_confirmed = false;
     }
     const saved = await onPatch(patch);
     const notes: string[] = [];
     if (res.detected_vehicle) notes.push(`Car: ${res.detected_vehicle}`);
     notes.push(`Aero: ${totalCda.toFixed(2)} m²`);
-    if (filledWeight) notes.push(`Est. weight: ${filledWeight} lbs (update w/ scale/comp weight)`);
+    if (filledWeight) notes.push(`Unconfirmed stock weight guess: ${filledWeight} lbs — enter actual race weight above`);
     setAeroNotice(`✓ Auto-detected — ${notes.join(' · ')}`);
     setAeroDraft({
       baseCda,
@@ -544,21 +545,7 @@ export const CarDetail: React.FC<CarDetailProps> = ({
 
       {/* Unified 1-click upload for Trackside (telemetry + car photos + dyno sheet all at once) */}
       {mode === 'trackside' && (
-        <div
-          className="impound-panel p-4 border-2 border-dashed border-amber-400/80 bg-amber-50/40 space-y-2.5"
-          onDragOver={(e) => {
-            if (e.dataTransfer.types.includes('Files')) {
-              e.preventDefault();
-              e.stopPropagation();
-            }
-          }}
-          onDrop={(e) => {
-            e.preventDefault();
-            e.stopPropagation();
-            const list = Array.from(e.dataTransfer.files);
-            if (list.length) void handleSmartUpload(list);
-          }}
-        >
+        <div className="impound-panel p-4 border-2 border-dashed border-amber-400/80 bg-amber-50/40 space-y-2.5">
           <input
             ref={smartRef}
             type="file"
@@ -572,15 +559,106 @@ export const CarDetail: React.FC<CarDetailProps> = ({
           />
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
-              <div className="text-base font-bold">Drop or upload everything at once</div>
+              <div className="text-base font-bold">Drop a driver folder or upload everything at once</div>
               <div className={mutedCls}>
-                Car photos + telemetry file(s) + dyno sheet (optional) — sorted, scanned, solved &amp; cross-checked automatically.
+                Car photos + telemetry file(s) + dyno sheet (optional) — sorted, scanned &amp; cross-checked automatically.
               </div>
             </div>
             <Btn kind="primary" disabled={busy === 'smart'} onClick={() => smartRef.current?.click()}>
-              {busy === 'smart' ? 'Sorting, scanning & solving…' : 'Upload all files…'}
+              {busy === 'smart' ? 'Sorting & scanning…' : 'Upload all files…'}
             </Btn>
           </div>
+
+          {/* Above-the-fold Weight Confirmation Strip (never silently solves on an unconfirmed photo guess) */}
+          {(() => {
+            const needsWeight = !car.weight_lbs || car.weight_confirmed === false;
+            return (
+              <div
+                className={`rounded-lg border p-3 ${
+                  needsWeight ? 'border-amber-500 bg-amber-50' : 'border-emerald-300 bg-emerald-50/70'
+                }`}
+              >
+                <div className="flex flex-wrap items-end gap-2.5">
+                  <div className="w-40">
+                    <label className={labelCls} htmlFor="top-weight">
+                      Weight w/ driver {needsWeight ? '⚠' : '✓'}
+                    </label>
+                    <NumField
+                      id="top-weight"
+                      value={car.weight_lbs}
+                      onCommit={(v) => void onPatch({ weight_lbs: v, weight_confirmed: v != null })}
+                      placeholder="e.g. 3150"
+                      suffix="lbs"
+                    />
+                  </div>
+                  <div className="w-48">
+                    <label className={labelCls} htmlFor="top-wsrc">Weight source</label>
+                    <select
+                      id="top-wsrc"
+                      value={car.weight_source || 'estimated'}
+                      onChange={(e) =>
+                        void onPatch({
+                          weight_source: e.target.value as WeightSource,
+                          ...(car.weight_lbs ? { weight_confirmed: true } : {}),
+                        })
+                      }
+                      className={selectCls}
+                    >
+                      {WEIGHT_SOURCE_OPTIONS.map((o) => (
+                        <option key={o.value} value={o.value}>{o.label}</option>
+                      ))}
+                    </select>
+                  </div>
+                  {needsWeight && car.weight_lbs ? (
+                    <Btn
+                      kind="primary"
+                      small
+                      disabled={busy === 'solve'}
+                      onClick={() =>
+                        void run('solve', async () => {
+                          const confirmed = (await onPatch({ weight_confirmed: true })) || {
+                            ...getLatest(),
+                            weight_confirmed: true,
+                          };
+                          if (solveBlockers(confirmed, false).length === 0) {
+                            const out = await solveCar(confirmed, event, false);
+                            analysisCache.current.set(confirmed.id, out.analysis);
+                            const updated = await onPatch({
+                              result: out.result,
+                              comparison: out.comparison,
+                              track_weather: out.weather,
+                              last_solve_error: null,
+                            });
+                            const pdf = buildSheetPdf(out.analysis, out.result.correction);
+                            const withSheet = await paddockApi.uploadSheet(confirmed.id, pdf, sheetFilename(confirmed));
+                            onReplace({ ...(updated || confirmed), ...withSheet });
+                          }
+                        })
+                      }
+                    >
+                      Confirm {car.weight_lbs} lbs &amp; Solve
+                    </Btn>
+                  ) : null}
+                  <div className="text-sm flex-1 min-w-[12rem] pb-1">
+                    {!car.weight_lbs ? (
+                      <span className="font-semibold text-amber-900">
+                        Enter car + driver weight to unlock Solve.
+                      </span>
+                    ) : car.weight_confirmed === false ? (
+                      <span className="font-semibold text-amber-900">
+                        Photo guess ({car.weight_lbs} lbs = factory curb + driver). Race cars are often 300–500 lbs lighter — edit or confirm above.
+                      </span>
+                    ) : (
+                      <span className="text-emerald-900">
+                        Confirmed <strong>{car.weight_lbs} lbs</strong> (
+                        {WEIGHT_SOURCE_OPTIONS.find((o) => o.value === (car.weight_source || 'estimated'))?.label}).
+                      </span>
+                    )}
+                  </div>
+                </div>
+              </div>
+            );
+          })()}
           {errFor('smart')}
           {smartSummary && (
             <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-panel)] px-3 py-2 text-sm space-y-1">
@@ -726,6 +804,8 @@ export const CarDetail: React.FC<CarDetailProps> = ({
                   )}
                 </div>
                 <span className={mutedCls}>
+                  @ <strong>{car.result.weight_lbs} lbs</strong> (
+                  {WEIGHT_SOURCE_OPTIONS.find((o) => o.value === (car.weight_source || 'estimated'))?.label}) ·{' '}
                   {car.result.flying_laps}/{car.result.laps} laps · {car.result.wot_seconds}s WOT · {car.result.platform}
                 </span>
               </div>
@@ -800,7 +880,7 @@ export const CarDetail: React.FC<CarDetailProps> = ({
               <NumField
                 id="v-weight"
                 value={car.weight_lbs}
-                onCommit={(v) => void onPatch({ weight_lbs: v })}
+                onCommit={(v) => void onPatch({ weight_lbs: v, weight_confirmed: v != null })}
                 placeholder="3150"
                 suffix="lbs"
               />

@@ -14,6 +14,43 @@ function carNumberFromFilename(name: string): string | null {
   return m ? m[1] : null;
 }
 
+/** Recursively unpacks files when a user drags a whole driver folder onto the browser window. */
+async function extractDroppedFiles(dt: DataTransfer): Promise<File[]> {
+  const items = Array.from(dt.items || []);
+  const entries = items
+    .map((i) => (i as DataTransferItem & { webkitGetAsEntry?: () => FileSystemEntry | null }).webkitGetAsEntry?.())
+    .filter((e): e is FileSystemEntry => Boolean(e));
+  if (!entries.some((e) => e.isDirectory)) {
+    return Array.from(dt.files || []);
+  }
+  const out: File[] = [];
+  const walk = async (entry: FileSystemEntry): Promise<void> => {
+    if (entry.isFile) {
+      const f = await new Promise<File | null>((resolve) =>
+        (entry as FileSystemFileEntry).file(
+          (file) => resolve(file),
+          () => resolve(null)
+        )
+      );
+      if (f && !f.name.startsWith('.')) out.push(f);
+    } else if (entry.isDirectory) {
+      const reader = (entry as FileSystemDirectoryEntry).createReader();
+      let batch: FileSystemEntry[] = [];
+      do {
+        batch = await new Promise<FileSystemEntry[]>((resolve) =>
+          reader.readEntries(
+            (res) => resolve(res),
+            () => resolve([])
+          )
+        );
+        for (const child of batch) await walk(child);
+      } while (batch.length > 0);
+    }
+  };
+  for (const e of entries) await walk(e);
+  return out;
+}
+
 export const PaddockApp: React.FC = () => {
   const [event, setEvent] = useState<PaddockEvent | null>(null);
   const [cars, setCars] = useState<PaddockCar[]>([]);
@@ -239,7 +276,9 @@ export const PaddockApp: React.FC = () => {
       onDrop={(e) => {
         e.preventDefault();
         setDragOver(false);
-        void handleDropFiles(Array.from(e.dataTransfer.files));
+        void extractDroppedFiles(e.dataTransfer).then((files) => {
+          if (files.length) void handleDropFiles(files);
+        });
       }}
     >
       {dragOver && (
