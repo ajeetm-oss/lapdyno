@@ -8,9 +8,11 @@ import {
   autoWeatherForCar,
   buildSheetPdf,
   catalogChassis,
+  chassisDisplayName,
   computeComparison,
   correctionFor,
   defaultEmail,
+  friendlySolveError,
   reviewChecks,
   sheetFilename,
   solveBlockers,
@@ -90,6 +92,8 @@ const TextField: React.FC<{
 
 interface CarDetailProps {
   car: PaddockCar;
+  /** Latest saved/optimistic copy of this car (avoids merging nested edits into a stale render). */
+  getLatest: () => PaddockCar;
   event: PaddockEvent | null;
   onPatch: (patch: Partial<PaddockCar>) => Promise<PaddockCar | void>;
   onReplace: (car: PaddockCar) => void;
@@ -100,6 +104,7 @@ interface CarDetailProps {
 
 export const CarDetail: React.FC<CarDetailProps> = ({
   car,
+  getLatest,
   event,
   onPatch,
   onReplace,
@@ -108,7 +113,7 @@ export const CarDetail: React.FC<CarDetailProps> = ({
   inboxSuggestions,
 }) => {
   const [busy, setBusy] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<{ at: string; msg: string } | null>(null);
   const [stockQuery, setStockQuery] = useState('');
   const [stockMsg, setStockMsg] = useState<string | null>(null);
   const [emailDraft, setEmailDraft] = useState<{ subject: string; body_md: string } | null>(null);
@@ -123,6 +128,9 @@ export const CarDetail: React.FC<CarDetailProps> = ({
   const blockers = solveBlockers(car);
   const checks = reviewChecks(car, event);
   const allChecksOk = checks.every((c) => c.ok);
+  const resultStale = Boolean(
+    car.result && (blockers.length > 0 || (car.dyno?.correction && car.result.correction !== car.dyno.correction))
+  );
 
   const run = async (label: string, fn: () => Promise<void>) => {
     setBusy(label);
@@ -130,34 +138,75 @@ export const CarDetail: React.FC<CarDetailProps> = ({
     try {
       await fn();
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      const raw = e instanceof Error ? e.message : String(e);
+      const msg = label === 'solve' ? friendlySolveError(raw) : raw;
+      setError({ at: label, msg });
+      if (label === 'solve') void onPatch({ last_solve_error: msg });
     } finally {
       setBusy(null);
     }
   };
 
+  /** Any change to the numbers after review sends the car back for review and invalidates the email. */
+  const invalidateReview = (cur: PaddockCar): Partial<PaddockCar> => {
+    const out: Partial<PaddockCar> = {};
+    if (cur.review?.status && cur.review.status !== 'pending') out.review = { ...cur.review, status: 'pending' };
+    if (cur.email_status === 'ready' || cur.email_status === 'drafted') {
+      out.email_status = 'none';
+      out.email_draft = undefined;
+    }
+    return out;
+  };
+
   const setDyno = (patch: Partial<PaddockCar['dyno']>) => {
-    const dyno = { ...car.dyno, pulls: car.dyno?.pulls || [], ...patch };
+    const cur = getLatest();
+    const dyno = { ...cur.dyno, pulls: cur.dyno?.pulls || [], ...patch };
     const next: Partial<PaddockCar> = { dyno };
-    if (car.result) next.comparison = computeComparison({ ...car, dyno }, car.result, event);
+    if (cur.result) {
+      next.comparison = computeComparison({ ...cur, dyno }, cur.result, event);
+      const before = cur.comparison;
+      const changed =
+        dyno.correction !== cur.dyno?.correction ||
+        (before?.delta_pct ?? null) !== (next.comparison?.delta_pct ?? null);
+      if (changed) Object.assign(next, invalidateReview(cur));
+    }
     void onPatch(next);
   };
 
   const setPull = (i: number, patch: Partial<DynoPull>) => {
-    const pulls = [...(car.dyno?.pulls || [])];
+    const pulls = [...(getLatest().dyno?.pulls || [])];
     while (pulls.length <= i) pulls.push({});
     pulls[i] = { ...pulls[i], ...patch };
     setDyno({ pulls });
   };
 
   const setWeather = (patch: Partial<PaddockWeather>) =>
-    void onPatch({ track_weather: { ...car.track_weather, ...patch, source: 'manual', source_label: 'Entered by hand' } });
+    void onPatch({ track_weather: { ...getLatest().track_weather, ...patch, source: 'manual', source_label: 'Entered by hand' } });
+
+  const errFor = (...labels: string[]) =>
+    error && labels.includes(error.at) ? (
+      <div role="alert" className="mb-3 rounded-lg border border-red-400 bg-red-50 px-4 py-3 text-base text-red-800">
+        {error.msg}
+      </div>
+    ) : null;
 
   const handleSolve = () =>
     run('solve', async () => {
       const out = await solveCar(car, event);
       analysisCache.current.set(car.id, out.analysis);
-      const updated = await onPatch({ result: out.result, comparison: out.comparison, track_weather: out.weather });
+      const cur = getLatest();
+      const numbersChanged =
+        !cur.result ||
+        cur.result.peak_whp !== out.result.peak_whp ||
+        cur.result.correction !== out.result.correction ||
+        (cur.comparison?.delta_pct ?? null) !== (out.comparison?.delta_pct ?? null);
+      const updated = await onPatch({
+        result: out.result,
+        comparison: out.comparison,
+        track_weather: out.weather,
+        last_solve_error: null,
+        ...(numbersChanged ? invalidateReview(cur) : {}),
+      });
       const pdf = buildSheetPdf(out.analysis, out.result.correction);
       const withSheet = await paddockApi.uploadSheet(car.id, pdf, sheetFilename(car));
       onReplace({ ...(updated || car), ...withSheet });
@@ -182,9 +231,9 @@ export const CarDetail: React.FC<CarDetailProps> = ({
         },
       });
       setStockMsg(
-        `${spec.canonical_name} · CdA ${cda.toFixed(2)} m² · ${spec.drivetrain} · est. ${Math.round(
+        `Using ${spec.canonical_name} (${spec.drivetrain}). Stock weight is about ${Math.round(
           spec.curb_weight_lbs + DEFAULT_DRIVER_GEAR_WEIGHT_LBS
-        )} lbs with driver (stock)`
+        )} lbs with driver; the weight you type in is what's used.`
       );
     });
 
@@ -192,10 +241,17 @@ export const CarDetail: React.FC<CarDetailProps> = ({
     const sel = new Set(car.selected_files || []);
     if (sel.has(name)) sel.delete(name);
     else sel.add(name);
-    void onPatch({ selected_files: [...sel] });
+    // A different file means a different session: drop old auto weather and the old result.
+    void onPatch({
+      selected_files: [...sel],
+      track_weather: car.track_weather?.source === 'auto' ? {} : car.track_weather,
+      result: null,
+      comparison: null,
+      last_solve_error: null,
+    });
   };
 
-  const setReview = (status: ReviewStatus) => void onPatch({ review: { ...car.review, status } });
+  const setReview = (status: ReviewStatus) => void onPatch({ review: { ...getLatest().review, status } });
 
   const emailForEdit = emailDraft ?? car.email_draft ?? defaultEmail(car, event);
 
@@ -215,15 +271,10 @@ export const CarDetail: React.FC<CarDetailProps> = ({
           </div>
         </div>
         <Btn kind="ghost" small onClick={onDelete} title="Remove this car from the list (data is kept on disk)">
-          Remove
+          Remove car
         </Btn>
       </div>
 
-      {error && (
-        <div role="alert" className="rounded-lg border border-red-400 bg-red-50 px-4 py-3 text-base text-red-800">
-          {error}
-        </div>
-      )}
 
       {/* 1. Driver */}
       <Section n={1} title="Driver" done={Boolean(car.driver_name && car.car_number && car.consent && car.email)}>
@@ -277,6 +328,7 @@ export const CarDetail: React.FC<CarDetailProps> = ({
           </div>
         }
       >
+        {errFor('upload', 'remove')}
         <input
           ref={fileRef}
           type="file"
@@ -322,7 +374,7 @@ export const CarDetail: React.FC<CarDetailProps> = ({
                       void run('remove', async () => onReplace(await paddockApi.removeCarFile(car.id, f.name)))
                     }
                   >
-                    Remove
+                    Remove file
                   </Btn>
                 </li>
               );
@@ -338,6 +390,7 @@ export const CarDetail: React.FC<CarDetailProps> = ({
 
       {/* 3. Car setup */}
       <Section n={3} title="Car setup" done={Boolean(car.vehicle?.mode && car.tires && car.weight_lbs)}>
+        {errFor('lookup')}
         <div className="grid grid-cols-1 2xl:grid-cols-2 gap-4">
           <div className="space-y-2">
             <label className={labelCls} htmlFor="v-catalog">Car model</label>
@@ -348,13 +401,13 @@ export const CarDetail: React.FC<CarDetailProps> = ({
                 const id = e.target.value;
                 if (!id || id === '__stock') return;
                 const c = chassisList.find((x) => x.id === id);
-                void onPatch({ vehicle: { mode: 'catalog', chassis_id: id, label: c?.make_model } });
+                void onPatch({ vehicle: { mode: 'catalog', chassis_id: id, label: c ? chassisDisplayName(c) : id } });
               }}
               className={selectCls}
             >
               <option value="">Pick a race car profile…</option>
               {chassisList.map((c) => (
-                <option key={c.id} value={c.id}>{c.make_model} ({c.default_class})</option>
+                <option key={c.id} value={c.id}>{chassisDisplayName(c)} ({c.default_class})</option>
               ))}
               {car.vehicle?.mode === 'stock' && <option value="__stock">{car.vehicle.stock?.makeModel} (looked up)</option>}
             </select>
@@ -431,6 +484,7 @@ export const CarDetail: React.FC<CarDetailProps> = ({
         done={Boolean(best && car.dyno?.correction)}
         right={<Btn small onClick={() => photoRef.current?.click()}>Add sheet photo…</Btn>}
       >
+        {errFor('photo')}
         <input
           ref={photoRef}
           type="file"
@@ -479,7 +533,7 @@ export const CarDetail: React.FC<CarDetailProps> = ({
             </select>
           </div>
           <div>
-            <label className={labelCls} htmlFor="dy-cf">CF</label>
+            <label className={labelCls} htmlFor="dy-cf">Correction factor</label>
             <NumField id="dy-cf" value={car.dyno?.cf} onCommit={(v) => setDyno({ cf: v })} placeholder="e.g. 1.02" />
           </div>
           <div>
@@ -560,6 +614,7 @@ export const CarDetail: React.FC<CarDetailProps> = ({
           </Btn>
         }
       >
+        {errFor('weather')}
         <div className="grid grid-cols-2 xl:grid-cols-4 gap-3 items-end">
           <div>
             <label className={labelCls} htmlFor="w-t">Temp</label>
@@ -587,7 +642,7 @@ export const CarDetail: React.FC<CarDetailProps> = ({
       {/* 6. Compare & review */}
       <Section
         n={6}
-        title={`Compare (${corrLabel})`}
+        title={`Compare (${car.dyno?.correction ? corrLabel : 'SAE/STD not set'})`}
         done={car.review?.status === 'ok' || car.review?.status === 'ok_with_note'}
         right={
           <Btn kind="primary" disabled={blockers.length > 0 || busy === 'solve'} onClick={handleSolve}>
@@ -595,9 +650,16 @@ export const CarDetail: React.FC<CarDetailProps> = ({
           </Btn>
         }
       >
+        {errFor('solve') ||
+          (car.last_solve_error && (
+            <div role="alert" className="mb-3 rounded-lg border border-red-400 bg-red-50 px-4 py-3 text-base text-red-800">
+              Last solve failed: {car.last_solve_error}
+            </div>
+          ))}
         {blockers.length > 0 && <p className="text-base text-amber-800 mb-3">Before solving: {blockers.join(' · ')}</p>}
         {car.result && (
-          <>
+          <div className={resultStale ? 'opacity-45 pointer-events-none select-none' : ''}>
+            {resultStale && <p className="text-base font-semibold mb-2">Old result (out of date until you solve again):</p>}
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
               <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-recessed)] p-3">
                 <div className={mutedCls}>Dyno best pull</div>
@@ -635,7 +697,7 @@ export const CarDetail: React.FC<CarDetailProps> = ({
             </div>
             <div className={`${mutedCls} mt-2`}>
               {car.result.platform} · {car.result.flying_laps}/{car.result.laps} laps · {car.result.wot_seconds}s full
-              throttle · 6-pt {car.result.six_pt_whp.toFixed(1)} WHP · {corrLabel} CF {car.result.correction_cf} ·{' '}
+              throttle · 6-point avg {car.result.six_pt_whp.toFixed(1)} WHP · {getCorrectionModeMeta(car.result.correction).shortLabel} ·{' '}
               {car.result.session_time || 'session time unknown'}
               {car.sheet_pdf && (
                 <>
@@ -668,7 +730,7 @@ export const CarDetail: React.FC<CarDetailProps> = ({
                 id="rv-notes"
                 defaultValue={car.review?.notes}
                 key={`${car.id}-notes`}
-                onBlur={(e) => void onPatch({ review: { ...car.review, notes: e.target.value } })}
+                onBlur={(e) => void onPatch({ review: { ...getLatest().review, notes: e.target.value } })}
                 rows={2}
                 className={inputCls}
               />
@@ -679,19 +741,20 @@ export const CarDetail: React.FC<CarDetailProps> = ({
                 <Btn onClick={() => setReview('ok_with_note')} disabled={!car.review?.notes?.trim()} title="Send with an explanation (add review notes first)">
                   OK with note
                 </Btn>
-                <Btn onClick={() => setReview('needs_tony')}>Review with Tony</Btn>
+                <Btn onClick={() => setReview('needs_tony')}>Needs 2nd review</Btn>
                 <Btn kind="danger" onClick={() => setReview('hold')}>Hold (don't send)</Btn>
                 <Badge tone={car.review?.status === 'ok' || car.review?.status === 'ok_with_note' ? 'emerald' : car.review?.status === 'pending' ? 'slate' : 'red'}>
-                  {{ pending: 'Not reviewed', ok: 'Reviewed OK', ok_with_note: 'OK with note', needs_tony: 'Needs Tony', hold: 'On hold' }[car.review?.status || 'pending']}
+                  {{ pending: 'Not reviewed', ok: 'Reviewed OK', ok_with_note: 'OK with note', needs_tony: 'Needs 2nd review', hold: 'On hold' }[car.review?.status || 'pending']}
                 </Badge>
               </div>
             </div>
-          </>
+          </div>
         )}
       </Section>
 
       {/* 7. Results email */}
       <Section n={7} title="Results email" done={car.email_status !== 'none'}>
+        {errFor('outbox')}
         {!(car.review?.status === 'ok' || car.review?.status === 'ok_with_note') ? (
           <p className="text-base text-[var(--text-secondary)]">Available after the comparison is reviewed. Nothing is sent on the day.</p>
         ) : (
@@ -706,7 +769,7 @@ export const CarDetail: React.FC<CarDetailProps> = ({
               />
             </div>
             <div>
-              <label className={labelCls} htmlFor="em-body">Body (Markdown)</label>
+              <label className={labelCls} htmlFor="em-body">Email text (**word** shows as bold)</label>
               <textarea
                 id="em-body"
                 rows={14}

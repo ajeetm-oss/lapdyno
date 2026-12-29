@@ -39,7 +39,7 @@ If using the lightweight code zip (without `data/`), only `pytest` / optional Fa
 ## Baseline Calibration & Benchmarks (#036 BMW E46 M3)
 - **Scale Weight (with driver):** `3,095 lbs` (~2,915 lbs without driver; weighed post-20-min session with ~11–12 gal fuel, full cage, no driver cooler).
 - **Tires:** Maxxis VR2 (`r_comp_200tw`), aero trim enabled.
-- **Ground-Truth Reference:** **297.37 WHP** (MCE Racing Dynojet).
+- **Ground-Truth Reference:** **297.37 WHP SAE** (MCE Racing Dynojet, CF: SAE — avg of 297.88 / 297.63 / 296.59, May 23 2026; 244 lb-ft).
 - **TrackDyno Verified Output:** **296.80 WHP** (−0.19% vs. Dynojet) in both TS and Python engines; UI headline on `aj_nov_sample_2026.csv.zip`: **299.4 WHP @ 6,875 RPM**.
 - **Native AiM `.xrk` / `.xrz` & Spec E46 Support:** Binary AiM RaceStudio 2/3 `.xrk` and zlib-compressed `.xrz` logs (standalone or inside `.zip`) decode directly in-browser (`frontend/src/xrkParser.ts`) and in Python (`backend/app/xrk_parser.py`) with 0.00 WHP parity, including `#046 BMW Spec E46 (330Ci M54B30)` (`bmw_spec_e46`, ST5, 3,150 lbs).
 - **Hidden Internal Team Torque Mode:** Toggle with `Shift+T` or 5 rapid taps on the top-left gauge icon (strictly hidden from the default public impound view).

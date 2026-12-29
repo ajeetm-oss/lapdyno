@@ -109,6 +109,7 @@ export interface PaddockCar {
   email_status: EmailStatus;
   email_draft?: { subject: string; body_md: string };
   sheet_pdf?: string;
+  last_solve_error?: string | null;
   notes: string;
 }
 
@@ -145,12 +146,13 @@ export interface InboxResponse {
   watch_folders_found: boolean[];
 }
 
-export type CarStage = 'signed_up' | 'data_in' | 'sheet_in' | 'solved' | 'reviewed' | 'flagged' | 'ready' | 'drafted' | 'sent';
+export type CarStage = 'signed_up' | 'data_in' | 'sheet_in' | 'problem' | 'solved' | 'reviewed' | 'flagged' | 'ready' | 'drafted' | 'sent';
 
 export const STAGE_META: Record<CarStage, { label: string; tone: string }> = {
   signed_up: { label: 'Signed up', tone: 'slate' },
   data_in: { label: 'Data in', tone: 'sky' },
   sheet_in: { label: 'Dyno sheet in', tone: 'sky' },
+  problem: { label: 'Problem', tone: 'red' },
   solved: { label: 'Solved', tone: 'violet' },
   flagged: { label: 'Flagged', tone: 'red' },
   reviewed: { label: 'Reviewed', tone: 'emerald' },
@@ -175,6 +177,7 @@ export function carStage(car: PaddockCar): CarStage {
   if (car.email_status === 'ready') return 'ready';
   const rs = car.review?.status;
   if (rs === 'ok' || rs === 'ok_with_note') return 'reviewed';
+  if (car.last_solve_error) return 'problem';
   if (car.result && hasDynoNumbers(car)) {
     if (car.comparison?.flagged || rs === 'needs_tony' || rs === 'hold') return 'flagged';
     return 'solved';

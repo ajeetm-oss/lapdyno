@@ -92,9 +92,9 @@ def main() -> int:
 
     ev = api("/event")
     cars_by_num = {
-        str(c.get("car_number", "")).strip().lower(): c
+        str(int(re.sub(r"\D", "", str(c.get("car_number", ""))))): c
         for c in api("/cars")
-        if str(c.get("car_number", "")).strip()
+        if re.sub(r"\D", "", str(c.get("car_number", "")))
     }
     inbox = Path(ev["_event_dir"]) / "inbox"
     sheets_inbox = inbox / "dyno_sheets"
@@ -116,10 +116,12 @@ def main() -> int:
         headers = {x["name"].lower(): x["value"] for x in msg.get("payload", {}).get("headers", [])}
         subject = headers.get("subject", "")
         sender = headers.get("from", "?")
-        m = re.search(r"#?\s*(\d{1,4})", subject)
-        car_num = m.group(1) if m else ""
+        # Only an explicit "car 36" / "car36" / "#36" / "#036" counts as a car number (no bare-number guessing)
+        m = re.search(r"(?:\bcar|#)\s*#?\s*0*(\d{1,3})\b", subject, re.I)
+        car_num = str(int(m.group(1))) if m else ""
         prefix = f"car{car_num}_" if car_num else ""
-        matched_car = cars_by_num.get(car_num.lower()) if car_num else None
+        matched_car = cars_by_num.get(car_num) if car_num else None
+        failed = False
 
         for part in walk_parts(msg.get("payload", {})):
             fname = part.get("filename") or ""
@@ -144,6 +146,7 @@ def main() -> int:
                     print(f"pulled telemetry {dest.name}  (from: {sender}, subject: {subject})")
                     pulled_logs += 1
                 else:
+                    failed = True
                     print(f"FAILED {fname}: {res.stderr.strip()}")
             else:
                 with tempfile.TemporaryDirectory() as td:
@@ -151,6 +154,7 @@ def main() -> int:
                     res = subprocess.run([GMAIL, "readonly", "download-attachment", mid, att, str(tmp)],
                                          capture_output=True, text=True)
                     if res.returncode != 0:
+                        failed = True
                         print(f"FAILED {fname}: {res.stderr.strip()}")
                         continue
                     if matched_car:
@@ -161,7 +165,10 @@ def main() -> int:
                         shutil.copy2(tmp, dest)
                         print(f"saved dyno sheet {dest.name} to inbox/dyno_sheets/  (from: {sender}, subject: {subject})")
                     pulled_sheets += 1
-        seen.add(mid)
+        if failed:
+            print(f"  (will retry message {mid} next run)")
+        else:
+            seen.add(mid)
 
     seen_path.write_text(json.dumps(sorted(seen)))
     print(f"{pulled_logs} telemetry file(s) and {pulled_sheets} dyno sheet(s) pulled.")

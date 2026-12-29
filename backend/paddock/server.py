@@ -230,7 +230,7 @@ def attach_file_to_car(car: Dict[str, Any], src_path: Path, source: str, move: b
         shutil.move(str(src_path), dest)
     else:
         shutil.copy2(src_path, dest)
-    entry = _file_entry(dest, source, origin=str(src_path))
+    entry = _file_entry(dest, source, origin=str(src_path.resolve()))
     car.setdefault("files", []).append(entry)
     if not car.get("selected_files"):
         car["selected_files"] = [entry["name"]]
@@ -473,10 +473,27 @@ def download_car_file(car_id: str, name: str):
 def delete_car_file(car_id: str, name: str):
     with _lock:
         car = load_car(car_id)
+        ev = load_event()
+        entry = next((f for f in car.get("files", []) if f["name"] == name), None)
         p = car_dir(car_id) / "files" / safe_name(name)
         if p.exists() and _inside(car_dir(car_id), p):
-            trash = _unique_path(car_dir(car_id) / "removed", p.name)
-            shutil.move(str(p), trash)  # never hard-delete participant data
+            if entry and entry.get("source") == "inbox":
+                # Came from the Inbox folder (moved in) -> put it back so it can be re-attached
+                restored = _unique_path(inbox_dir(), p.name)
+                shutil.move(str(p), restored)
+            else:
+                trash = _unique_path(car_dir(car_id) / "removed", p.name)
+                shutil.move(str(p), trash)  # never hard-delete participant data
+        if entry and entry.get("origin"):
+            try:
+                origin_key = str(Path(entry["origin"]).resolve())
+            except OSError:
+                origin_key = entry["origin"]
+            sources = ev.get("assigned_sources", {})
+            for k in (origin_key, entry["origin"]):
+                if sources.get(k) == car_id:
+                    sources.pop(k, None)
+            save_event(ev)
         car["files"] = [f for f in car.get("files", []) if f["name"] != name]
         car["selected_files"] = [n for n in car.get("selected_files", []) if n != name]
         save_car(car)
@@ -690,7 +707,7 @@ def export_csv():
         cmpd = c.get("comparison", {}) or {}
         w.writerow([
             c.get("car_number"), c.get("driver_name"), c.get("email"), "Y" if c.get("consent") else "N",
-            c.get("logger"), (c.get("vehicle") or {}).get("label", ""), c.get("tires", ""),
+            c.get("logger"), r.get("vehicle_label") or (c.get("vehicle") or {}).get("label", ""), c.get("tires", ""),
             c.get("weight_lbs", ""), c.get("weight_source", ""),
             "; ".join(c.get("selected_files", [])), r.get("session_time", ""),
             tw.get("ambient_temp_f", ""), tw.get("baro_inhg", ""), tw.get("humidity_pct", ""),
@@ -711,6 +728,8 @@ def export_csv():
 async def backup(req: Request):
     body = await req.json()
     dest_dir = Path(body.get("dest") or (DATA_ROOT / "backups"))
+    if not body.get("dest"):
+        dest_dir.mkdir(parents=True, exist_ok=True)
     if not dest_dir.exists():
         raise HTTPException(400, f"Backup destination not found: {dest_dir}")
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")

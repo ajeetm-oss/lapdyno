@@ -1,4 +1,4 @@
-import type { InboxResponse, PaddockCar, PaddockEvent } from './paddockTypes';
+import type { InboxResponse, PaddockCar, PaddockEvent, PaddockFileEntry } from './paddockTypes';
 
 const BASE = './api/paddock';
 
@@ -75,7 +75,7 @@ export const paddockApi = {
     fetch(`${BASE}/inbox?include_usb=${includeUsb ? 'true' : 'false'}`).then((r) => jsonOrThrow<InboxResponse>(r)),
   assign: (keys: string[], carId: string) =>
     fetch(`${BASE}/inbox/assign`, sendJson('POST', { keys, car_id: carId })).then((r) =>
-      jsonOrThrow<{ car: PaddockCar }>(r)
+      jsonOrThrow<{ car: PaddockCar; added: PaddockFileEntry[] }>(r)
     ),
   dismiss: (keys: string[]) =>
     fetch(`${BASE}/inbox/dismiss`, sendJson('POST', { keys })).then((r) => jsonOrThrow<{ ok: boolean }>(r)),

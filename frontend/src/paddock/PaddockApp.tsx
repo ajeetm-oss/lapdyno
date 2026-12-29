@@ -23,6 +23,8 @@ export const PaddockApp: React.FC = () => {
   const [serverDown, setServerDown] = useState(false);
   const [filter, setFilter] = useState('');
   const [toast, setToast] = useState<string | null>(null);
+  const [toastAction, setToastAction] = useState<{ label: string; run: () => void } | null>(null);
+  const [dupCar, setDupCar] = useState<PaddockCar | null>(null);
   const [dragOver, setDragOver] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
   const [showBackup, setShowBackup] = useState(false);
@@ -31,6 +33,9 @@ export const PaddockApp: React.FC = () => {
   const analysisCache = useRef(new Map<string, AnalysisResponse>());
   const queues = useRef(new Map<string, { chain: Promise<unknown>; pending: number }>());
   const usbUntil = useRef(0);
+  /** Always-current copy of each car, so rapid edits never merge into a stale object. */
+  const latest = useRef(new Map<string, PaddockCar>());
+  const [attaching, setAttaching] = useState<string | null>(null);
 
   useEffect(() => {
     applyThemeToDocument('daylight');
@@ -38,6 +43,7 @@ export const PaddockApp: React.FC = () => {
 
   const flash = useCallback((msg: string) => {
     setToast(msg);
+    setToastAction(null);
     window.setTimeout(() => setToast((t) => (t === msg ? null : t)), 4000);
   }, []);
 
@@ -45,6 +51,7 @@ export const PaddockApp: React.FC = () => {
     try {
       const [ev, list] = await Promise.all([paddockApi.getEvent(), paddockApi.listCars()]);
       setEvent(ev);
+      latest.current = new Map(list.map((c) => [c.id, c]));
       setCars(list);
       setServerDown(false);
     } catch {
@@ -72,6 +79,7 @@ export const PaddockApp: React.FC = () => {
   }, [loadAll, loadInbox]);
 
   const replaceCar = useCallback((car: PaddockCar) => {
+    latest.current.set(car.id, car);
     setCars((prev) => {
       const i = prev.findIndex((c) => c.id === car.id);
       if (i < 0) return [...prev, car];
@@ -84,6 +92,8 @@ export const PaddockApp: React.FC = () => {
   /** Optimistic update + serialized PUTs per car so responses never arrive out of order. */
   const patchCar = useCallback(
     (id: string, patch: Partial<PaddockCar>): Promise<PaddockCar | void> => {
+      const cur = latest.current.get(id);
+      if (cur) latest.current.set(id, { ...cur, ...patch });
       setCars((prev) => prev.map((c) => (c.id === id ? { ...c, ...patch } : c)));
       const q = queues.current.get(id) || { chain: Promise.resolve(), pending: 0 };
       q.pending += 1;
@@ -123,11 +133,16 @@ export const PaddockApp: React.FC = () => {
   const handleCheckin = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!checkin.car_number.trim() && !checkin.driver_name.trim()) return;
+    await doCheckin(false);
+  };
+
+  const doCheckin = async (force: boolean) => {
     const dup = cars.find((c) => c.car_number && c.car_number === checkin.car_number.trim());
-    if (dup && !window.confirm(`Car #${dup.car_number} (${dup.driver_name}) is already checked in. Add another?`)) {
-      setSelectedId(dup.id);
+    if (dup && !force) {
+      setDupCar(dup);
       return;
     }
+    setDupCar(null);
     try {
       const car = await paddockApi.createCar({
         car_number: checkin.car_number.trim(),
@@ -147,13 +162,32 @@ export const PaddockApp: React.FC = () => {
   };
 
   const assignTo = async (items: InboxItem[], car: PaddockCar) => {
+    if (attaching) return;
+    setAttaching(items[0]?.key || 'x');
     try {
       const r = await paddockApi.assign(items.map((i) => i.key), car.id);
       replaceCar(r.car);
-      flash(`Attached ${items.length === 1 ? items[0].name : `${items.length} files`} to #${car.car_number}`);
+      const msg = `Attached ${items.length === 1 ? items[0].name : `${items.length} files`} to #${car.car_number}`;
+      setToast(msg);
+      setToastAction({
+        label: 'Undo',
+        run: () => {
+          void (async () => {
+            let latest: PaddockCar | null = null;
+            for (const a of r.added) latest = await paddockApi.removeCarFile(car.id, a.name);
+            if (latest) replaceCar(latest);
+            setToast(null);
+            setToastAction(null);
+            void loadInbox();
+          })();
+        },
+      });
+      window.setTimeout(() => setToast((t) => (t === msg ? null : t)), 8000);
       void loadInbox();
     } catch (err) {
       flash(`Attach failed: ${err instanceof Error ? err.message : err}`);
+    } finally {
+      setAttaching(null);
     }
   };
 
@@ -247,7 +281,7 @@ export const PaddockApp: React.FC = () => {
 
       <div className="grid grid-cols-1 lg:grid-cols-[19rem_1fr] xl:grid-cols-[19rem_1fr_22rem] gap-4 p-4">
         {/* Left rail: check-in + cars */}
-        <aside className="space-y-4">
+        <aside className="space-y-4 lg:sticky lg:top-20 lg:self-start lg:max-h-[calc(100vh-6rem)] lg:overflow-y-auto">
           <form onSubmit={handleCheckin} className="impound-panel p-4 space-y-2.5" aria-label="Check in a car">
             <div className="text-lg font-bold">Check in</div>
             <div className="grid grid-cols-[5.5rem_1fr] gap-2">
@@ -304,10 +338,31 @@ export const PaddockApp: React.FC = () => {
                   checked={checkin.consent}
                   onChange={(e) => setCheckin({ ...checkin, consent: e.target.checked })}
                 />
-                OK
+                OK to use data
               </label>
             </div>
             <Btn kind="primary" type="submit" className="w-full">Check in</Btn>
+            {dupCar && (
+              <div role="alert" className="rounded-lg border border-amber-400 bg-amber-50 p-3 text-base text-amber-900 space-y-2">
+                <div>
+                  Car #{dupCar.car_number} ({dupCar.driver_name}) is already checked in.
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  <Btn
+                    small
+                    kind="primary"
+                    onClick={() => {
+                      setSelectedId(dupCar.id);
+                      setDupCar(null);
+                      setCheckin({ car_number: '', driver_name: '', email: '', logger: 'aim', consent: true });
+                    }}
+                  >
+                    Open #{dupCar.car_number}
+                  </Btn>
+                  <Btn small onClick={() => void doCheckin(true)}>Add as a different car</Btn>
+                </div>
+              </div>
+            )}
           </form>
 
           <div className="impound-panel p-3">
@@ -360,6 +415,7 @@ export const PaddockApp: React.FC = () => {
               car={selected}
               event={event}
               onPatch={(p) => patchCar(selected.id, p)}
+              getLatest={() => latest.current.get(selected.id) || selected}
               onReplace={replaceCar}
               onDelete={() => {
                 if (!window.confirm(`Remove #${selected.car_number} ${selected.driver_name} from the list? Files stay on disk.`)) return;
@@ -383,7 +439,7 @@ export const PaddockApp: React.FC = () => {
         </main>
 
         {/* Inbox */}
-        <aside className="lg:col-span-2 xl:col-span-1 space-y-4">
+        <aside className="lg:col-span-2 xl:col-span-1 space-y-4 xl:sticky xl:top-20 xl:self-start xl:max-h-[calc(100vh-6rem)] xl:overflow-y-auto">
           <div className="impound-panel p-4">
             <div className="flex items-center justify-between gap-2 mb-2">
               <div className="text-lg font-bold">Inbox {unassigned.length > 0 && <Badge tone="amber">{unassigned.length} new</Badge>}</div>
@@ -400,7 +456,7 @@ export const PaddockApp: React.FC = () => {
                 {scanningUsb ? 'Scanning…' : 'Scan USB / SD'}
               </Btn>
             </div>
-            {inbox && inbox.drives.length > 0 && (
+            {inbox && inbox.drives.length > 0 && Date.now() < usbUntil.current && (
               <p className={`${mutedCls} mb-2`}>Drives: {inbox.drives.map((d) => d.label).join(', ')}</p>
             )}
             {unassigned.length === 0 ? (
@@ -427,13 +483,13 @@ export const PaddockApp: React.FC = () => {
                         ) : (
                           <>
                             {hintCar && hintCar.id !== selected?.id && (
-                              <Btn small kind="primary" onClick={() => void assignTo([it], hintCar)}>
-                                Attach to #{hintCar.car_number}
+                              <Btn small kind="primary" disabled={Boolean(attaching)} onClick={() => void assignTo([it], hintCar)}>
+                                {attaching === it.key ? 'Attaching…' : `Attach to #${hintCar.car_number}`}
                               </Btn>
                             )}
                             {selected && (
-                              <Btn small kind={hintCar ? 'secondary' : 'primary'} onClick={() => void assignTo([it], selected)}>
-                                Attach to #{selected.car_number}
+                              <Btn small kind="secondary" disabled={Boolean(attaching)} onClick={() => void assignTo([it], selected)}>
+                                {attaching === it.key ? 'Attaching…' : `Attach to #${selected.car_number}`}
                               </Btn>
                             )}
                             {!selected && !hintCar && <span className={mutedCls}>Select a car to attach</span>}
@@ -486,6 +542,11 @@ export const PaddockApp: React.FC = () => {
       {toast && (
         <div role="status" className="fixed bottom-4 left-1/2 -translate-x-1/2 z-50 rounded-lg bg-slate-900 px-5 py-3 text-base font-semibold text-white shadow-xl">
           {toast}
+          {toastAction && (
+            <button type="button" onClick={toastAction.run} className="ml-4 underline font-bold text-amber-300 cursor-pointer">
+              {toastAction.label}
+            </button>
+          )}
         </div>
       )}
 

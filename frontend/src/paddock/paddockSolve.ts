@@ -10,7 +10,7 @@ import {
   MIN_WOT_DURATION_S,
   parseAndSolveUploadedFile,
 } from '../offlineEngine';
-import type { AnalysisResponse, ChassisProfile, CorrectionDisplayMode, SolveParams } from '../types';
+import type { AnalysisResponse, ChassisProfile, CircuitWeatherRecognition, CorrectionDisplayMode, SolveParams } from '../types';
 import { getVehicleCategoryOption } from '../types';
 import { recognizeWeatherAndCircuitFromFile } from '../weatherCircuitEngine';
 import { paddockApi } from './paddockApi';
@@ -32,7 +32,7 @@ export function vehicleLabel(car: PaddockCar): string {
   if (v.mode === 'stock' && v.stock) return v.stock.makeModel;
   if (v.mode === 'catalog' && v.chassis_id) {
     const c = catalogChassis().find((x) => x.id === v.chassis_id);
-    return c?.make_model || c?.name || v.chassis_id;
+    return c ? chassisDisplayName(c) : v.chassis_id;
   }
   return '';
 }
@@ -44,7 +44,13 @@ export function solveBlockers(car: PaddockCar): string[] {
   if (!car.vehicle?.mode) out.push('Pick the car model');
   if (!car.tires) out.push('Pick tires');
   if (!car.weight_lbs || car.weight_lbs < 1200 || car.weight_lbs > 5500) out.push('Enter weight with driver');
+  if (!car.dyno?.correction) out.push('Pick SAE or STD (as printed on the dyno sheet)');
   return out;
+}
+
+/** Plain display name for a catalog car profile (drops the internal "#036" prefix). */
+export function chassisDisplayName(c: ChassisProfile): string {
+  return (c.name || c.make_model).replace(/^#\d+\s*/, '');
 }
 
 export function buildSolveParams(car: PaddockCar, weather: PaddockWeather): Omit<SolveParams, 'preset_id' | 'use_last_upload'> {
@@ -107,23 +113,43 @@ async function loadTelemetryFile(car: PaddockCar): Promise<File> {
   // Handles .zip archives, per-lap VBOX CSVs (stitched into one session) and MoTeC .ld + .ldx pairs.
   const expanded = await expandUploadedTelemetryFiles(files);
   if (!expanded.files.length) throw new Error('No readable telemetry in the selected file(s).');
+  if (expanded.files.length > 1) {
+    throw new Error(
+      `${expanded.files.length} separate sessions are ticked (${expanded.files
+        .map((f) => f.name)
+        .join(', ')}). Tick just one session in step 2. (Per-lap files from one session are combined automatically.)`
+    );
+  }
   return expanded.files[0];
 }
+
+/** Weather is only trusted when it came from a real observation for the session time. */
+function recognitionIsReal(rec: CircuitWeatherRecognition): boolean {
+  return rec.weather_source !== 'isa_climatology_fallback' && rec.timestamp_precision !== 'climatology_no_date';
+}
+
+function weatherFromRecognition(rec: CircuitWeatherRecognition): PaddockWeather {
+  return {
+    ambient_temp_f: Number(rec.ambient_temp_f.toFixed(1)),
+    baro_inhg: Number(rec.baro_inhg.toFixed(2)),
+    humidity_pct: Math.round(rec.humidity_pct),
+    wind_speed_mph: rec.wind_mph != null ? Number(rec.wind_mph.toFixed(1)) : 0,
+    wind_dir_deg: rec.wind_dir_deg ?? null,
+    source: 'auto',
+    source_label: `${rec.source_badge || 'Auto'} · ${rec.circuit_name || ''} ${rec.session_time_label || ''}`.trim(),
+  };
+}
+
+const NO_REAL_WEATHER_MSG =
+  "Couldn't get real weather for this session (no internet, or the file has no date/time). Type the track temperature and barometer in step 5, then solve again.";
 
 export async function autoWeatherForCar(car: PaddockCar): Promise<{ weather: PaddockWeather; sessionTime: string; sessionDate: string | null }> {
   const file = await loadTelemetryFile(car);
   const rec = await recognizeWeatherAndCircuitFromFile(file);
   if (!rec) throw new Error('Could not read GPS position / time from this file. Enter track weather by hand.');
+  if (!recognitionIsReal(rec)) throw new Error(NO_REAL_WEATHER_MSG);
   return {
-    weather: {
-      ambient_temp_f: Number(rec.ambient_temp_f.toFixed(1)),
-      baro_inhg: Number(rec.baro_inhg.toFixed(2)),
-      humidity_pct: Math.round(rec.humidity_pct),
-      wind_speed_mph: rec.wind_mph != null ? Number(rec.wind_mph.toFixed(1)) : 0,
-      wind_dir_deg: rec.wind_dir_deg ?? null,
-      source: 'auto',
-      source_label: `${rec.source_badge || 'Auto'} · ${rec.circuit_name || ''} ${rec.session_time_label || ''}`.trim(),
-    },
+    weather: weatherFromRecognition(rec),
     sessionTime: rec.session_time_label || '',
     sessionDate: rec.session_local_ymd ?? (rec.session_timestamp_utc ? rec.session_timestamp_utc.slice(0, 10) : null),
   };
@@ -166,28 +192,24 @@ export async function solveCar(car: PaddockCar, ev: PaddockEvent | null): Promis
   let weather = car.track_weather || {};
   let sessionTime = '';
   let sessionDate: string | null = null;
+  let circuitName = '';
+  let realWeatherFailed = false;
   try {
     const rec = await recognizeWeatherAndCircuitFromFile(file);
     if (rec) {
       sessionTime = rec.session_time_label || '';
       sessionDate = rec.session_local_ymd ?? (rec.session_timestamp_utc ? rec.session_timestamp_utc.slice(0, 10) : null);
+      circuitName = rec.circuit_name || '';
       if (!weatherComplete(weather)) {
-        weather = {
-          ambient_temp_f: Number(rec.ambient_temp_f.toFixed(1)),
-          baro_inhg: Number(rec.baro_inhg.toFixed(2)),
-          humidity_pct: Math.round(rec.humidity_pct),
-          wind_speed_mph: rec.wind_mph != null ? Number(rec.wind_mph.toFixed(1)) : 0,
-          wind_dir_deg: rec.wind_dir_deg ?? null,
-          source: 'auto',
-          source_label: `${rec.source_badge || 'Auto'} · ${rec.session_time_label || ''}`.trim(),
-        };
+        if (recognitionIsReal(rec)) weather = weatherFromRecognition(rec);
+        else realWeatherFailed = true;
       }
     }
   } catch {
     /* offline or no GPS time — fall through to manual weather check */
   }
   if (!weatherComplete(weather)) {
-    throw new Error('Track weather is missing (auto weather unavailable). Enter temperature and barometer for the session.');
+    throw new Error(realWeatherFailed ? NO_REAL_WEATHER_MSG : 'Track weather is missing (auto weather unavailable). Type the track temperature and barometer in step 5.');
   }
 
   const params = buildSolveParams(car, weather);
@@ -199,10 +221,22 @@ export async function solveCar(car: PaddockCar, ev: PaddockEvent | null): Promis
   const wotSeconds = analysis.sample_rate_hz > 0 ? analysis.wot_samples / analysis.sample_rate_hz : 0;
 
   const warnings: string[] = [];
-  if (wotSeconds < MIN_WOT_DURATION_S) warnings.push(`Only ${wotSeconds.toFixed(0)} s of clean full-throttle data`);
-  if (analysis.gps_only_mode) warnings.push('No RPM channel — GPS-only power, no torque');
+  if (wotSeconds < MIN_WOT_DURATION_S) warnings.push(`Only ${wotSeconds.toFixed(0)} s of clean full-throttle running`);
+  if (analysis.gps_only_mode) warnings.push('No engine RPM in this file — power from GPS only, no torque curve');
   if (ev?.date && sessionDate && sessionDate !== ev.date) warnings.push(`Session date ${sessionDate} is not the event day (${ev.date})`);
-  if (c.tamper_flagged) warnings.push('Log integrity gate flagged — check before trusting');
+  if (!sessionDate) warnings.push('Session date unknown (file has no date)');
+  const trackKey = (ev?.track || '').trim().split(/\s+/)[0]?.toLowerCase() || '';
+  const wrongTrack = Boolean(trackKey && circuitName && !circuitName.toLowerCase().includes(trackKey));
+  if (wrongTrack) warnings.push(`Session looks like ${circuitName}, not ${ev?.track}`);
+  if (c.tamper_flagged) warnings.push('Log consistency check raised a flag (often a false alarm on clean logs) — note only');
+  // The engine reports a blended CdA, so test the raw (unconstrained) drag fit against the bound.
+  // Only the HIGH side lined up with over-reads in QA (VBOX +7-9%); LOW-side hits were the accurate AiM runs.
+  const kU = analysis.k_aero_unconstrained_m_inv;
+  const kP = analysis.k_aero_prior_m_inv;
+  const cdaBound = analysis.cda_bound_pct ?? 0.14;
+  if (analysis.bound_cda_prior && kU > 0 && kP > 0 && kU >= (1 + cdaBound) * kP) {
+    warnings.push('Aero drag estimate hit its upper limit — this number may read high; get a 2nd review before sending');
+  }
   if (weather.source !== 'manual' && weather.source !== 'auto') warnings.push('Weather source unknown');
 
   const result: PaddockResult = {
@@ -243,20 +277,43 @@ export function reviewChecks(car: PaddockCar, ev: PaddockEvent | null): { label:
   const r = car.result;
   const corrLabel = getCorrectionModeMeta(correctionFor(car, ev)).shortLabel;
   return [
-    { label: `Dyno sheet correction recorded (${car.dyno?.correction ? corrLabel : 'not set'})`, ok: Boolean(car.dyno?.correction) },
+    { label: `Dyno sheet on file with correction recorded (${car.dyno?.correction ? corrLabel : 'not set'})`, ok: Boolean(car.dyno?.correction && (car.photos?.length || car.dyno?.sheet_date)) },
     { label: 'LapDyno uses the same correction as the dyno sheet', ok: Boolean(r && car.dyno?.correction && r.correction === car.dyno.correction) },
-    { label: 'Session is from the event day', ok: Boolean(r && (!r.session_date || !ev?.date || r.session_date === ev.date)) },
+    { label: 'Session is from the event day', ok: Boolean(r && r.session_date && (!ev?.date || r.session_date === ev.date)) },
+    { label: 'Session is from the event track', ok: Boolean(r && !r.warnings.some((w) => w.startsWith('Session looks like'))) },
     { label: 'Car not changed since dyno sheet', ok: !car.car_changed },
-    { label: 'Enough full-throttle data', ok: Boolean(r && r.wot_seconds >= MIN_WOT_DURATION_S) },
+    { label: 'Number not likely reading high (drag check)', ok: Boolean(r && !r.warnings.some((w) => w.startsWith('Aero drag estimate hit its upper limit'))) },
+    { label: 'Enough full-throttle running', ok: Boolean(r && r.wot_seconds >= MIN_WOT_DURATION_S) },
     {
       label: `Weight with driver entered (${car.weight_source === 'scaled' ? 'scaled' : 'estimated'})`,
       ok: Boolean(car.weight_lbs && car.weight_lbs >= 1200),
     },
     {
-      label: `Gap within ±${car.comparison?.threshold_pct ?? ev?.flag_threshold_pct ?? 5}% (else review with Tony)`,
+      label: `Gap within ±${car.comparison?.threshold_pct ?? ev?.flag_threshold_pct ?? 5}% (else get a 2nd review)`,
       ok: Boolean(car.comparison && !car.comparison.flagged),
     },
   ];
+}
+
+/** Turns engine error text into plain words for the operator. */
+export function friendlySolveError(raw: string): string {
+  const m = raw || '';
+  if (/full-throttle|WOT|statistical relevance/i.test(m)) {
+    return 'Not enough full-throttle running in this file (need about 15 seconds of flat-out straights). Pick a longer session file for this car, or note it and move on.';
+  }
+  if (/RPM/i.test(m) && /missing|no engine|not found|detect/i.test(m)) {
+    return 'This file has no engine RPM and not enough GPS detail to work without it. Ask the driver for a file from a logger connected to the car (AiM with ECU/OBD), or note it and move on.';
+  }
+  if (/latitude|longitude|GPS/i.test(m) && /missing|no |not found/i.test(m)) {
+    return 'This file has no GPS position data, so LapDyno can\'t work out speed on track. Ask for a different export that includes GPS.';
+  }
+  if (/encrypted|MoTeC/i.test(m)) {
+    return 'This MoTeC file is locked. Ask the driver to export a CSV from MoTeC i2 (File → Export Data → CSV) and email it.';
+  }
+  if (/empty|0 bytes|corrupt|not a valid/i.test(m)) {
+    return 'This file is empty or damaged. Re-download it from the logger or ask the driver to send it again.';
+  }
+  return m;
 }
 
 export function defaultEmail(car: PaddockCar, ev: PaddockEvent | null): { subject: string; body_md: string } {

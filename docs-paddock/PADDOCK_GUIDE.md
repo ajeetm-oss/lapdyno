@@ -42,7 +42,7 @@ That's all that's needed on the day. Car setup, dyno numbers, solving and review
 
 **Other loggers:**
 - **SD card / USB stick:** insert it → **Scan USB / SD** → Attach → eject and hand it back.
-- **Phone app / emailed dyno sheets:** the driver emails their telemetry file and/or verified SAE dyno sheet photo/PDF to `ajeetm@gmail.com` with car # + name in the subject. Ask Antigravity *"pull LapDyno files from Gmail"* (runs `scripts/paddock_pull_gmail.py`). Telemetry files land in the Inbox; dyno sheet photos/PDFs attach straight to the matching checked-in car (or land in `inbox/dyno_sheets/`).
+- **Phone app / emailed dyno sheets:** the driver emails their telemetry file and/or verified SAE dyno sheet photo/PDF to `ajeetm@gmail.com` with **"Car 36"** (or "#36") + name in the subject. Ask Antigravity *"pull LapDyno files from Gmail"* (runs `scripts/paddock_pull_gmail.py`). Telemetry files land in the Inbox; dyno sheet photos/PDFs attach straight to the matching checked-in car (or land in `inbox/dyno_sheets/`).
 - **Driver's own laptop / USB:** drag the file onto the window.
 - **Older AiM `.drk`:** attach it anyway (keeps the raw file), then export CSV in RaceStudio 2 and attach the CSV.
 

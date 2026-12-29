@@ -104,3 +104,34 @@ def test_export_csv_and_backup(client, tmp_path):
     dest.mkdir()
     r = client.post("/api/paddock/backup", json={"dest": str(dest)})
     assert r.status_code == 200 and Path(r.json()["path"]).exists()
+
+
+def test_undo_attach_restores_inbox_file_and_unassigns(client):
+    car = client.post("/api/paddock/cars", json={"car_number": "5", "driver_name": "E"}).json()
+    files = {"files": ("session.csv", b"a,b\n" * 1000, "text/csv")}
+    client.post("/api/paddock/inbox/upload", data={"car_number": "5", "pin": "0105"}, files=files)
+    item = [i for i in client.get("/api/paddock/inbox").json()["items"] if i["name"] == "car5_session.csv"][0]
+    r = client.post("/api/paddock/inbox/assign", json={"keys": [item["key"]], "car_id": car["id"]}).json()
+    assert r["added"][0]["name"] == "car5_session.csv"
+    assert not [i for i in client.get("/api/paddock/inbox").json()["items"] if not i["assigned_to"]]
+    client.delete(f"/api/paddock/cars/{car['id']}/files/car5_session.csv")
+    back = [i for i in client.get("/api/paddock/inbox").json()["items"] if i["name"] == "car5_session.csv"]
+    assert back and back[0]["assigned_to"] is None
+
+
+def test_undo_watch_folder_attach_unassigns(client):
+    car = client.post("/api/paddock/cars", json={"car_number": "6", "driver_name": "F"}).json()
+    f = client.watch / "s.xrk"
+    f.write_bytes(b"\x00" * 5000)
+    old = time.time() - 60
+    os.utime(f, (old, old))
+    key = client.get("/api/paddock/inbox").json()["items"][0]["key"]
+    client.post("/api/paddock/inbox/assign", json={"key": key, "car_id": car["id"]})
+    assert client.get("/api/paddock/inbox").json()["items"][0]["assigned_to"] == car["id"]
+    client.delete(f"/api/paddock/cars/{car['id']}/files/s.xrk")
+    assert client.get("/api/paddock/inbox").json()["items"][0]["assigned_to"] is None
+
+
+def test_backup_blank_destination(client):
+    r = client.post("/api/paddock/backup", json={})
+    assert r.status_code == 200 and Path(r.json()["path"]).exists()
