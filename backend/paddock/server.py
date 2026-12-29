@@ -619,7 +619,7 @@ def _scan_folder(folder: Path, cutoff: float, max_depth: int, limit: int = 4000)
                 st = p.stat()
             except OSError:
                 continue
-            if st.st_mtime < cutoff or st.st_size == 0:
+            if max(st.st_mtime, st.st_ctime) < cutoff or st.st_size == 0:
                 continue
             if ext in {".txt", ".log", ".csv"} and st.st_size < 2048:
                 continue  # tiny notes / settings files, not telemetry
@@ -632,6 +632,7 @@ def _scan_folder(folder: Path, cutoff: float, max_depth: int, limit: int = 4000)
 def _inbox_item(p: Path, kind: str, ev: Dict[str, Any]) -> Dict[str, Any]:
     st = p.stat()
     key = str(p.resolve())
+    latest_ts = max(st.st_mtime, st.st_ctime)
     stable = (time.time() - st.st_mtime) >= STABLE_SECONDS
     return {
         "key": key,
@@ -639,7 +640,7 @@ def _inbox_item(p: Path, kind: str, ev: Dict[str, Any]) -> Dict[str, Any]:
         "folder": str(p.parent),
         "kind": kind,
         "size": st.st_size,
-        "mtime": datetime.fromtimestamp(st.st_mtime).astimezone().isoformat(timespec="seconds"),
+        "mtime": datetime.fromtimestamp(latest_ts).astimezone().isoformat(timespec="seconds"),
         "stable": stable,
         "assigned_to": ev.get("assigned_sources", {}).get(key),
         "unsupported_hint": (
