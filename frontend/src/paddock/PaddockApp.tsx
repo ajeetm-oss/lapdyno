@@ -18,6 +18,8 @@ export const PaddockApp: React.FC = () => {
   const [event, setEvent] = useState<PaddockEvent | null>(null);
   const [cars, setCars] = useState<PaddockCar[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [viewMode, setViewMode] = useState<'trackside' | 'review'>('trackside');
+  const [showCheckin, setShowCheckin] = useState<boolean>(false);
   const [inbox, setInbox] = useState<InboxResponse | null>(null);
   const [scanningUsb, setScanningUsb] = useState(false);
   const [serverDown, setServerDown] = useState(false);
@@ -154,6 +156,7 @@ export const PaddockApp: React.FC = () => {
       });
       replaceCar(car);
       setSelectedId(car.id);
+      setShowCheckin(false);
       setCheckin({ car_number: '', driver_name: '', email: '', logger: 'aim', consent: true });
       flash(`Checked in #${car.car_number} ${car.driver_name}`);
     } catch (err) {
@@ -261,6 +264,36 @@ export const PaddockApp: React.FC = () => {
             </div>
           </div>
           <div className="flex flex-wrap items-center gap-2">
+            <div
+              role="group"
+              aria-label="Console mode"
+              className="inline-flex rounded-lg border border-[var(--border-strong)] bg-[var(--bg-recessed)] p-0.5"
+            >
+              <button
+                type="button"
+                aria-pressed={viewMode === 'trackside'}
+                onClick={() => setViewMode('trackside')}
+                className={`px-3 py-1.5 rounded-md text-sm font-bold cursor-pointer transition-colors ${
+                  viewMode === 'trackside'
+                    ? 'bg-amber-500 text-slate-900'
+                    : 'text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)]'
+                }`}
+              >
+                Trackside
+              </button>
+              <button
+                type="button"
+                aria-pressed={viewMode === 'review'}
+                onClick={() => setViewMode('review')}
+                className={`px-3 py-1.5 rounded-md text-sm font-bold cursor-pointer transition-colors ${
+                  viewMode === 'review'
+                    ? 'bg-amber-500 text-slate-900'
+                    : 'text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)]'
+                }`}
+              >
+                Review &amp; Email
+              </button>
+            </div>
             {readyEmails > 0 && <Badge tone="amber">{readyEmails} {readyEmails === 1 ? 'email' : 'emails'} in outbox</Badge>}
             <a
               href={paddockApi.exportCsvUrl()}
@@ -280,8 +313,18 @@ export const PaddockApp: React.FC = () => {
       </header>
 
       <div className="grid grid-cols-1 lg:grid-cols-[19rem_1fr] xl:grid-cols-[19rem_1fr_22rem] gap-4 p-4">
-        {/* Left rail: check-in + cars */}
-        <aside className="space-y-4 lg:sticky lg:top-20 lg:self-start lg:max-h-[calc(100vh-6rem)] lg:overflow-y-auto">
+        {/* Left rail: + New Car toggle + compact 20-car list */}
+        <aside className="space-y-3 lg:sticky lg:top-20 lg:self-start lg:max-h-[calc(100vh-6rem)] lg:overflow-y-auto">
+          <div className="flex items-center gap-2">
+            <Btn
+              kind={showCheckin || cars.length === 0 ? 'secondary' : 'primary'}
+              className="w-full"
+              onClick={() => setShowCheckin((v) => !v)}
+            >
+              {showCheckin ? 'Hide check-in' : '+ New Car'}
+            </Btn>
+          </div>
+          {(showCheckin || cars.length === 0) && (
           <form onSubmit={handleCheckin} className="impound-panel p-4 space-y-2.5" aria-label="Check in a car">
             <div className="text-lg font-bold">Check in</div>
             <div className="grid grid-cols-[5.5rem_1fr] gap-2">
@@ -354,6 +397,7 @@ export const PaddockApp: React.FC = () => {
                     onClick={() => {
                       setSelectedId(dupCar.id);
                       setDupCar(null);
+                      setShowCheckin(false);
                       setCheckin({ car_number: '', driver_name: '', email: '', logger: 'aim', consent: true });
                     }}
                   >
@@ -364,6 +408,7 @@ export const PaddockApp: React.FC = () => {
               </div>
             )}
           </form>
+          )}
 
           <div className="impound-panel p-3">
             <input
@@ -376,32 +421,44 @@ export const PaddockApp: React.FC = () => {
             {visibleCars.length === 0 ? (
               <p className={`${mutedCls} p-2`}>No cars checked in yet.</p>
             ) : (
-              <ul className="space-y-1 max-h-[60vh] overflow-y-auto">
-                {visibleCars.map((c) => (
+              <ul className="space-y-1 max-h-[70vh] overflow-y-auto">
+                {visibleCars.map((c) => {
+                  const hasData = c.selected_files.length > 0;
+                  const hasSetup = Boolean(c.vehicle?.mode && c.tires && c.weight_lbs);
+                  const hasSheet = Boolean((c.photos?.length || 0) > 0 || (c.dyno?.pulls || []).some((p) => Number(p.whp) > 0));
+                  return (
                   <li key={c.id}>
                     <button
                       type="button"
                       onClick={() => setSelectedId(c.id)}
-                      className={`w-full text-left rounded-lg px-3 py-2 border cursor-pointer transition-colors ${
+                      className={`w-full text-left rounded-lg px-2.5 py-2 border cursor-pointer transition-colors ${
                         c.id === selectedId
                           ? 'border-amber-500 bg-amber-50'
                           : 'border-transparent hover:bg-[var(--bg-elevated)]'
                       }`}
                     >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="font-mono font-bold text-base">#{c.car_number || '—'}</span>
+                      <div className="flex items-center justify-between gap-1.5">
+                        <span className="font-mono font-bold text-base truncate">
+                          #{c.car_number || '—'} <span className="font-sans font-semibold">{c.driver_name}</span>
+                        </span>
                         <StageBadge stage={carStage(c)} />
                       </div>
-                      <div className="text-base truncate">{c.driver_name}</div>
-                      {c.comparison && (
-                        <div className={`text-sm font-mono ${c.comparison.flagged ? 'text-red-700' : 'text-emerald-700'}`}>
-                          Δ {c.comparison.delta_pct >= 0 ? '+' : ''}
-                          {c.comparison.delta_pct.toFixed(1)}%
-                        </div>
-                      )}
+                      <div className="mt-1 flex flex-wrap items-center justify-between gap-1 text-xs font-mono text-[var(--text-muted)]">
+                        <span>
+                          {hasData ? 'Data✓' : 'Data–'} · {hasSetup ? 'Setup✓' : 'Setup–'} · {hasSheet ? 'Sheet✓' : 'Sheet⏳'}
+                        </span>
+                        {c.comparison ? (
+                          <span className={c.comparison.flagged ? 'text-red-700 font-bold' : 'text-emerald-700 font-bold'}>
+                            {c.result?.peak_whp.toFixed(0)} HP ({c.comparison.delta_pct >= 0 ? '+' : ''}{c.comparison.delta_pct.toFixed(1)}%)
+                          </span>
+                        ) : c.result ? (
+                          <span className="text-emerald-700 font-bold">{c.result.peak_whp.toFixed(0)} WHP</span>
+                        ) : null}
+                      </div>
                     </button>
                   </li>
-                ))}
+                  );
+                })}
               </ul>
             )}
           </div>
@@ -414,6 +471,8 @@ export const PaddockApp: React.FC = () => {
               key={selected.id}
               car={selected}
               event={event}
+              mode={viewMode}
+              onSwitchMode={setViewMode}
               onPatch={(p) => patchCar(selected.id, p)}
               getLatest={() => latest.current.get(selected.id) || selected}
               onReplace={replaceCar}

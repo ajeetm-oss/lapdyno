@@ -139,6 +139,14 @@ export const AERO_FEATURE_OPTIONS: AeroFeatureDef[] = [
   { id: 'r_compound_wide', label: 'Wide slicks / R-comps (≥275mm)', delta_cda_m2: 0.055 },
 ];
 
+export type WeightSource = 'scaled' | 'comp_weight' | 'estimated';
+
+export const WEIGHT_SOURCE_OPTIONS: { value: WeightSource; label: string }[] = [
+  { value: 'scaled', label: 'Scaled today' },
+  { value: 'comp_weight', label: 'Recent comp weight' },
+  { value: 'estimated', label: 'Rough guess' },
+];
+
 export interface PaddockCar {
   id: string;
   car_number: string;
@@ -156,7 +164,7 @@ export interface PaddockCar {
   aero?: PaddockAero;
   tires?: TireCompound | '';
   weight_lbs?: number | null;
-  weight_source?: 'scaled' | 'estimated';
+  weight_source?: WeightSource;
   track_weather: PaddockWeather;
   dyno: PaddockDyno;
   result?: PaddockResult | null;

@@ -91,14 +91,14 @@ export function vehicleLabel(car: PaddockCar): string {
   return '';
 }
 
-/** Problems that block a solve, in plain words. */
-export function solveBlockers(car: PaddockCar): string[] {
+/** Problems that block a solve, in plain words. In Trackside mode, dyno correction defaults to SAE so you can test files before dyno sheets arrive. */
+export function solveBlockers(car: PaddockCar, requireDynoCorrection = true): string[] {
   const out: string[] = [];
   if (!car.selected_files?.length) out.push('Attach a logger file');
   if (!car.vehicle?.mode) out.push('Pick the car model');
   if (!car.tires) out.push('Pick tires');
   if (!car.weight_lbs || car.weight_lbs < 1200 || car.weight_lbs > 5500) out.push('Enter weight with driver');
-  if (!car.dyno?.correction) out.push('Pick SAE or STD (as printed on the dyno sheet)');
+  if (requireDynoCorrection && !car.dyno?.correction) out.push('Pick SAE or STD (as printed on the dyno sheet)');
   return out;
 }
 
@@ -245,8 +245,8 @@ export function computeComparison(car: PaddockCar, result: PaddockResult, ev: Pa
   };
 }
 
-export async function solveCar(car: PaddockCar, ev: PaddockEvent | null): Promise<SolveOutcome> {
-  const blockers = solveBlockers(car);
+export async function solveCar(car: PaddockCar, ev: PaddockEvent | null, requireDynoCorrection = true): Promise<SolveOutcome> {
+  const blockers = solveBlockers(car, requireDynoCorrection);
   if (blockers.length) throw new Error(blockers.join(' · '));
   const file = await loadTelemetryFile(car);
 
@@ -346,7 +346,13 @@ export function reviewChecks(car: PaddockCar, ev: PaddockEvent | null): { label:
     { label: 'Number not likely reading high (drag check)', ok: Boolean(r && !r.warnings.some((w) => w.startsWith('Aero drag estimate hit its upper limit'))) },
     { label: 'Enough full-throttle running', ok: Boolean(r && r.wot_seconds >= MIN_WOT_DURATION_S) },
     {
-      label: `Weight with driver entered (${car.weight_source === 'scaled' ? 'scaled' : 'estimated'})`,
+      label: `Weight with driver entered (${
+        car.weight_source === 'scaled'
+          ? 'scaled today'
+          : car.weight_source === 'comp_weight'
+            ? 'recent comp weight'
+            : 'rough guess'
+      })`,
       ok: Boolean(car.weight_lbs && car.weight_lbs >= 1200),
     },
     {

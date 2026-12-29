@@ -30,6 +30,7 @@ import type {
   PaddockEvent,
   PaddockWeather,
   ReviewStatus,
+  WeightSource,
 } from './paddockTypes';
 import {
   AERO_FEATURE_OPTIONS,
@@ -38,6 +39,7 @@ import {
   carStage,
   DYNO_CORRECTION_OPTIONS,
   LOGGER_OPTIONS,
+  WEIGHT_SOURCE_OPTIONS,
 } from './paddockTypes';
 import { Badge, Btn, fmtBytes, fmtTime, inputCls, selectCls, labelCls, mutedCls, numOrNull, Section, StageBadge } from './ui';
 
@@ -113,6 +115,8 @@ interface CarDetailProps {
   /** Latest saved/optimistic copy of this car (avoids merging nested edits into a stale render). */
   getLatest: () => PaddockCar;
   event: PaddockEvent | null;
+  mode: 'trackside' | 'review';
+  onSwitchMode: (mode: 'trackside' | 'review') => void;
   onPatch: (patch: Partial<PaddockCar>) => Promise<PaddockCar | void>;
   onReplace: (car: PaddockCar) => void;
   onDelete: () => void;
@@ -124,6 +128,8 @@ export const CarDetail: React.FC<CarDetailProps> = ({
   car,
   getLatest,
   event,
+  mode,
+  onSwitchMode,
   onPatch,
   onReplace,
   onDelete,
@@ -132,6 +138,7 @@ export const CarDetail: React.FC<CarDetailProps> = ({
 }) => {
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<{ at: string; msg: string } | null>(null);
+  const [showDriverEdit, setShowDriverEdit] = useState(false);
   const [stockQuery, setStockQuery] = useState('');
   const [stockMsg, setStockMsg] = useState<string | null>(null);
   const [aeroNotice, setAeroNotice] = useState<string | null>(null);
@@ -152,7 +159,8 @@ export const CarDetail: React.FC<CarDetailProps> = ({
   const corrMode = correctionFor(car, event);
   const corrLabel = getCorrectionModeMeta(corrMode).shortLabel;
   const best = bestDynoPull(car.dyno);
-  const blockers = solveBlockers(car);
+  const requireCorr = mode === 'review';
+  const blockers = solveBlockers(car, requireCorr);
   const checks = reviewChecks(car, event);
   const allChecksOk = checks.every((c) => c.ok);
   const resultStale = Boolean(
@@ -219,7 +227,7 @@ export const CarDetail: React.FC<CarDetailProps> = ({
 
   const handleSolve = () =>
     run('solve', async () => {
-      const out = await solveCar(car, event);
+      const out = await solveCar(car, event, requireCorr);
       analysisCache.current.set(car.id, out.analysis);
       const cur = getLatest();
       const numbersChanged =
@@ -297,14 +305,36 @@ export const CarDetail: React.FC<CarDetailProps> = ({
             {car.consent ? 'OK to share' : 'NO consent yet'}
           </div>
         </div>
-        <Btn kind="ghost" small onClick={onDelete} title="Remove this car from the list (data is kept on disk)">
-          Remove car
-        </Btn>
+        <div className="flex flex-wrap items-center gap-2">
+          <Btn kind="ghost" small onClick={() => setShowDriverEdit((v) => !v)}>
+            {showDriverEdit ? 'Hide driver' : 'Edit driver'}
+          </Btn>
+          <Btn kind="ghost" small onClick={() => onSwitchMode(mode === 'trackside' ? 'review' : 'trackside')}>
+            {mode === 'trackside' ? 'Review & Email →' : '← Trackside'}
+          </Btn>
+          <Btn kind="ghost" small onClick={onDelete} title="Remove this car from the list (data is kept on disk)">
+            Remove car
+          </Btn>
+        </div>
       </div>
 
+      {/* Shared hidden dyno-sheet photo input (used in both Trackside & Review modes) */}
+      <input
+        ref={photoRef}
+        type="file"
+        accept="image/*,.pdf,.heic"
+        multiple
+        className="hidden"
+        onChange={(e) => {
+          const list = e.target.files ? Array.from(e.target.files) : [];
+          e.target.value = '';
+          if (list.length) void run('photo', async () => onReplace(await paddockApi.uploadPhotos(car.id, list)));
+        }}
+      />
 
-      {/* 1. Driver */}
-      <Section n={1} title="Driver" done={Boolean(car.driver_name && car.car_number && car.consent && car.email)}>
+      {/* Collapsible Driver Edit */}
+      {showDriverEdit && (
+      <Section n={0} title="Driver details" done={Boolean(car.driver_name && car.car_number && car.consent && car.email)}>
         <div className="grid grid-cols-1 sm:grid-cols-2 2xl:grid-cols-4 gap-3 items-end">
           <div>
             <label className={labelCls} htmlFor="d-num">Car #</label>
@@ -343,15 +373,21 @@ export const CarDetail: React.FC<CarDetailProps> = ({
           Driver said OK to use their data and email results
         </label>
       </Section>
+      )}
 
-      {/* 2. Logger data */}
+      {/* Trackside: Logger data + instant test solve */}
+      {mode === 'trackside' && (
+      <>
       <Section
-        n={2}
-        title="Logger data"
-        done={car.selected_files.length > 0}
+        n={1}
+        title="Logger data & instant test"
+        done={Boolean(car.result && !car.last_solve_error)}
         right={
-          <div className="flex gap-2">
+          <div className="flex flex-wrap gap-2">
             <Btn small onClick={() => fileRef.current?.click()}>Add file…</Btn>
+            <Btn kind="primary" small disabled={blockers.length > 0 || busy === 'solve'} onClick={handleSolve}>
+              {busy === 'solve' ? 'Testing…' : car.result ? 'Re-test' : 'Test Solve'}
+            </Btn>
           </div>
         }
       >
@@ -413,10 +449,53 @@ export const CarDetail: React.FC<CarDetailProps> = ({
             Tick the session to use. Tick several only for per-lap files from one session (VBOX laps, MoTeC .ld + .ldx).
           </p>
         )}
+
+        {/* Instant Trackside Health Verdict */}
+        <div className="mt-3 pt-3 border-t border-[var(--border-subtle)] space-y-2">
+          {errFor('solve') ||
+            (car.last_solve_error && (
+              <div role="alert" className="rounded-lg border border-red-400 bg-red-50 px-4 py-3 text-base text-red-800">
+                <strong>Data problem:</strong> {car.last_solve_error}
+              </div>
+            ))}
+          {blockers.length > 0 && (
+            <p className="text-sm text-amber-800">To run a test solve: {blockers.join(' · ')}</p>
+          )}
+          {car.result && !car.last_solve_error && (
+            <div
+              className={`rounded-lg border p-3 ${
+                car.result.warnings.length > 0
+                  ? 'border-amber-400 bg-amber-50'
+                  : 'border-emerald-400 bg-emerald-50'
+              }`}
+            >
+              <div className="flex flex-wrap items-baseline justify-between gap-2">
+                <div className="text-lg font-bold">
+                  {car.result.warnings.length > 0 ? '⚠ Solved with warnings' : '✓ Good data'} —{' '}
+                  <span className="font-mono text-2xl">{car.result.peak_whp.toFixed(1)} WHP</span>{' '}
+                  <span className="text-sm font-semibold">({getCorrectionModeMeta(car.result.correction).shortLabel})</span>
+                  {car.result.peak_wtq != null && (
+                    <span className="text-base font-mono font-semibold"> · {car.result.peak_wtq.toFixed(1)} lb-ft</span>
+                  )}
+                </div>
+                <span className={mutedCls}>
+                  {car.result.flying_laps}/{car.result.laps} laps · {car.result.wot_seconds}s WOT · {car.result.platform}
+                </span>
+              </div>
+              {car.result.warnings.length > 0 && (
+                <ul className="mt-1.5 space-y-0.5">
+                  {car.result.warnings.map((w) => (
+                    <li key={w} className="text-sm text-amber-900">⚠ {w}</li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
+        </div>
       </Section>
 
-      {/* 3. Car setup */}
-      <Section n={3} title="Car setup" done={Boolean(car.vehicle?.mode && car.tires && car.weight_lbs)}>
+      {/* 2. Car setup */}
+      <Section n={2} title="Car setup, aero & weight" done={Boolean(car.vehicle?.mode && car.tires && car.weight_lbs)}>
         {errFor('lookup')}
         <div className="grid grid-cols-1 2xl:grid-cols-2 gap-4">
           <div className="space-y-2">
@@ -484,11 +563,12 @@ export const CarDetail: React.FC<CarDetailProps> = ({
               <select
                 id="v-wsrc"
                 value={car.weight_source || 'estimated'}
-                onChange={(e) => void onPatch({ weight_source: e.target.value as 'scaled' | 'estimated' })}
+                onChange={(e) => void onPatch({ weight_source: e.target.value as WeightSource })}
                 className={selectCls}
               >
-                <option value="scaled">Scaled</option>
-                <option value="estimated">Estimated</option>
+                {WEIGHT_SOURCE_OPTIONS.map((o) => (
+                  <option key={o.value} value={o.value}>{o.label}</option>
+                ))}
               </select>
             </div>
             <label className="inline-flex items-center gap-2 pb-2 text-base cursor-pointer">
@@ -737,26 +817,57 @@ export const CarDetail: React.FC<CarDetailProps> = ({
         </div>
       </Section>
 
-      {/* 4. Dyno sheet */}
+      {/* 3. Optional Dyno Sheet capture on trackside */}
       <Section
-        n={4}
+        n={3}
+        title="Dyno sheet (optional today)"
+        done={Boolean(car.photos?.length || best)}
+        right={
+          <div className="flex flex-wrap gap-2">
+            <Btn small onClick={() => photoRef.current?.click()}>Add sheet photo…</Btn>
+            <Btn small kind="ghost" onClick={() => onSwitchMode('review')}>Enter pulls / Review →</Btn>
+          </div>
+        }
+      >
+        {errFor('photo')}
+        {car.photos?.length > 0 ? (
+          <div className="flex flex-wrap gap-2">
+            {car.photos.map((p) => (
+              <a
+                key={p.name}
+                href={paddockApi.photoUrl(car.id, p.name)}
+                target="_blank"
+                rel="noreferrer"
+                className="block rounded-md border border-[var(--border-subtle)] overflow-hidden"
+                title={p.name}
+              >
+                {/\.(jpe?g|png|webp)$/i.test(p.name) ? (
+                  <img src={paddockApi.photoUrl(car.id, p.name)} alt={p.name} className="h-20 w-auto object-cover" />
+                ) : (
+                  <span className="block px-3 py-6 text-sm font-mono">{p.name}</span>
+                )}
+              </a>
+            ))}
+          </div>
+        ) : (
+          <p className={mutedCls}>
+            No dyno sheet yet — driver can email a photo later (subject: <strong>Car {car.car_number || '36'}</strong>).
+          </p>
+        )}
+      </Section>
+      </>
+      )}
+
+      {/* Review & Email Mode: Dyno sheet, Track weather, Compare & Review, Results email */}
+      {mode === 'review' && (
+      <>
+      <Section
+        n={1}
         title="Dyno sheet"
         done={Boolean(best && car.dyno?.correction)}
         right={<Btn small onClick={() => photoRef.current?.click()}>Add sheet photo…</Btn>}
       >
         {errFor('photo')}
-        <input
-          ref={photoRef}
-          type="file"
-          accept="image/*,.pdf,.heic"
-          multiple
-          className="hidden"
-          onChange={(e) => {
-            const list = e.target.files ? Array.from(e.target.files) : [];
-            e.target.value = '';
-            if (list.length) void run('photo', async () => onReplace(await paddockApi.uploadPhotos(car.id, list)));
-          }}
-        />
         {car.photos?.length > 0 && (
           <div className="flex flex-wrap gap-2 mb-3">
             {car.photos.map((p) => (
@@ -856,7 +967,7 @@ export const CarDetail: React.FC<CarDetailProps> = ({
 
       {/* 5. Track weather */}
       <Section
-        n={5}
+        n={2}
         title="Track weather (at session time)"
         done={Boolean(car.track_weather?.ambient_temp_f && car.track_weather?.baro_inhg)}
         right={
@@ -901,7 +1012,7 @@ export const CarDetail: React.FC<CarDetailProps> = ({
 
       {/* 6. Compare & review */}
       <Section
-        n={6}
+        n={3}
         title={`Compare (${car.dyno?.correction ? corrLabel : 'SAE/STD not set'})`}
         done={car.review?.status === 'ok' || car.review?.status === 'ok_with_note'}
         right={
@@ -1013,7 +1124,7 @@ export const CarDetail: React.FC<CarDetailProps> = ({
       </Section>
 
       {/* 7. Results email */}
-      <Section n={7} title="Results email" done={car.email_status !== 'none'}>
+      <Section n={4} title="Results email" done={car.email_status !== 'none'}>
         {errFor('outbox')}
         {!(car.review?.status === 'ok' || car.review?.status === 'ok_with_note') ? (
           <p className="text-base text-[var(--text-secondary)]">Available after the comparison is reviewed. Nothing is sent on the day.</p>
@@ -1075,8 +1186,10 @@ export const CarDetail: React.FC<CarDetailProps> = ({
           </div>
         )}
       </Section>
+      </>
+      )}
 
-      <Section n={8} title="Notes">
+      <Section n={mode === 'trackside' ? 4 : 5} title="Notes">
         <textarea
           key={`${car.id}-carnotes`}
           defaultValue={car.notes}
