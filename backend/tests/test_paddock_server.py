@@ -24,12 +24,18 @@ def client(tmp_path, monkeypatch):
 
 
 def test_checkin_and_update(client):
+    from datetime import datetime
+    ev = client.get("/api/paddock/event").json()
+    assert ev["date"] == datetime.now().astimezone().strftime("%Y-%m-%d")
+    assert ev["default_correction"] == "sae_j1349"
     r = client.post("/api/paddock/cars", json={"car_number": "46", "driver_name": "Tony Rodriguez", "email": "t@x.com", "consent": True})
     assert r.status_code == 200
     car = r.json()
     assert car["car_number"] == "46"
-    r = client.put(f"/api/paddock/cars/{car['id']}", json={"weight_lbs": 3150, "id": "hack"})
-    assert r.json()["weight_lbs"] == 3150 and r.json()["id"] == car["id"]
+    assert car["dyno"]["correction"] == "sae_j1349"
+    assert car["weight_source"] == "estimated"
+    r = client.put(f"/api/paddock/cars/{car['id']}", json={"weight_lbs": 3150, "weight_source": "scaled", "id": "hack"})
+    assert r.json()["weight_lbs"] == 3150 and r.json()["weight_source"] == "scaled" and r.json()["id"] == car["id"]
     assert len(client.get("/api/paddock/cars").json()) == 1
 
 
@@ -86,12 +92,14 @@ def test_outbox_requires_review_and_email(client):
 def test_export_csv_and_backup(client, tmp_path):
     car = client.post("/api/paddock/cars", json={"car_number": "3", "driver_name": "D"}).json()
     client.put(f"/api/paddock/cars/{car['id']}", json={
-        "dyno": {"correction": "std", "pulls": [{"whp": 250}, {"whp": 252.5}]},
+        "weight_lbs": 3100,
+        "weight_source": "scaled",
+        "dyno": {"correction": "std", "sheet_date": "2026-10-15", "pulls": [{"whp": 250}, {"whp": 252.5}]},
         "result": {"peak_whp": 255.0},
         "comparison": {"delta_whp": 2.5, "delta_pct": 0.99, "flagged": False},
     })
     csv_text = client.get("/api/paddock/export.csv").text
-    assert "252.5" in csv_text and "255.0" in csv_text
+    assert "252.5" in csv_text and "255.0" in csv_text and "2026-10-15" in csv_text and "scaled" in csv_text
     dest = tmp_path / "usb"
     dest.mkdir()
     r = client.post("/api/paddock/backup", json={"dest": str(dest)})

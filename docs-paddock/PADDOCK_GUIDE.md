@@ -1,4 +1,4 @@
-# LapDyno Paddock — Setup & Test-Day Guide (WTCC, Thunderhill East, Jan 5)
+# LapDyno Paddock — Setup & Test-Day Guide (WTCC, Thunderhill East, Jan 6)
 
 One laptop beside the real dyno. LapDyno pulls each car's logger data while they wait. **Nothing goes to drivers on the day.** Results are emailed after you compare against each dyno sheet.
 
@@ -15,7 +15,7 @@ One laptop beside the real dyno. LapDyno pulls each car's logger data while they
    - If Windows Firewall pops up: tick **Private networks** → **Allow**.
    - Your browser opens `http://localhost:8765`.
 5. **Settings (top right):**
-   - Event date `2027-01-05` and the dyno name (e.g. "MCE Dynojet") once Tony confirms it.
+   - Event date defaults to **today's date** automatically (and dyno correction defaults to **SAE**). Adjust event name/dyno in Settings if needed.
    - **Watch folders:** confirm the RaceStudio 3 data folder shows ✓ in the "Watching" box. The default guess is `C:\AIM_SPORT\RaceStudio3\user\data`. If it shows ✗, open RS3, find where it saves downloads, and paste that path.
 6. **Antigravity on Windows:** open this repo in Antigravity and sign in to the Gmail plugin. It is used for pulling emailed files and making result drafts.
 
@@ -42,7 +42,7 @@ That's all that's needed on the day. Car setup, dyno numbers, solving and review
 
 **Other loggers:**
 - **SD card / USB stick:** insert it → **Scan USB / SD** → Attach → eject and hand it back.
-- **Phone app:** the driver emails the file to `ajeetm@gmail.com` with car # + name in the subject. Ask Antigravity *"pull LapDyno files from Gmail"* (runs `scripts/paddock_pull_gmail.py`).
+- **Phone app / emailed dyno sheets:** the driver emails their telemetry file and/or verified SAE dyno sheet photo/PDF to `ajeetm@gmail.com` with car # + name in the subject. Ask Antigravity *"pull LapDyno files from Gmail"* (runs `scripts/paddock_pull_gmail.py`). Telemetry files land in the Inbox; dyno sheet photos/PDFs attach straight to the matching checked-in car (or land in `inbox/dyno_sheets/`).
 - **Driver's own laptop / USB:** drag the file onto the window.
 - **Older AiM `.drk`:** attach it anyway (keeps the raw file), then export CSV in RaceStudio 2 and attach the CSV.
 

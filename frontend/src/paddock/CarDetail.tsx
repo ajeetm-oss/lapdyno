@@ -399,14 +399,26 @@ export const CarDetail: React.FC<CarDetailProps> = ({
                 suffix="lbs"
               />
             </div>
-            <label className="col-span-2 inline-flex items-center gap-2 text-base cursor-pointer">
+            <div>
+              <label className={labelCls} htmlFor="v-wsrc">Weight source</label>
+              <select
+                id="v-wsrc"
+                value={car.weight_source || 'estimated'}
+                onChange={(e) => void onPatch({ weight_source: e.target.value as 'scaled' | 'estimated' })}
+                className={selectCls}
+              >
+                <option value="scaled">Scaled</option>
+                <option value="estimated">Estimated</option>
+              </select>
+            </div>
+            <label className="inline-flex items-center gap-2 pb-2 text-base cursor-pointer">
               <input
                 type="checkbox"
                 className="h-5 w-5 accent-red-600"
                 checked={Boolean(car.car_changed)}
                 onChange={(e) => void onPatch({ car_changed: e.target.checked })}
               />
-              Car changed after session
+              Car changed since dyno
             </label>
           </div>
         </div>
@@ -508,10 +520,20 @@ export const CarDetail: React.FC<CarDetailProps> = ({
               );
             })}
           </div>
-          <div className="mt-3 grid grid-cols-1 sm:grid-cols-[14rem] gap-2">
+          <div className="mt-3 grid grid-cols-1 sm:grid-cols-2 gap-3 max-w-lg items-end">
             <div>
-              <label className={labelCls} htmlFor="dy-6pt">6-point avg WHP (optional)</label>
-              <NumField id="dy-6pt" value={car.dyno?.six_pt_whp} onCommit={(v) => setDyno({ six_pt_whp: v })} />
+              <label className={labelCls} htmlFor="dy-6pt">6-point avg WHP</label>
+              <NumField id="dy-6pt" value={car.dyno?.six_pt_whp} onCommit={(v) => setDyno({ six_pt_whp: v })} placeholder="Optional" />
+            </div>
+            <div>
+              <label className={labelCls} htmlFor="dy-date">Dyno sheet date</label>
+              <input
+                id="dy-date"
+                type="date"
+                value={car.dyno?.sheet_date || ''}
+                onChange={(e) => setDyno({ sheet_date: e.target.value })}
+                className={inputCls}
+              />
             </div>
           </div>
           <p className={`${mutedCls} mt-2`}>★ = best pull, used for the comparison.</p>

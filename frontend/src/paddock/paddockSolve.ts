@@ -246,9 +246,12 @@ export function reviewChecks(car: PaddockCar, ev: PaddockEvent | null): { label:
     { label: `Dyno sheet correction recorded (${car.dyno?.correction ? corrLabel : 'not set'})`, ok: Boolean(car.dyno?.correction) },
     { label: 'LapDyno uses the same correction as the dyno sheet', ok: Boolean(r && car.dyno?.correction && r.correction === car.dyno.correction) },
     { label: 'Session is from the event day', ok: Boolean(r && (!r.session_date || !ev?.date || r.session_date === ev.date)) },
-    { label: 'Car not changed between session and dyno', ok: !car.car_changed },
+    { label: 'Car not changed since dyno sheet', ok: !car.car_changed },
     { label: 'Enough full-throttle data', ok: Boolean(r && r.wot_seconds >= MIN_WOT_DURATION_S) },
-    { label: 'Weight with driver entered', ok: Boolean(car.weight_lbs && car.weight_lbs >= 1200) },
+    {
+      label: `Weight with driver entered (${car.weight_source === 'scaled' ? 'scaled' : 'estimated'})`,
+      ok: Boolean(car.weight_lbs && car.weight_lbs >= 1200),
+    },
     {
       label: `Gap within ±${car.comparison?.threshold_pct ?? ev?.flag_threshold_pct ?? 5}% (else review with Tony)`,
       ok: Boolean(car.comparison && !car.comparison.flagged),

@@ -135,7 +135,7 @@ export const PaddockApp: React.FC = () => {
         email: checkin.email.trim(),
         logger: checkin.logger as PaddockCar['logger'],
         consent: checkin.consent,
-        dyno: { pulls: [], make: event?.dyno_make || '', correction: undefined },
+        dyno: { pulls: [], make: event?.dyno_make || '', correction: event?.default_correction || 'sae_j1349' },
       });
       replaceCar(car);
       setSelectedId(car.id);

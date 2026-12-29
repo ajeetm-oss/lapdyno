@@ -34,7 +34,6 @@ from fastapi.staticfiles import StaticFiles
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DATA_ROOT = Path(os.environ.get("PADDOCK_DATA_DIR", REPO_ROOT / "paddock_data")).resolve()
 UI_DIST = Path(os.environ.get("PADDOCK_UI_DIR", REPO_ROOT / "frontend" / "dist-paddock")).resolve()
-DEFAULT_EVENT_ID = "2027-01-05-wtcc-thunderhill-east"
 
 TELEMETRY_EXT = {
     ".xrk", ".xrz", ".zrk", ".drk", ".vbo", ".ld", ".ldx", ".ibt",
@@ -50,6 +49,10 @@ _lock = threading.RLock()
 # --------------------------------------------------------------------------------------
 # Helpers
 # --------------------------------------------------------------------------------------
+
+def _today_iso() -> str:
+    return datetime.now().astimezone().strftime("%Y-%m-%d")
+
 
 def _now_iso() -> str:
     return datetime.now().astimezone().isoformat(timespec="seconds")
@@ -120,7 +123,11 @@ def default_watch_folders() -> List[str]:
 # --------------------------------------------------------------------------------------
 
 def event_dir() -> Path:
-    active = _read_json(DATA_ROOT / "active_event.json", {}).get("event_id") or DEFAULT_EVENT_ID
+    active_path = DATA_ROOT / "active_event.json"
+    active = _read_json(active_path, {}).get("event_id")
+    if not active:
+        active = f"{_today_iso()}-wtcc-thunderhill-east"
+        _write_json(active_path, {"event_id": active})
     return DATA_ROOT / safe_name(active)
 
 
@@ -130,9 +137,9 @@ def event_path() -> Path:
 
 DEFAULT_EVENT: Dict[str, Any] = {
     "name": "WTCC Test Day — Thunderhill East",
-    "date": "2027-01-05",
+    "date": "",
     "track": "Thunderhill East",
-    "drop_pin": "0105",
+    "drop_pin": "",
     "flag_threshold_pct": 5.0,
     "default_correction": "sae_j1349",
     "dyno_make": "",
@@ -148,11 +155,15 @@ def load_event() -> Dict[str, Any]:
         ev = _read_json(event_path(), None)
         if ev is None:
             ev = dict(DEFAULT_EVENT)
+            ev["date"] = _today_iso()
+            ev["drop_pin"] = datetime.now().astimezone().strftime("%m%d")
             ev["watch_folders"] = default_watch_folders()
             ev["created_at"] = _now_iso()
             _write_json(event_path(), ev)
         for k, v in DEFAULT_EVENT.items():
             ev.setdefault(k, v if not isinstance(v, (dict, list)) else type(v)())
+        if not ev.get("date"):
+            ev["date"] = _today_iso()
         return ev
 
 
@@ -370,6 +381,15 @@ async def create_car(req: Request):
     if not number and not name:
         raise HTTPException(400, "Car number or driver name required")
     car_id = f"{slug(number or 'x')}-{slug(name)}-{uuid.uuid4().hex[:4]}"
+    ev = load_event()
+    default_dyno: Dict[str, Any] = {
+        "pulls": [],
+        "make": ev.get("dyno_make", ""),
+        "correction": ev.get("default_correction", "sae_j1349"),
+    }
+    if isinstance(body.get("dyno"), dict):
+        default_dyno.update(body["dyno"])
+        default_dyno.setdefault("pulls", [])
     car = {
         "id": car_id,
         "car_number": number,
@@ -381,14 +401,15 @@ async def create_car(req: Request):
         "files": [],
         "selected_files": [],
         "photos": [],
-        "dyno": {"pulls": []},
+        "dyno": default_dyno,
         "vehicle": {},
+        "weight_source": body.get("weight_source", "estimated"),
         "track_weather": {},
         "review": {"status": "pending", "notes": ""},
         "email_status": "none",
         "notes": "",
     }
-    for k in ("vehicle", "weight_lbs", "tires", "notes"):
+    for k in ("vehicle", "weight_lbs", "weight_source", "tires", "notes"):
         if k in body:
             car[k] = body[k]
     return save_car(car)
@@ -652,9 +673,10 @@ def export_csv():
     buf = io.StringIO()
     w = csv.writer(buf)
     w.writerow([
-        "Car #", "Driver", "Email", "Consent", "Logger", "Vehicle", "Tires", "Weight w/ driver (lbs)",
+        "Car #", "Driver", "Email", "Consent", "Logger", "Vehicle", "Tires",
+        "Weight w/ driver (lbs)", "Weight source",
         "Telemetry file(s)", "Session time", "Track temp F", "Track baro inHg", "Track humidity %",
-        "Dyno", "Dyno correction", "Dyno CF", "Dyno gear", "Dyno pulls",
+        "Dyno", "Dyno sheet date", "Dyno correction", "Dyno CF", "Dyno gear", "Dyno pulls",
         "Dyno best WHP", "Dyno best WTQ", "Dyno 6-pt WHP",
         "LapDyno peak WHP", "LapDyno peak WTQ", "LapDyno 6-pt WHP", "Correction used",
         "Delta WHP", "Delta %", "Flagged", "Car changed", "Review", "Review notes", "Email status", "Notes",
@@ -668,10 +690,12 @@ def export_csv():
         cmpd = c.get("comparison", {}) or {}
         w.writerow([
             c.get("car_number"), c.get("driver_name"), c.get("email"), "Y" if c.get("consent") else "N",
-            c.get("logger"), (c.get("vehicle") or {}).get("label", ""), c.get("tires", ""), c.get("weight_lbs", ""),
+            c.get("logger"), (c.get("vehicle") or {}).get("label", ""), c.get("tires", ""),
+            c.get("weight_lbs", ""), c.get("weight_source", ""),
             "; ".join(c.get("selected_files", [])), r.get("session_time", ""),
             tw.get("ambient_temp_f", ""), tw.get("baro_inhg", ""), tw.get("humidity_pct", ""),
-            d.get("make", "") or ev.get("dyno_make", ""), d.get("correction", ""), d.get("cf", ""), d.get("gear", ""),
+            d.get("make", "") or ev.get("dyno_make", ""), d.get("sheet_date", ""),
+            d.get("correction", ""), d.get("cf", ""), d.get("gear", ""),
             len(pulls), best.get("whp", ""), best.get("wtq", ""), d.get("six_pt_whp", ""),
             r.get("peak_whp", ""), r.get("peak_wtq", ""), r.get("six_pt_whp", ""), r.get("correction", ""),
             cmpd.get("delta_whp", ""), cmpd.get("delta_pct", ""), "Y" if cmpd.get("flagged") else "",

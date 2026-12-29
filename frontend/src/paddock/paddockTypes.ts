@@ -42,6 +42,7 @@ export interface DynoPull {
 
 export interface PaddockDyno {
   make?: string;
+  sheet_date?: string;
   correction?: CorrectionDisplayMode;
   cf?: number | null;
   gear?: string;
@@ -98,6 +99,7 @@ export interface PaddockCar {
   vehicle: PaddockVehicle;
   tires?: TireCompound | '';
   weight_lbs?: number | null;
+  weight_source?: 'scaled' | 'estimated';
   track_weather: PaddockWeather;
   dyno: PaddockDyno;
   result?: PaddockResult | null;
