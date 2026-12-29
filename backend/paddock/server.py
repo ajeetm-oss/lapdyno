@@ -59,7 +59,7 @@ AERO_FEATURE_CATALOG: List[Dict[str, Any]] = [
     {"id": "r_compound_wide", "label": "Wide Racing Slicks / R-Compounds (>=275mm)", "delta_cda_m2": 0.055},
 ]
 AERO_DELTA_BY_ID: Dict[str, float] = {f["id"]: f["delta_cda_m2"] for f in AERO_FEATURE_CATALOG}
-GEMINI_AERO_MODELS = ["gemini-2.5-flash", "gemini-3-flash-preview", "gemini-2.0-flash"]
+GEMINI_AERO_MODELS = ["gemini-3.5-flash-lite", "gemini-3-flash-preview"]
 DEFAULT_AERO_PHOTO_CAP = 100
 
 
@@ -130,13 +130,22 @@ def _call_gemini_aero_vision(photo_paths: List[Path], vehicle_hint: str, api_key
         "}"
     )
     parts.append({"text": prompt})
-    payload = json.dumps({
-        "contents": [{"role": "user", "parts": parts}],
-        "generationConfig": {"temperature": 0.1, "responseMimeType": "application/json", "maxOutputTokens": 600},
-    }).encode("utf-8")
 
     last_err = "No Gemini model responded"
     for model in GEMINI_AERO_MODELS:
+        gen_cfg: Dict[str, Any] = {
+            "temperature": 0.1,
+            "responseMimeType": "application/json",
+            "maxOutputTokens": 800,
+        }
+        if model == "gemini-3-flash-preview":
+            gen_cfg["thinkingConfig"] = {"thinkingLevel": "MINIMAL"}
+        elif model.startswith("gemini-3.5"):
+            gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
+        payload = json.dumps({
+            "contents": [{"role": "user", "parts": parts}],
+            "generationConfig": gen_cfg,
+        }).encode("utf-8")
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
         req = urllib.request.Request(
             url,
