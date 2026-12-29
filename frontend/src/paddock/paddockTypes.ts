@@ -101,6 +101,23 @@ export interface AeroFeatureDef {
   delta_cda_m2: number;
 }
 
+export interface DynoSheetScanResponse {
+  status: 'ok' | 'no_key' | 'no_photos' | 'cap_reached' | 'offline_or_error';
+  message?: string;
+  calls_used?: number;
+  calls_cap?: number;
+  make?: string;
+  correction?: CorrectionDisplayMode | '';
+  cf?: number | null;
+  sheet_date?: string;
+  gear?: string;
+  six_pt_whp?: number | null;
+  pulls?: DynoPull[];
+  summary?: string;
+  model_used?: string;
+  car?: PaddockCar;
+}
+
 export interface AeroPhotoAnalysisResponse {
   status: 'ok' | 'no_key' | 'no_photos' | 'cap_reached' | 'offline_or_error';
   message?: string;

@@ -212,6 +212,149 @@ def _normalize_aero_vision_result(raw: Dict[str, Any], fallback_base_cda: float 
         "features": AERO_FEATURE_CATALOG,
     }
 
+
+def _call_gemini_dyno_sheet_vision(photo_paths: List[Path], api_key: str) -> Dict[str, Any]:
+    parts: List[Dict[str, Any]] = []
+    for p in photo_paths[:3]:
+        raw = p.read_bytes()
+        if len(raw) > 15 * 1024 * 1024:
+            continue
+        ext = p.suffix.lower()
+        mime = "application/pdf" if ext == ".pdf" else (mimetypes.guess_type(p.name)[0] or "image/jpeg")
+        parts.append({"inline_data": {"mime_type": mime, "data": base64.b64encode(raw).decode("ascii")}})
+    if not parts:
+        raise ValueError("No readable dyno sheet image or PDF found")
+
+    prompt = (
+        f"You are reading {len(parts)} chassis dynamometer printout/sheet image(s) (e.g., Dynojet, Mustang, Dynapack, Mainline).\n"
+        "Extract ONLY values that are clearly printed on the sheet. Never invent numbers.\n"
+        "STRICT RULES:\n"
+        "1. correction: map printed correction standard to one of: \"sae_j1349\" (if SAE / CF: SAE), \"std\" (if STD / SAE J607), \"din_70020\" (if DIN), \"uncorrected\" (if Uncorrected / Actual / None), or \"\" if not printed.\n"
+        "2. cf: numeric correction factor if printed (e.g. 1.00, 1.02), else null.\n"
+        "3. sheet_date: date of the dyno run in YYYY-MM-DD format if printed, else \"\".\n"
+        "4. pulls: list up to 4 printed pulls/runs with {\"whp\": number, \"wtq\": number_or_null, \"note\": short_run_label}. Order highest WHP first or in run order.\n"
+        "5. six_pt_whp: NASA/WTCC 6-point average WHP ONLY if explicitly printed on the sheet, else null.\n"
+        "6. gear: pull gear if printed (e.g. \"4th\"), else \"\".\n"
+        "7. make: dyno brand/shop if printed (e.g. \"MCE Racing Dynojet\"), else \"\".\n"
+        "Return ONLY valid JSON:\n"
+        "{\n"
+        "  \"make\": \"MCE Racing Dynojet\",\n"
+        "  \"correction\": \"sae_j1349\",\n"
+        "  \"cf\": 1.00,\n"
+        "  \"sheet_date\": \"2026-05-23\",\n"
+        "  \"gear\": \"\",\n"
+        "  \"six_pt_whp\": null,\n"
+        "  \"pulls\": [{\"whp\": 297.88, \"wtq\": 244.37, \"note\": \"RunFile_001\"}],\n"
+        "  \"summary\": \"1 short plain-English line summarizing what was read.\"\n"
+        "}"
+    )
+    parts.append({"text": prompt})
+
+    last_err = "No Gemini model responded"
+    for model in GEMINI_AERO_MODELS:
+        gen_cfg: Dict[str, Any] = {
+            "temperature": 0.0,
+            "responseMimeType": "application/json",
+            "maxOutputTokens": 900,
+        }
+        if model == "gemini-3-flash-preview":
+            gen_cfg["thinkingConfig"] = {"thinkingLevel": "MINIMAL"}
+        elif model.startswith("gemini-3.5"):
+            gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
+        payload = json.dumps({
+            "contents": [{"role": "user", "parts": parts}],
+            "generationConfig": gen_cfg,
+        }).encode("utf-8")
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        req = urllib.request.Request(
+            url,
+            data=payload,
+            method="POST",
+            headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=25) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+            text = (
+                body.get("candidates", [{}])[0]
+                .get("content", {})
+                .get("parts", [{}])[0]
+                .get("text", "")
+                .strip()
+            )
+            if not text:
+                last_err = f"{model}: empty response"
+                continue
+            cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.I | re.S).strip()
+            parsed = json.loads(cleaned)
+            parsed["_model_used"] = model
+            return parsed
+        except urllib.error.HTTPError as exc:
+            last_err = f"{model}: HTTP {exc.code}"
+            if exc.code in (401, 403):
+                raise RuntimeError("GEMINI_API_KEY was rejected (401/403). Check your key in .env.") from exc
+        except Exception as exc:
+            last_err = f"{model}: {exc}"
+    raise RuntimeError(last_err)
+
+
+def _normalize_dyno_sheet_vision_result(raw: Dict[str, Any]) -> Dict[str, Any]:
+    corr_raw = str(raw.get("correction") or "").strip().lower()
+    corr_map = {
+        "sae_j1349": "sae_j1349",
+        "sae": "sae_j1349",
+        "std": "std",
+        "sae_j607": "std",
+        "din_70020": "din_70020",
+        "din": "din_70020",
+        "uncorrected": "uncorrected",
+        "actual": "uncorrected",
+        "none": "uncorrected",
+    }
+    correction = corr_map.get(corr_raw, "")
+
+    def _opt_num(val: Any, lo: float, hi: float, ndigits: int = 2) -> Optional[float]:
+        try:
+            v = float(val)
+            if lo <= v <= hi:
+                return round(v, ndigits)
+        except (TypeError, ValueError):
+            pass
+        return None
+
+    cf = _opt_num(raw.get("cf"), 0.75, 1.35, 3)
+    six_pt = _opt_num(raw.get("six_pt_whp"), 40.0, 2000.0, 1)
+    sheet_date = str(raw.get("sheet_date") or "").strip()
+    if not re.match(r"^\d{4}-\d{2}-\d{2}$", sheet_date):
+        sheet_date = ""
+
+    pulls_out: List[Dict[str, Any]] = []
+    for p in (raw.get("pulls") or [])[:4]:
+        if not isinstance(p, dict):
+            continue
+        whp = _opt_num(p.get("whp"), 40.0, 2500.0, 2)
+        wtq = _opt_num(p.get("wtq"), 30.0, 2500.0, 2)
+        if whp is None and wtq is None:
+            continue
+        pulls_out.append({
+            "whp": whp,
+            "wtq": wtq,
+            "note": str(p.get("note") or "").strip()[:60],
+        })
+
+    return {
+        "status": "ok",
+        "make": str(raw.get("make") or "").strip()[:80],
+        "correction": correction,
+        "cf": cf,
+        "sheet_date": sheet_date,
+        "gear": str(raw.get("gear") or "").strip()[:20],
+        "six_pt_whp": six_pt,
+        "pulls": pulls_out,
+        "summary": str(raw.get("summary") or "").strip(),
+        "model_used": str(raw.get("_model_used") or ""),
+    }
+
 _lock = threading.RLock()
 
 
@@ -695,6 +838,62 @@ def get_photo(car_id: str, name: str):
     if not p.exists() or not _inside(car_dir(car_id), p):
         raise HTTPException(404, "Photo not found")
     return FileResponse(p)
+
+
+@router.post("/cars/{car_id}/dyno-sheet-scan")
+async def scan_dyno_sheet(car_id: str):
+    """Scan the car's uploaded dyno sheet photo(s)/PDF with Gemini Vision to populate pulls & correction."""
+    with _lock:
+        car = load_car(car_id)
+        photo_paths = [
+            car_dir(car_id) / "dyno_sheets" / safe_name(p["name"])
+            for p in (car.get("photos") or [])[-3:]
+        ]
+        photo_paths = [p for p in photo_paths if p.exists() and _inside(car_dir(car_id), p)]
+
+    if not photo_paths:
+        return {"status": "no_photos", "message": "Add a dyno sheet photo first.", "car": car}
+
+    api_key = _get_gemini_api_key()
+    if not api_key:
+        return {
+            "status": "no_key",
+            "message": "No GEMINI_API_KEY set in .env — photo saved. Enter dyno numbers manually.",
+            "car": car,
+        }
+
+    # Shares the same hard per-event Gemini call cap (100 calls/event in event.json)
+    with _lock:
+        ev = load_event()
+        calls_used = int(ev.get("aero_photo_calls", 0))
+        calls_cap = int(ev.get("aero_photo_cap", DEFAULT_AERO_PHOTO_CAP))
+        if calls_used >= calls_cap:
+            return {
+                "status": "cap_reached",
+                "message": f"Vision call cap reached ({calls_used}/{calls_cap} this event) — photo saved. Enter numbers manually.",
+                "calls_used": calls_used,
+                "calls_cap": calls_cap,
+                "car": car,
+            }
+        calls_used += 1
+        ev["aero_photo_calls"] = calls_used
+        save_event(ev)
+
+    try:
+        raw = _call_gemini_dyno_sheet_vision(photo_paths, api_key)
+        res = _normalize_dyno_sheet_vision_result(raw)
+        res["calls_used"] = calls_used
+        res["calls_cap"] = calls_cap
+        res["car"] = car
+        return res
+    except Exception as exc:
+        return {
+            "status": "offline_or_error",
+            "message": f"Dyno sheet auto-scan unavailable ({exc}) — photo saved. Enter numbers manually.",
+            "calls_used": calls_used,
+            "calls_cap": calls_cap,
+            "car": car,
+        }
 
 
 @router.post("/cars/{car_id}/car-photos")

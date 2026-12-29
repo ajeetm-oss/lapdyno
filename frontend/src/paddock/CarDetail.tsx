@@ -142,6 +142,7 @@ export const CarDetail: React.FC<CarDetailProps> = ({
   const [stockQuery, setStockQuery] = useState('');
   const [stockMsg, setStockMsg] = useState<string | null>(null);
   const [aeroNotice, setAeroNotice] = useState<string | null>(null);
+  const [dynoScanMsg, setDynoScanMsg] = useState<{ tone: 'ok' | 'warn'; text: string } | null>(null);
   const [aeroDraft, setAeroDraft] = useState<{
     baseCda: number;
     featureIds: string[];
@@ -213,6 +214,44 @@ export const CarDetail: React.FC<CarDetailProps> = ({
     while (pulls.length <= i) pulls.push({});
     pulls[i] = { ...pulls[i], ...patch };
     setDyno({ pulls });
+  };
+
+  const handleScanDynoSheet = async (carId: string) => {
+    setDynoScanMsg({ tone: 'warn', text: 'Scanning dyno sheet with Gemini Vision…' });
+    const res = await paddockApi.scanDynoSheet(carId);
+    if (res.status !== 'ok') {
+      setDynoScanMsg({ tone: 'warn', text: res.message || 'Auto-scan unavailable — enter dyno numbers manually.' });
+      return;
+    }
+    const cur = getLatest();
+    const nextDyno: PaddockCar['dyno'] = {
+      ...cur.dyno,
+      pulls: res.pulls && res.pulls.length > 0 ? res.pulls : cur.dyno?.pulls || [],
+      ...(res.make ? { make: res.make } : {}),
+      ...(res.correction ? { correction: res.correction } : {}),
+      ...(res.cf != null ? { cf: res.cf } : {}),
+      ...(res.sheet_date ? { sheet_date: res.sheet_date } : {}),
+      ...(res.gear ? { gear: res.gear } : {}),
+      ...(res.six_pt_whp != null ? { six_pt_whp: res.six_pt_whp } : {}),
+    };
+    const nextPatch: Partial<PaddockCar> = { dyno: nextDyno };
+    if (cur.result) {
+      nextPatch.comparison = computeComparison({ ...cur, dyno: nextDyno }, cur.result, event);
+      Object.assign(nextPatch, invalidateReview(cur));
+    }
+    await onPatch(nextPatch);
+    const bestScanned = bestDynoPull(nextDyno);
+    const corrTag = nextDyno.correction ? getCorrectionModeMeta(nextDyno.correction).shortLabel : '';
+    const bits = [
+      nextDyno.make,
+      corrTag,
+      bestScanned ? `${nextDyno.pulls.length} pull${nextDyno.pulls.length === 1 ? '' : 's'} (best ${Number(bestScanned.whp).toFixed(1)} WHP${bestScanned.wtq ? ` / ${Number(bestScanned.wtq).toFixed(1)} lb-ft` : ''})` : '',
+      nextDyno.sheet_date,
+    ].filter(Boolean);
+    setDynoScanMsg({
+      tone: 'ok',
+      text: `✓ Scanned dyno sheet: ${bits.join(' · ') || res.summary || 'values populated'} — verify numbers below.`,
+    });
   };
 
   const setWeather = (patch: Partial<PaddockWeather>) =>
@@ -328,7 +367,12 @@ export const CarDetail: React.FC<CarDetailProps> = ({
         onChange={(e) => {
           const list = e.target.files ? Array.from(e.target.files) : [];
           e.target.value = '';
-          if (list.length) void run('photo', async () => onReplace(await paddockApi.uploadPhotos(car.id, list)));
+          if (list.length)
+            void run('photo', async () => {
+              const updated = await paddockApi.uploadPhotos(car.id, list);
+              onReplace(updated);
+              await handleScanDynoSheet(car.id);
+            });
         }}
       />
 
@@ -824,12 +868,30 @@ export const CarDetail: React.FC<CarDetailProps> = ({
         done={Boolean(car.photos?.length || best)}
         right={
           <div className="flex flex-wrap gap-2">
-            <Btn small onClick={() => photoRef.current?.click()}>Add sheet photo…</Btn>
+            <Btn small disabled={busy === 'photo'} onClick={() => photoRef.current?.click()}>
+              {busy === 'photo' ? 'Scanning…' : 'Add sheet photo…'}
+            </Btn>
+            {(car.photos?.length || 0) > 0 && (
+              <Btn small disabled={busy === 'photo'} onClick={() => void run('photo', () => handleScanDynoSheet(car.id))}>
+                Scan sheet
+              </Btn>
+            )}
             <Btn small kind="ghost" onClick={() => onSwitchMode('review')}>Enter pulls / Review →</Btn>
           </div>
         }
       >
         {errFor('photo')}
+        {dynoScanMsg && (
+          <div
+            className={`mb-2 rounded-lg border px-3 py-2 text-sm ${
+              dynoScanMsg.tone === 'ok'
+                ? 'border-emerald-400 bg-emerald-50 text-emerald-900'
+                : 'border-amber-300 bg-amber-50 text-amber-900'
+            }`}
+          >
+            {dynoScanMsg.text}
+          </div>
+        )}
         {car.photos?.length > 0 ? (
           <div className="flex flex-wrap gap-2">
             {car.photos.map((p) => (
@@ -865,9 +927,31 @@ export const CarDetail: React.FC<CarDetailProps> = ({
         n={1}
         title="Dyno sheet"
         done={Boolean(best && car.dyno?.correction)}
-        right={<Btn small onClick={() => photoRef.current?.click()}>Add sheet photo…</Btn>}
+        right={
+          <div className="flex flex-wrap gap-2">
+            <Btn small disabled={busy === 'photo'} onClick={() => photoRef.current?.click()}>
+              {busy === 'photo' ? 'Scanning…' : 'Add sheet photo…'}
+            </Btn>
+            {(car.photos?.length || 0) > 0 && (
+              <Btn small kind="primary" disabled={busy === 'photo'} onClick={() => void run('photo', () => handleScanDynoSheet(car.id))}>
+                Scan sheet
+              </Btn>
+            )}
+          </div>
+        }
       >
         {errFor('photo')}
+        {dynoScanMsg && (
+          <div
+            className={`mb-3 rounded-lg border px-3 py-2 text-sm ${
+              dynoScanMsg.tone === 'ok'
+                ? 'border-emerald-400 bg-emerald-50 text-emerald-900'
+                : 'border-amber-300 bg-amber-50 text-amber-900'
+            }`}
+          >
+            {dynoScanMsg.text}
+          </div>
+        )}
         {car.photos?.length > 0 && (
           <div className="flex flex-wrap gap-2 mb-3">
             {car.photos.map((p) => (

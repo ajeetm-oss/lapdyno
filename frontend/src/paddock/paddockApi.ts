@@ -1,4 +1,11 @@
-import type { AeroPhotoAnalysisResponse, InboxResponse, PaddockCar, PaddockEvent, PaddockFileEntry } from './paddockTypes';
+import type {
+  AeroPhotoAnalysisResponse,
+  DynoSheetScanResponse,
+  InboxResponse,
+  PaddockCar,
+  PaddockEvent,
+  PaddockFileEntry,
+} from './paddockTypes';
 
 const BASE = './api/paddock';
 
@@ -59,6 +66,10 @@ export const paddockApi = {
   },
   photoUrl: (id: string, name: string) =>
     `${BASE}/cars/${encodeURIComponent(id)}/photos/${encodeURIComponent(name)}`,
+  scanDynoSheet: (id: string) =>
+    fetch(`${BASE}/cars/${encodeURIComponent(id)}/dyno-sheet-scan`, { method: 'POST' }).then((r) =>
+      jsonOrThrow<DynoSheetScanResponse>(r)
+    ),
   uploadCarPhotos: (id: string, files: File[]) => {
     const fd = new FormData();
     files.forEach((f) => fd.append('files', f, f.name));

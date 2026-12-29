@@ -202,3 +202,47 @@ def test_car_photos_and_aero_photo_fallback_and_occlusion(client, monkeypatch):
     # Delete car photo moves to removed/
     r = client.delete(f"/api/paddock/cars/{car['id']}/car-photos/rear_view.jpg")
     assert r.status_code == 200 and r.json()["car_photos"] == []
+
+
+def test_dyno_sheet_scan_and_shared_cap(client, monkeypatch):
+    import paddock.server as srv
+
+    car = client.post("/api/paddock/cars", json={"car_number": "36", "driver_name": "AJ"}).json()
+    r = client.post(
+        f"/api/paddock/cars/{car['id']}/photos",
+        files={"files": ("mce_sheet.jpg", b"\xff\xd8\xff\xe0" + b"0" * 100, "image/jpeg")},
+    )
+    assert r.status_code == 200
+
+    monkeypatch.setattr(srv, "_get_gemini_api_key", lambda: "test-key")
+    monkeypatch.setattr(
+        srv,
+        "_call_gemini_dyno_sheet_vision",
+        lambda paths, key: {
+            "make": "MCE Racing Dynojet",
+            "correction": "SAE",
+            "cf": 1.0,
+            "sheet_date": "2026-05-23",
+            "gear": "4th",
+            "six_pt_whp": None,
+            "pulls": [
+                {"whp": 297.88, "wtq": 244.37, "note": "RunFile_001"},
+                {"whp": 297.63, "wtq": 243.78, "note": "RunFile_003"},
+            ],
+            "summary": "MCE Dynojet SAE 297.88 WHP",
+            "_model_used": "gemini-3.5-flash-lite",
+        },
+    )
+    r = client.post(f"/api/paddock/cars/{car['id']}/dyno-sheet-scan")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["status"] == "ok"
+    assert body["correction"] == "sae_j1349"
+    assert body["sheet_date"] == "2026-05-23"
+    assert len(body["pulls"]) == 2 and body["pulls"][0]["whp"] == 297.88
+    assert body["calls_used"] == 1
+
+    # Shared cap reached blocks dyno-sheet-scan too
+    client.put("/api/paddock/event", json={"aero_photo_cap": 1})
+    r = client.post(f"/api/paddock/cars/{car['id']}/dyno-sheet-scan")
+    assert r.status_code == 200 and r.json()["status"] == "cap_reached"
